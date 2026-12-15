@@ -10,9 +10,17 @@ pub(super) use trim::{is_outside_both, is_strictly_outside, trim_outside};
 
 const FRAGMENT_QUAD_SIDE: f64 = 2.0;
 
-pub(super) struct SplitAxisQuads {
-    pub(super) interior: Vec<PixelRect>,
-    pub(super) rim: Vec<PixelRect>,
+#[derive(Default)]
+pub(in crate::packing) struct SplitAxisQuads {
+    pub(in crate::packing) interior: Vec<PixelRect>,
+    pub(in crate::packing) rim: Vec<PixelRect>,
+}
+
+impl SplitAxisQuads {
+    pub(in crate::packing) fn clear(&mut self) {
+        self.interior.clear();
+        self.rim.clear();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,7 +54,7 @@ struct SideFlapSpec {
 struct Splitter<'shape> {
     geometry: &'shape AxisRrectGeometry,
     narrowed: &'shape AxisRrectGeometry,
-    out: SplitAxisQuads,
+    out: &'shape mut SplitAxisQuads,
 }
 
 struct RimSplit {
@@ -344,18 +352,17 @@ impl Splitter<'_> {
     }
 }
 
-pub(super) fn split_axis_quads(
+pub(super) fn split_axis_quads_into(
     geometry: &AxisRrectGeometry,
     narrowed: &AxisRrectGeometry,
     quads: &[PixelRect],
-) -> Result<SplitAxisQuads, DrawError> {
+    out: &mut SplitAxisQuads,
+) -> Result<(), DrawError> {
+    out.clear();
     let mut splitter = Splitter {
         geometry,
         narrowed,
-        out: SplitAxisQuads {
-            interior: Vec::new(),
-            rim: Vec::new(),
-        },
+        out,
     };
     AxisRrectBands::of(geometry, narrowed).visit_quads(quads, |piece| match piece {
         BandPiece::Enclosed(rect) => {
@@ -370,6 +377,15 @@ pub(super) fn split_axis_quads(
                 splitter.split_ellipse(quad)
             }
         }
-    })?;
-    Ok(splitter.out)
+    })
+}
+
+pub(super) fn split_axis_quads(
+    geometry: &AxisRrectGeometry,
+    narrowed: &AxisRrectGeometry,
+    quads: &[PixelRect],
+) -> Result<SplitAxisQuads, DrawError> {
+    let mut out = SplitAxisQuads::default();
+    split_axis_quads_into(geometry, narrowed, quads, &mut out)?;
+    Ok(out)
 }

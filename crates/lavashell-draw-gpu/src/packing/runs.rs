@@ -1,57 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::RangeId;
-use super::drawn_quads::DrawnQuads;
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
-use crate::glyph_pages::AtlasPage;
-use crate::steps::{DrawRun, GeometryRun, ImageTexture, Shading};
+use crate::steps::GeometryRun;
 use crate::workload::WorkloadTracker;
-use coalesce::{AxisShapeRunState, AxisShapeRuns, RunCandidates, RunKey, RunState};
-use drawn_pixels::{
-    CellSide, DrawnPixels, PassPixelBoxes, PixelBox, RunQueryBounds, finest_cell_side,
-};
-use lavashell_draw::{BlendMode, FastHashBuilder, PixelExtent, PixelRange, PixelRect, ProgramId};
-use lavashell_draw_shaders::{
-    BlendRoute, Brushing, Coverage, DualSource, ExternalBrushing, Partition, ProgramBrushing,
-    ShaderFeatures, ShaderGroup,
-};
+use coalesce::{AxisShapeRunState, OpenRunIndex, RunCandidates, RunKey, RunState};
+use drawn_pixels::{CellSide, PassPixelBoxes, PixelBox, RunQueryBounds, finest_cell_side};
+use lavashell_draw::{BlendMode, PixelExtent, PixelRange, PixelRect};
+use lavashell_draw_shaders::{BlendRoute, DualSource, Partition};
 use open_runs::{OpenRun, OpenRunPool, PlannedRun};
-use std::collections::HashMap;
+pub(super) use piece::{PieceBlend, PieceSource, RunPiece};
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::ops::Range;
-use workload::{AdjacentWorkload, record_run_workload};
+use workload::AdjacentWorkload;
 
 mod coalesce;
 mod drawn_pixels;
 mod open_runs;
+mod piece;
 mod workload;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PieceBlend {
-    #[default]
-    Batch,
-    Overwrite,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct RunPiece<Sampling> {
-    pub(super) coverage: Coverage,
-    pub(super) blend: PieceBlend,
-    pub(super) source: PieceSource<Sampling>,
-    pub(super) drawn: DrawnQuads,
-    pub(super) range: RangeId,
-    pub(super) instances: Range<u32>,
-    pub(super) needs: ShaderFeatures,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PieceSource<Sampling> {
-    Brushed {
-        mask: Option<AtlasPage>,
-        image: Option<ImageTexture<Sampling>>,
-    },
-    Program(ProgramId),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BatchId(usize);
@@ -77,11 +45,9 @@ pub(super) struct PassPieces<Sampling> {
     items: Vec<PassItem<Sampling>>,
     drawn_boxes: PassPixelBoxes,
     sides: Vec<NonZeroU32>,
-    drawn_pixels: DrawnPixels,
-    planned: Vec<PlannedRun<Sampling>>,
+    planned: VecDeque<PlannedRun<Sampling>>,
     open_runs: OpenRunPool<Sampling>,
-    runs_by_key: HashMap<RunKey<Sampling>, RunCandidates, FastHashBuilder>,
-    axis_shape_runs: AxisShapeRuns,
+    open_index: OpenRunIndex<Sampling>,
 }
 
 enum CandidateSearch {
@@ -102,11 +68,9 @@ struct RunPlanner<'pass, Sampling> {
     sides: &'pass mut Vec<NonZeroU32>,
     finest_cell_side: Option<CellSide>,
     dual_source: DualSource,
-    runs: &'pass mut Vec<PlannedRun<Sampling>>,
+    runs: &'pass mut VecDeque<PlannedRun<Sampling>>,
     open_runs: &'pass mut OpenRunPool<Sampling>,
-    runs_by_key: &'pass mut HashMap<RunKey<Sampling>, RunCandidates, FastHashBuilder>,
-    axis_shape_runs: &'pass mut AxisShapeRuns,
-    drawn: &'pass mut DrawnPixels,
+    open_index: &'pass mut OpenRunIndex<Sampling>,
 }
 
 impl<Sampling> Default for PassPieces<Sampling> {
@@ -116,53 +80,27 @@ impl<Sampling> Default for PassPieces<Sampling> {
             items: Vec::new(),
             drawn_boxes: PassPixelBoxes::default(),
             sides: Vec::new(),
-            drawn_pixels: DrawnPixels::default(),
-            planned: Vec::new(),
+            planned: VecDeque::new(),
             open_runs: OpenRunPool::default(),
-            runs_by_key: HashMap::with_hasher(FastHashBuilder::new()),
-            axis_shape_runs: AxisShapeRuns::default(),
-        }
-    }
-}
-
-impl<Sampling: ExternalSamplingKey> PieceSource<Sampling> {
-    pub(super) fn shading(&self, group: ShaderGroup) -> Shading<Sampling> {
-        match self {
-            Self::Program(program) => Shading::Program(*program, ProgramBrushing::Covered),
-            Self::Brushed { mask, image } => match image {
-                Some(ImageTexture::External { sampling, .. }) => {
-                    let brushing = if mask.is_some() {
-                        ExternalBrushing::GlyphImage
-                    } else {
-                        ExternalBrushing::Image
-                    };
-                    Shading::External(brushing, *sampling)
-                }
-                Some(ImageTexture::Atlas(..)) => {
-                    let brushing = if mask.is_some() {
-                        Brushing::GlyphRamp
-                    } else {
-                        Brushing::Ramp
-                    };
-                    Shading::Built(brushing, group)
-                }
-                Some(ImageTexture::Uploaded(..)) => {
-                    Shading::Built(Brushing::sampling(mask.is_some(), true), group)
-                }
-                None => Shading::Built(Brushing::sampling(mask.is_some(), false), group),
-            },
-        }
-    }
-
-    fn take_textures(&mut self) -> (Option<AtlasPage>, Option<ImageTexture<Sampling>>) {
-        match self {
-            Self::Brushed { mask, image } => (mask.take(), image.take()),
-            Self::Program(_) => (None, None),
+            open_index: OpenRunIndex::default(),
         }
     }
 }
 
 impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
+    pub(super) fn clear(&mut self) {
+        self.batches.clear();
+        self.items.clear();
+        self.drawn_boxes.clear();
+        self.sides.clear();
+        self.open_index.clear();
+        for run in self.planned.drain(..) {
+            if let PlannedRun::Open(run) = run {
+                self.open_runs.recycle(run);
+            }
+        }
+    }
+
     pub(super) fn start_batch(&mut self, mode: BlendMode, reads: Option<PixelRange>) -> BatchId {
         self.batches.push(PassBatch { mode, reads });
         BatchId(self.batches.len() - 1)
@@ -178,26 +116,42 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
         self.items.push(PassItem::Closed(Box::new(run)));
     }
 
-    pub(super) fn plan_runs(
+    pub(super) fn plan_runs_into(
+        &mut self,
+        extent: PixelExtent,
+        scissor: &PixelRange,
+        dual_source: DualSource,
+        routing: &mut PieceRouting<'_>,
+        order: impl FnMut(&[(RangeId, Range<u32>)]) -> Result<Range<u32>, GpuDrawError>,
+        runs: &mut Vec<GeometryRun<Sampling>>,
+    ) -> Result<(), GpuDrawError> {
+        let result = self.plan_runs_inner(extent, scissor, dual_source, routing, order, runs);
+        if result.is_err() {
+            self.clear();
+        }
+        result
+    }
+
+    fn plan_runs_inner(
         &mut self,
         extent: PixelExtent,
         scissor: &PixelRange,
         dual_source: DualSource,
         routing: &mut PieceRouting<'_>,
         mut order: impl FnMut(&[(RangeId, Range<u32>)]) -> Result<Range<u32>, GpuDrawError>,
-    ) -> Result<Vec<GeometryRun<Sampling>>, GpuDrawError> {
+        runs: &mut Vec<GeometryRun<Sampling>>,
+    ) -> Result<(), GpuDrawError> {
         let Self {
             batches,
             items,
             drawn_boxes,
             sides,
-            drawn_pixels,
             planned,
             open_runs,
-            runs_by_key,
-            axis_shape_runs,
+            open_index,
         } = self;
         drawn_boxes.clear();
+        drawn_boxes.reserve_items(items.len());
         for item in items.iter() {
             match item {
                 PassItem::Piece { piece, .. } => drawn_boxes.push_drawn(&piece.drawn, extent),
@@ -214,11 +168,8 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
             dual_source,
             runs: planned,
             open_runs,
-            runs_by_key,
-            axis_shape_runs,
-            drawn: drawn_pixels,
+            open_index,
         };
-        planner.close_runs();
         for (index, item) in items.drain(..).enumerate() {
             match item {
                 PassItem::Piece { batch, piece } => {
@@ -227,43 +178,28 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
                 PassItem::Closed(run) => planner.add_closed(run),
             }
         }
-        let mut runs = Vec::with_capacity(planned.len());
-        for run in planned.drain(..) {
+        planner.close_runs();
+        runs.reserve(planned.len());
+        while let Some(run) = planned.pop_front() {
             match run {
                 PlannedRun::Closed(run) => runs.push(*run),
                 PlannedRun::Open(mut run) => {
-                    let route = run.state.route();
-                    let shading = run.state.shading();
-                    if let Some(workload) = routing.workload.as_deref_mut() {
-                        record_run_workload(
-                            workload,
-                            route,
-                            &shading,
-                            run.state.promoted_to_axis(),
-                            &run.workload_pieces,
-                        );
-                    }
-                    let (mask, image) = run.state.take_textures();
-                    if let Some(scissor) = run.scissor(extent, scissor) {
-                        let batch = &batches[run.batch.0];
-                        let reads = run.pixels_read(batch, extent);
-                        runs.push(GeometryRun::Draw(DrawRun {
-                            shading,
-                            mode: batch.mode,
-                            route,
-                            instances: order(&run.pieces)?,
-                            reads,
-                            scissor,
-                            mask,
-                            image,
-                        }));
-                    }
+                    let built = run.finish_draw_run(
+                        batches,
+                        extent,
+                        scissor,
+                        routing.workload.as_deref_mut(),
+                        &mut order,
+                    );
                     open_runs.recycle(run);
+                    if let Some(draw_run) = built? {
+                        runs.push(GeometryRun::Draw(draw_run));
+                    }
                 }
             }
         }
         batches.clear();
-        Ok(runs)
+        Ok(())
     }
 }
 
@@ -329,14 +265,14 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
             }
         }
         for &pixels in boxes {
-            self.drawn.add(pixels, at);
+            self.open_index.drawn.add(pixels, at);
         }
         Ok(())
     }
 
     fn add_closed(&mut self, run: Box<GeometryRun<Sampling>>) {
         self.workload.reset();
-        self.runs.push(PlannedRun::Closed(run));
+        self.runs.push_back(PlannedRun::Closed(run));
         self.close_runs();
     }
 
@@ -380,7 +316,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         key: &RunKey<Sampling>,
         boxes: &[PixelBox],
     ) -> Result<Option<usize>, GpuDrawError> {
-        let Some(candidates) = self.runs_by_key.get(key) else {
+        let Some(candidates) = self.open_index.runs_by_key.get(key) else {
             return Ok(None);
         };
         if let &RunCandidates::One(only) = candidates {
@@ -396,7 +332,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
             None => return Ok(None),
         };
         let min_index = self.last_run_over(boxes, bounds)?.unwrap_or(0);
-        Ok((self.runs_by_key.get(key))
+        Ok((self.open_index.runs_by_key.get(key))
             .and_then(|candidates| candidates.first_at_or_after(min_index)))
     }
 
@@ -406,7 +342,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         incoming: AxisShapeRunState,
         boxes: &[PixelBox],
     ) -> Result<Option<(usize, AxisShapeRunState)>, GpuDrawError> {
-        let Some(search) = (self.axis_shape_runs.candidates(route))
+        let Some(search) = (self.open_index.axis_shape_runs.candidates(route))
             .and_then(|candidates| self.candidate_search(candidates))
         else {
             return Ok(None);
@@ -420,7 +356,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
             CandidateSearch::Bounded(bounds) => bounds,
         };
         let min_index = self.last_run_over(boxes, bounds)?.unwrap_or(0);
-        let Some(candidates) = self.axis_shape_runs.candidates(route) else {
+        let Some(candidates) = self.open_index.axis_shape_runs.candidates(route) else {
             return Ok(None);
         };
         let start = candidates.partition_point(|&idx| idx < min_index);
@@ -457,14 +393,14 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
                 self.sides,
             )?),
         };
-        (self.drawn).last_run_over(boxes, self.extent, finest_cell_side, bounds)
+        (self.open_index.drawn).last_run_over(boxes, self.extent, finest_cell_side, bounds)
     }
 
     fn open_exact(&mut self, key: RunKey<Sampling>, batch: BatchId) -> usize {
         let indexable = (!key.route.reads_destination()).then(|| key.clone());
         let at = self.push_open(RunState::Exact(key), batch);
         if let Some(key) = indexable {
-            RunCandidates::record_in(self.runs_by_key, key, at);
+            RunCandidates::record_in(&mut self.open_index.runs_by_key, key, at);
         }
         at
     }
@@ -476,21 +412,19 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         batch: BatchId,
     ) -> usize {
         let at = self.push_open(RunState::AxisShape { route, shape }, batch);
-        self.axis_shape_runs.record(route, at);
+        self.open_index.axis_shape_runs.record(route, at);
         at
     }
 
     fn push_open(&mut self, state: RunState<Sampling>, batch: BatchId) -> usize {
         let at = self.runs.len();
         self.runs
-            .push(PlannedRun::Open(self.open_runs.take(state, batch)));
+            .push_back(PlannedRun::Open(self.open_runs.take(state, batch)));
         at
     }
 
     fn close_runs(&mut self) {
-        self.runs_by_key.clear();
-        self.axis_shape_runs.clear();
-        self.drawn.clear();
+        self.open_index.clear();
     }
 }
 

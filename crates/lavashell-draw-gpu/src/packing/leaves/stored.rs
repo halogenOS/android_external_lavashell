@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::LeafOpPieces;
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::drawn_quads::DrawnQuads;
-use crate::packing::geometry::{OpPiece, piece_source, ramp_piece_blend};
+use crate::packing::geometry::{piece_source, ramp_piece_blend};
 use crate::packing::runs::{PieceBlend, PieceSource};
 use lavashell_draw::{
     BlendMode, DrawError, ExecutionPlan, LoweredLeafOps, Placement, PlanLeafOps, PlannedLeaf,
@@ -146,11 +147,10 @@ pub(in crate::packing) struct CachedLeafRunPiece<Sampling> {
 
 pub(super) fn build_cached_run_pieces<Sampling: ExternalSamplingKey>(
     ops: &[PrimitiveOp],
-    pieces: &[Vec<OpPiece<Sampling>>],
+    pieces: &LeafOpPieces<Sampling>,
 ) -> Box<[CachedLeafRunPiece<Sampling>]> {
-    let total: usize = pieces.iter().map(Vec::len).sum();
-    let mut cached = Vec::with_capacity(total);
-    for (op, op_pieces) in ops.iter().zip(pieces) {
+    let mut cached = Vec::with_capacity(pieces.total_pieces());
+    for (op, op_pieces) in ops.iter().zip(pieces.iter()) {
         for piece in op_pieces {
             let needs = piece.needs.shader_features();
             let overwrite_if_src_or_src_over =

@@ -5,7 +5,8 @@ use super::{AxisPlacementDependence, Packing};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::drawn_quads::DrawnQuads;
-use crate::packing::geometry::{EdgeQuads, OpPiece, instance_quads};
+use crate::packing::geometry::{EdgeQuads, instance_quads};
+use crate::packing::leaves::OpPieceSink;
 use crate::packing::needs::PieceNeeds;
 use crate::packing::outlines::{PackedClip, rect_shape_words_for};
 use crate::word_space::{narrow_to_f32, rect_edges};
@@ -327,9 +328,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         split: &SplitAxisBand,
         clip: PackedClip,
         dependence: AxisPlacementDependence,
-    ) -> Result<Vec<OpPiece<Sampling>>, GpuDrawError> {
+        out: &mut OpPieceSink<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
         if split.strips.is_empty() && split.corners.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let template = self.instance_template(op, clip)?;
         let mut strip_records = Vec::new();
@@ -377,7 +379,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 .chain(split.corners.iter().copied())
                 .collect();
             if drawn.bounds().is_none() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let needs = if corner_shape.is_some() {
                 corner_needs
@@ -386,9 +388,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             };
             let piece =
                 self.records_piece(drawn, None, template.image, records, needs, dependence)?;
-            return Ok(vec![piece]);
+            out.push(piece);
+            return Ok(());
         }
-        let mut pieces = Vec::with_capacity(2);
         if !strip_records.is_empty() {
             let piece = self.records_piece(
                 DrawnQuads::from_slice(&strip_quads),
@@ -398,7 +400,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 strip_needs,
                 dependence,
             )?;
-            pieces.push(piece);
+            out.push(piece);
         }
         if let Some(corner_shape) = corner_shape
             && let Some(piece) = self.shape_piece(
@@ -410,8 +412,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 corner_needs,
             )?
         {
-            pieces.push(piece.with_axis_placement(dependence));
+            out.push(piece.with_axis_placement(dependence));
         }
-        Ok(pieces)
+        Ok(())
     }
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::PieceSource;
+use super::drawn_pixels::DrawnPixels;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{ImageTexture, Shading};
@@ -147,12 +148,45 @@ pub(super) struct RunKey<Sampling> {
 }
 
 #[derive(Debug)]
+pub(super) struct OpenRunIndex<Sampling> {
+    pub(super) runs_by_key: HashMap<RunKey<Sampling>, RunCandidates, FastHashBuilder>,
+    pub(super) axis_shape_runs: AxisShapeRuns,
+    pub(super) drawn: DrawnPixels,
+}
+
+impl<Sampling> Default for OpenRunIndex<Sampling> {
+    fn default() -> Self {
+        Self {
+            runs_by_key: HashMap::with_hasher(FastHashBuilder::new()),
+            axis_shape_runs: AxisShapeRuns::default(),
+            drawn: DrawnPixels::default(),
+        }
+    }
+}
+
+impl<Sampling> OpenRunIndex<Sampling> {
+    pub(super) fn clear(&mut self) {
+        self.runs_by_key.clear();
+        self.axis_shape_runs.clear();
+        self.drawn.clear();
+    }
+}
+
+#[derive(Debug)]
 pub(super) enum RunState<Sampling> {
     AxisShape {
         route: BlendRoute,
         shape: AxisShapeRunState,
     },
     Exact(RunKey<Sampling>),
+}
+
+impl<Sampling> RunState<Sampling> {
+    pub(super) fn clear_textures(&mut self) {
+        if let Self::Exact(key) = self {
+            key.source.clear_textures();
+        }
+    }
 }
 
 impl<Sampling: ExternalSamplingKey> RunState<Sampling> {

@@ -62,6 +62,24 @@ impl Iterator for DrawnQuadsIter<'_> {
         let remaining = self.quads.len().saturating_sub(self.index);
         (remaining, Some(remaining))
     }
+
+    fn fold<B, F>(mut self, mut init: B, mut visit: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        let remaining = &self.quads[self.index..];
+        self.index = self.quads.len();
+        if self.placement.offset() == [0, 0] {
+            for &rect in remaining {
+                init = visit(init, rect);
+            }
+        } else {
+            for &rect in remaining {
+                init = visit(init, self.placement.device_rect(rect));
+            }
+        }
+        init
+    }
 }
 
 impl ExactSizeIterator for DrawnQuadsIter<'_> {}
@@ -77,22 +95,39 @@ impl PartialEq for DrawnQuads {
 }
 
 impl DrawnQuads {
+    const fn few_two(first: PixelRect, second: PixelRect) -> Self {
+        Self::Few {
+            len: FewCount::Two,
+            quads: [first, second, first, first],
+        }
+    }
+
+    const fn few_three(first: PixelRect, second: PixelRect, third: PixelRect) -> Self {
+        Self::Few {
+            len: FewCount::Three,
+            quads: [first, second, third, first],
+        }
+    }
+
+    const fn few_four(
+        first: PixelRect,
+        second: PixelRect,
+        third: PixelRect,
+        fourth: PixelRect,
+    ) -> Self {
+        Self::Few {
+            len: FewCount::Four,
+            quads: [first, second, third, fourth],
+        }
+    }
+
     pub(super) fn from_slice(quads: &[PixelRect]) -> Self {
         match *quads {
             [] => Self::Empty,
             [a] => Self::One(a),
-            [a, b] => Self::Few {
-                len: FewCount::Two,
-                quads: [a, b, a, a],
-            },
-            [a, b, c] => Self::Few {
-                len: FewCount::Three,
-                quads: [a, b, c, a],
-            },
-            [a, b, c, d] => Self::Few {
-                len: FewCount::Four,
-                quads: [a, b, c, d],
-            },
+            [a, b] => Self::few_two(a, b),
+            [a, b, c] => Self::few_three(a, b, c),
+            [a, b, c, d] => Self::few_four(a, b, c, d),
             [first, ref rest @ ..] => {
                 let bounds = rest.iter().copied().fold(first, PixelRect::union);
                 let all_non_empty = is_non_empty(&first) && rest.iter().all(is_non_empty);
@@ -172,9 +207,10 @@ impl DrawnQuads {
             Self::Empty => Self::Empty,
             Self::One(rect) => Self::One(placement.device_rect(*rect)),
             Self::Few { len, quads } => {
-                let mut placed = [placement.device_rect(quads[0]); INLINE_QUADS];
-                for index in 1..len.get() {
-                    placed[index] = placement.device_rect(quads[index]);
+                let first = placement.device_rect(quads[0]);
+                let mut placed = [first; INLINE_QUADS];
+                for (dst, &src) in placed[1..len.get()].iter_mut().zip(&quads[1..len.get()]) {
+                    *dst = placement.device_rect(src);
                 }
                 Self::Few {
                     len: *len,
@@ -259,22 +295,13 @@ impl FromIterator<PixelRect> for DrawnQuads {
             return Self::One(first);
         };
         let Some(third) = iter.next() else {
-            return Self::Few {
-                len: FewCount::Two,
-                quads: [first, second, first, first],
-            };
+            return Self::few_two(first, second);
         };
         let Some(fourth) = iter.next() else {
-            return Self::Few {
-                len: FewCount::Three,
-                quads: [first, second, third, first],
-            };
+            return Self::few_three(first, second, third);
         };
         let Some(fifth) = iter.next() else {
-            return Self::Few {
-                len: FewCount::Four,
-                quads: [first, second, third, fourth],
-            };
+            return Self::few_four(first, second, third, fourth);
         };
         let mut bounds = [first, second, third, fourth]
             .into_iter()

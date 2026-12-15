@@ -58,7 +58,11 @@ fn assert_grid_cleared(grid: &CellGrid) {
 
 fn head_tail_max_run(grid: &CellGrid, level: usize, cell: usize) -> Option<usize> {
     let head = grid.levels[level].heads[cell]?;
-    Some(grid.links[head.link()].tail_max_run)
+    Some(grid.links[head.link()].tail_max_run.run())
+}
+
+fn stamp_run(stamp: Option<RunStamp>) -> Option<usize> {
+    stamp.map(RunStamp::run)
 }
 
 #[test]
@@ -79,7 +83,7 @@ fn clear_resets_touched_words_rows_bounds_level_max_runs_and_head_tail_max_runs(
     assert_grid_cleared(&packed);
     packed.insert(pixel_box(square(0, 0, 8)?, packed_extent)?, 2)?;
     assert_eq!(query(&packed, square(0, 0, 64)?, packed_extent)?, Some(2));
-    assert_eq!(packed.levels[0].max_run, Some(2));
+    assert_eq!(stamp_run(packed.levels[0].max_run), Some(2));
     assert_eq!(packed.levels[0].touched_words.len(), 1);
     assert_eq!(head_tail_max_run(&packed, 0, 0), Some(2));
     packed.insert(pixel_box(square(8, 0, 8)?, packed_extent)?, 0)?;
@@ -98,7 +102,7 @@ fn clear_resets_touched_words_rows_bounds_level_max_runs_and_head_tail_max_runs(
     sparse.insert(pixel_box(square(100, 100, 2)?, extent)?, 2)?;
     assert_eq!(query(&sparse, square(100, 100, 2)?, extent)?, Some(2));
     let sparse_level = &sparse.levels[0];
-    assert_eq!(sparse_level.max_run, Some(2));
+    assert_eq!(stamp_run(sparse_level.max_run), Some(2));
     assert_eq!(sparse_level.touched_words.len(), 1);
     assert_eq!(
         head_tail_max_run(&sparse, 0, 50 * sparse_level.columns + 50),
@@ -166,7 +170,7 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
     let mut cursor = grid.levels[0].heads[0];
     while let Some(id) = cursor {
         let entry = grid.links[id.link()];
-        chain.push((entry.run, entry.tail_max_run));
+        chain.push((entry.run.run(), entry.tail_max_run.run()));
         cursor = entry.next;
     }
     assert_eq!(
@@ -314,9 +318,9 @@ fn word_max_run_tracks_per_word_maximum_prunes_and_resets_after_clear()
 
     assert_eq!(query(&grid, rect_at(0, 0, 512, 2)?, extent)?, Some(30));
     let level = &grid.levels[0];
-    assert_eq!(level.word_max_run[0], 10);
-    assert_eq!(level.word_max_run[1], 30);
-    assert_eq!(level.word_max_run[2], 15);
+    assert_eq!(stamp_run(level.word_max_run[0]), Some(10));
+    assert_eq!(stamp_run(level.word_max_run[1]), Some(30));
+    assert_eq!(stamp_run(level.word_max_run[2]), Some(15));
 
     assert_eq!(
         query_many(
@@ -352,8 +356,8 @@ fn word_max_run_tracks_per_word_maximum_prunes_and_resets_after_clear()
     grid.insert(pixel_box(square(128, 0, 2)?, extent)?, 2)?;
     assert_eq!(query(&grid, rect_at(0, 0, 128, 2)?, extent)?, Some(1));
     assert_eq!(query(&grid, rect_at(128, 0, 128, 2)?, extent)?, Some(2));
-    assert_eq!(grid.levels[0].word_max_run[0], 1);
-    assert_eq!(grid.levels[0].word_max_run[1], 2);
+    assert_eq!(stamp_run(grid.levels[0].word_max_run[0]), Some(1));
+    assert_eq!(stamp_run(grid.levels[0].word_max_run[1]), Some(2));
     assert_eq!(
         query_many(
             &grid,
@@ -377,9 +381,9 @@ fn row_max_run_and_level_bounds_prune_and_reset_after_clear() -> Result<(), Grid
     grid.insert(pixel_box(square(64, 64, 32)?, extent)?, 5)?;
 
     let fine = &grid.levels[0];
-    assert_eq!(fine.row_max_run[0], Some(3));
-    assert_eq!(fine.row_max_run[1], None);
-    assert_eq!(fine.row_max_run[2], Some(9));
+    assert_eq!(stamp_run(fine.row_max_run[0]), Some(3));
+    assert_eq!(stamp_run(fine.row_max_run[1]), None);
+    assert_eq!(stamp_run(fine.row_max_run[2]), Some(9));
     assert_eq!(fine.touched_rows.len(), 2);
     assert_eq!(
         fine.bounds,
@@ -445,4 +449,44 @@ fn malformed_and_out_of_extent_boxes_do_not_panic() -> Result<(), GridTestFailur
     }
     grid.sync_from(&[])?;
     Ok(())
+}
+
+#[test]
+fn duplicate_enclosing_head_in_same_run_skips_link_while_non_enclosing_inserts()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(128, 128)?;
+    let mut grid = CellGrid::new(extent, cell_side(32)?)?;
+    grid.insert(pixel_box(square(0, 0, 16)?, extent)?, 4)?;
+    let links_after_first = grid.links.len();
+    grid.insert(pixel_box(square(2, 2, 10)?, extent)?, 4)?;
+    assert_eq!(grid.links.len(), links_after_first);
+    grid.insert(pixel_box(square(0, 0, 16)?, extent)?, 4)?;
+    assert_eq!(grid.links.len(), links_after_first);
+    assert_eq!(query(&grid, square(4, 4, 4)?, extent)?, Some(4));
+
+    grid.insert(pixel_box(square(12, 12, 10)?, extent)?, 4)?;
+    assert_eq!(grid.links.len(), links_after_first + 1);
+    assert_eq!(query(&grid, square(18, 18, 4)?, extent)?, Some(4));
+
+    grid.insert(pixel_box(square(2, 2, 10)?, extent)?, 5)?;
+    assert_eq!(grid.links.len(), links_after_first + 2);
+    assert_eq!(query(&grid, square(4, 4, 4)?, extent)?, Some(5));
+    assert_eq!(query(&grid, square(18, 18, 4)?, extent)?, Some(4));
+
+    grid.clear();
+    grid.insert(pixel_box(square(2, 2, 10)?, extent)?, 4)?;
+    assert_eq!(grid.links.len(), 1);
+    assert_eq!(query(&grid, square(4, 4, 4)?, extent)?, Some(4));
+    assert_eq!(query(&grid, square(14, 14, 2)?, extent)?, None);
+    Ok(())
+}
+
+#[test]
+fn run_stamp_overflow_reports_drawn_runs() {
+    assert!(matches!(
+        RunStamp::of(usize::MAX),
+        Err(GpuDrawError::TooLarge {
+            value: CountedValue::DrawnRuns,
+        })
+    ));
 }

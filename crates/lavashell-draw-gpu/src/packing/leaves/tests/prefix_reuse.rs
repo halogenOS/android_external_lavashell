@@ -64,7 +64,7 @@ fn assert_range_matches(
     );
     assert_eq!(actual.op_ends, expected.op_ends);
     assert_eq!(actual.pieces.len(), expected.pieces.len());
-    for (left_pieces, right_pieces) in actual.pieces.iter().zip(&expected.pieces) {
+    for (left_pieces, right_pieces) in actual.pieces.iter().zip(expected.pieces.iter()) {
         assert_eq!(left_pieces.len(), right_pieces.len());
         for (left, right) in left_pieces.iter().zip(right_pieces) {
             assert_eq!(left.instances, right.instances);

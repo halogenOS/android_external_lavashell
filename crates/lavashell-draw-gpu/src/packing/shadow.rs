@@ -172,23 +172,24 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         };
         if params.interior() == ShadowInterior::Cut {
             let clip = self.clip_within(op.clip(), ClipRegion::rect(quad))?;
-            let clip_holes = self.clip_cutout_holes(op.clip()).to_vec();
-            return self
-                .cut_shadow_pieces(
-                    op,
-                    CutShadowSpec {
-                        caster,
-                        cutout: caster,
-                        params,
-                        quad,
-                        clip: CutShadowClip::Op {
-                            clip,
-                            stack: op.clip(),
+            return self.with_clip_cutout_holes(op.clip(), |packing, clip_holes| {
+                packing
+                    .cut_shadow_pieces(
+                        op,
+                        CutShadowSpec {
+                            caster,
+                            cutout: caster,
+                            params,
+                            quad,
+                            clip: CutShadowClip::Op {
+                                clip,
+                                stack: op.clip(),
+                            },
+                            clip_holes,
                         },
-                        clip_holes: &clip_holes,
-                    },
-                )
-                .map(Some);
+                    )
+                    .map(Some)
+            });
         }
         let Some((cutout, residual)) = self.extract_outside_shadow_cutout(op.clip(), quad)? else {
             return Ok(None);

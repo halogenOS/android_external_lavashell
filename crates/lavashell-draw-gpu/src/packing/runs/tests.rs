@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::error::CountedValue;
-use crate::steps::ProgramSight;
-use lavashell_draw::{AtlasFormat, DrawError, PixelRect};
-use lavashell_draw_shaders::ShaderFeature;
+use crate::glyph_pages::AtlasPage;
+use crate::packing::drawn_quads::DrawnQuads;
+use crate::steps::{DrawRun, ImageTexture, ProgramSight, Shading};
+use lavashell_draw::{AtlasFormat, DrawError, PixelRect, ProgramId};
+use lavashell_draw_shaders::{
+    Brushing, Coverage, ProgramBrushing, ShaderFeature, ShaderFeatures, ShaderGroup,
+};
 use lavashell_enum_values::FlagSet;
 use lavashell_test_draw_gpu::StandInSampling;
 use std::collections::HashMap;
@@ -166,15 +170,23 @@ fn planned_by_in(
     routing: &mut PieceRouting<'_>,
 ) -> Result<PlannedPass, RunTestFailure> {
     let mut order = Vec::new();
+    let mut runs = Vec::new();
     let dual_source = DualSource::Supported;
-    let runs = pieces.plan_runs(extent, scissor, dual_source, routing, |pieces| {
-        let count = |order: &Vec<u32>| {
-            u32::try_from(order.len()).map_err(GpuDrawError::range(CountedValue::InstanceCount))
-        };
-        let first = count(&order)?;
-        order.extend(pieces.iter().flat_map(|(_, instances)| instances.clone()));
-        Ok(first..count(&order)?)
-    })?;
+    pieces.plan_runs_into(
+        extent,
+        scissor,
+        dual_source,
+        routing,
+        |pieces| {
+            let count = |order: &Vec<u32>| {
+                u32::try_from(order.len()).map_err(GpuDrawError::range(CountedValue::InstanceCount))
+            };
+            let first = count(&order)?;
+            order.extend(pieces.iter().flat_map(|(_, instances)| instances.clone()));
+            Ok(first..count(&order)?)
+        },
+        &mut runs,
+    )?;
     Ok(PlannedPass { runs, order })
 }
 
@@ -633,4 +645,5 @@ fn no_piece_joins_a_run_across_a_closed_run() -> Result<(), RunTestFailure> {
 mod coalescing;
 mod coverage_program_pieces;
 mod earliest_joining;
+mod error_recovery;
 mod tight_scissors;

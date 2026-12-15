@@ -71,7 +71,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     } else {
                         return None;
                     }
-                } else if packed.pieces[op_index].is_empty() && old_end.header == old_start.header {
+                } else if packed.pieces.op_pieces(op_index).is_empty()
+                    && old_end.header == old_start.header
+                {
                     TailHeaderAction::AlreadyPresent
                 } else {
                     return None;
@@ -123,7 +125,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             .instances
             .extend_from_slice(&packed.range.instances[old_start.instances..old_end.instances]);
         if old_start.inputs < old_end.inputs {
-            self.inputs.extend(
+            self.data.inputs_scratch.extend(
                 packed.inputs[old_start.inputs..old_end.inputs]
                     .iter()
                     .cloned(),
@@ -131,20 +133,21 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             out.reused_input_ranges
                 .push(old_start.inputs..old_end.inputs);
         }
-        out.pieces.push(
-            packed.pieces[op_index]
+        out.pieces.extend_op(
+            packed
+                .pieces
+                .op_pieces(op_index)
                 .iter()
                 .map(|piece| OpPiece {
                     range: RangeId::Leaf(leaf_index),
                     instances: (piece.instances.start - old_inst_start + new_inst_start)
                         ..(piece.instances.end - old_inst_start + new_inst_start),
                     ..piece.clone()
-                })
-                .collect(),
+                }),
         );
         out.op_ends.push(OpPackEnd::capture(
             self.range_ref(),
-            self.inputs.len(),
+            self.data.inputs_scratch.len(),
             old_end.geometry_tables.added_by_op(),
             OpReuseEligibility::PrefixAndTail,
         ));

@@ -29,6 +29,10 @@ enum LeafPackTestFailure {
     IntegerRange(#[from] TryFromIntError),
     #[error("expected a resident packed leaf in instance space")]
     MissingResidentLeaf,
+    #[error("no glyph face identifier is available")]
+    ExhaustedGlyphFaces,
+    #[error("expected a non-empty glyph run")]
+    EmptyGlyphRun,
 }
 
 fn pack_leaf_at(

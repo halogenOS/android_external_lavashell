@@ -56,9 +56,29 @@ impl PassPixelBoxes {
         self.ends.clear();
     }
 
+    pub(in super::super) fn reserve_items(&mut self, count: usize) {
+        self.ends.reserve(count);
+        self.boxes.reserve(count);
+    }
+
     pub(in super::super) fn push_drawn(&mut self, drawn: &DrawnQuads, extent: PixelExtent) {
-        self.boxes
-            .extend((drawn.iter()).filter_map(|rect| PixelBox::from_rect(rect, extent)));
+        match drawn {
+            DrawnQuads::Empty => {}
+            DrawnQuads::One(rect) => {
+                if let Some(pixels) = PixelBox::from_rect(*rect, extent) {
+                    self.boxes.push(pixels);
+                }
+            }
+            DrawnQuads::Many { bounds, .. } if PixelBox::from_rect(*bounds, extent).is_none() => {}
+            DrawnQuads::Few { .. } | DrawnQuads::Many { .. } => {
+                self.boxes.reserve(drawn.len());
+                self.boxes.extend(
+                    drawn
+                        .iter()
+                        .filter_map(|rect| PixelBox::from_rect(rect, extent)),
+                );
+            }
+        }
         self.ends.push(self.boxes.len());
     }
 
@@ -104,6 +124,13 @@ impl PixelBox {
 
     pub(super) fn overlaps(self, other: Self) -> bool {
         self.intersection(other).is_some()
+    }
+
+    pub(super) const fn encloses(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.right >= other.right
+            && self.top <= other.top
+            && self.bottom >= other.bottom
     }
 
     pub(super) fn union(self, other: Self) -> Self {

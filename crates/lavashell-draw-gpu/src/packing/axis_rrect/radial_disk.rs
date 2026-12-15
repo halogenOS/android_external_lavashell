@@ -3,7 +3,15 @@ mod clearance;
 
 use super::geometry::AxisRrectGeometry;
 use super::split::{fragment_quad_count, trim_outside};
+use super::{AxisPieceSpec, AxisPlacementDependence, PromotedAxisShape};
 use crate::WorkingSpace;
+use crate::error::GpuDrawError;
+use crate::frame_inputs::ExternalSamplingKey;
+use crate::packing::Packing;
+use crate::packing::geometry::quads_bounds_f32;
+use crate::packing::leaves::OpPieceSink;
+use crate::packing::needs::PieceNeeds;
+use crate::packing::outlines::{PackedClip, rect_shape_words_for};
 use clearance::{CutEdges, shape_disk_clearance};
 use lavashell_draw::{
     BlendMode, Brush, DrawError, GradientExtend, GradientKind, GradientSpec, GradientStop, Paint,
@@ -18,6 +26,12 @@ const SIMILARITY_TOLERANCE: f64 = 16.0 * f64::EPSILON;
 const FRAGMENT_QUAD_PIXELS: f64 = 4.0;
 const MIN_ABSOLUTE_QUAD_SAVING: f64 = 16.0;
 const MIN_RELATIVE_QUAD_SAVING: f64 = 1.0 / 256.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RadialDiskPack {
+    Packed,
+    Ineligible,
+}
 
 #[derive(Clone, Copy)]
 struct StraightClip {
@@ -335,4 +349,47 @@ pub(super) fn cover_disk_with_rects(
         covered.extend(bands);
     }
     Ok(covered)
+}
+
+impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
+    pub(super) fn try_radial_disk_pieces(
+        &mut self,
+        op: &PrimitiveOp,
+        shape: PromotedAxisShape,
+        quads: &[PixelRect],
+        clip: PackedClip,
+        dependence: AxisPlacementDependence,
+        out: &mut OpPieceSink<'_, Sampling>,
+    ) -> Result<RadialDiskPack, GpuDrawError> {
+        let narrowed = AxisRrectGeometry::from_record(shape.record);
+        let Some(disk) = zero_edge_radial_disk(op, &shape.geometry, &narrowed, self.working_space)
+        else {
+            return Ok(RadialDiskPack::Ineligible);
+        };
+        let cover = cover_disk_with_rects(disk, quads)?;
+        if cover.is_empty() {
+            return Ok(RadialDiskPack::Packed);
+        }
+        let clip = match quads_bounds_f32(cover.iter().copied())? {
+            Some(bounds) => clip.without_redundant_box_clip(bounds),
+            None => clip,
+        };
+        let shape_words = rect_shape_words_for(
+            shape.packed.at,
+            disk.effective_bounds(shape.record.bounds),
+            &cover,
+        )?;
+        self.pack_axis_quads(
+            op,
+            &cover,
+            AxisPieceSpec {
+                shape: shape_words,
+                clip,
+                shape_needs: PieceNeeds::default(),
+                axis_placement: dependence,
+            },
+            out,
+        )?;
+        Ok(RadialDiskPack::Packed)
+    }
 }

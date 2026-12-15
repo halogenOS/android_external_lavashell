@@ -2,13 +2,12 @@
 mod tail;
 
 use super::{
-    LeafHeader, PackedLeaf, PackedLeafParts, PlacedLeaf, PlacementCompatibility, PlanLeafView,
-    StoredLeafOps,
+    LeafHeader, LeafOpPieces, PackedLeaf, PackedLeafParts, PlacedLeaf, PlacementCompatibility,
+    PlanLeafView, StoredLeafOps,
 };
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::instance_space::{InstanceSpace, LeafKey};
-use crate::packing::geometry::OpPiece;
 use crate::packing::path_mask::PathMaskClipSupport;
 use crate::packing::range::{HEADER_RECORDS, RangePack};
 use crate::packing::{Packing, RangeId};
@@ -96,7 +95,7 @@ pub(super) fn op_pack_start(op_ends: &[OpPackEnd], op_index: usize) -> OpPackEnd
 }
 
 pub(super) struct PackedLeafOps<Sampling> {
-    pub(super) pieces: Vec<Vec<OpPiece<Sampling>>>,
+    pub(super) pieces: LeafOpPieces<Sampling>,
     pub(super) op_ends: Vec<OpPackEnd>,
     pub(super) path_mask_support: Vec<PathMaskClipSupport>,
     pub(super) reused_input_ranges: Vec<Range<usize>>,
@@ -159,7 +158,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             }
         }
         let header = LeafHeader::try_from_slice(&self.data.leaf_range.header)?;
-        let inputs = std::mem::take(&mut self.inputs);
+        let inputs = self.data.inputs_scratch.drain(..).collect();
         let packed = PackedLeaf::new(PackedLeafParts {
             working_space: self.working_space,
             lowering: leaf.lowering().cloned(),
@@ -182,11 +181,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn pack_leaf_op(
         &mut self,
         op: &PrimitiveOp,
-    ) -> Result<(Vec<OpPiece<Sampling>>, OpPackEnd), GpuDrawError> {
+        pieces: &mut LeafOpPieces<Sampling>,
+    ) -> Result<OpPackEnd, GpuDrawError> {
         self.op_used_optional_fallback = false;
         self.range().clear_reused_geometry_record();
         let tables_before = self.range_ref().geometry_table_entries();
-        let pieces = self.op_pieces(op)?;
+        pieces.push_op(|out| self.op_pieces_into(op, out))?;
         let range = self.range_ref();
         let op_has_geometry_tables = range.geometry_table_entries() > tables_before;
         let reuse = if range.has_shared_geometry_tables()
@@ -199,8 +199,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         } else {
             OpReuseEligibility::PrefixAndTail
         };
-        let end = OpPackEnd::capture(range, self.inputs.len(), op_has_geometry_tables, reuse);
-        Ok((pieces, end))
+        Ok(OpPackEnd::capture(
+            range,
+            self.data.inputs_scratch.len(),
+            op_has_geometry_tables,
+            reuse,
+        ))
     }
 
     pub(super) fn match_reusable_op<Header>(
@@ -304,7 +308,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                             next_mapped[slot] = true;
                             next_placements[slot] = new_placement;
                         }
-                    } else if !packed.pieces[op_index].is_empty() || end.header != prev_header {
+                    } else if !packed.pieces.op_pieces(op_index).is_empty()
+                        || end.header != prev_header
+                    {
                         return None;
                     }
                     if !next_mapped[..end.header].iter().all(|&filled| filled) {
@@ -341,7 +347,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         block: usize,
     ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
         self.target = RangeId::Leaf(index);
-        self.inputs.clear();
+        self.data.inputs_scratch.clear();
         let result = self.fill_leaf_with_diff(packed, plan, leaf, index, block);
         self.target = RangeId::Frame;
         result
@@ -360,7 +366,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let prefix = self.match_reused_prefix(packed, leaf_view)?;
         self.range().restart_leaf(block)?;
         let mut out = PackedLeafOps {
-            pieces: Vec::with_capacity(ops.len()),
+            pieces: LeafOpPieces::with_op_capacity(ops.len()),
             op_ends: Vec::with_capacity(ops.len()),
             path_mask_support: Vec::with_capacity(ops.len()),
             reused_input_ranges: Vec::new(),
@@ -379,21 +385,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 .extend_from_slice(&packed.range.instances[..prefix.end.instances]);
             self.range().restore_header(prefix.header.as_slice())?;
             if prefix.end.inputs > 0 {
-                self.inputs
+                self.data
+                    .inputs_scratch
                     .extend(packed.inputs[..prefix.end.inputs].iter().cloned());
                 out.reused_input_ranges.push(0..prefix.end.inputs);
             }
-            for op_pieces in &packed.pieces[..prefix.len] {
-                out.pieces.push(
-                    op_pieces
-                        .iter()
-                        .map(|piece| OpPiece {
-                            range: RangeId::Leaf(index),
-                            ..piece.clone()
-                        })
-                        .collect(),
-                );
-            }
+            out.pieces
+                .extend_prefix_with_range(&packed.pieces, prefix.len, RangeId::Leaf(index));
             out.op_ends.extend_from_slice(&packed.op_ends[..prefix.len]);
             out.path_mask_support
                 .extend_from_slice(&packed.path_mask_support[..prefix.len]);
@@ -407,9 +405,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             {
                 continue;
             }
-            let (op_pieces, op_end) =
-                leaf_view.with_packed_op(op_index, |packed_op| self.pack_leaf_op(packed_op))?;
-            out.pieces.push(op_pieces);
+            let op_end = leaf_view.with_packed_op(op_index, |packed_op| {
+                self.pack_leaf_op(packed_op, &mut out.pieces)
+            })?;
             out.op_ends.push(op_end);
             let placement = leaf_view.op_placement(op);
             out.path_mask_support

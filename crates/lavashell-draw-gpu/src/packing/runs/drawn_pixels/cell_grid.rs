@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{CellSide, PixelBox, PixelBoxQuery, RunQueryBounds, too_many};
-use crate::error::GpuDrawError;
+use crate::error::{CountedValue, GpuDrawError};
 use lavashell_draw::{PixelExtent, widen_u32_to_usize};
 use std::num::NonZeroU32;
 use std::ops::{ControlFlow, Range};
@@ -23,15 +23,18 @@ struct GridLevel {
     cell_side: CellSide,
     columns: usize,
     words_per_row: u32,
-    max_run: Option<usize>,
+    max_run: Option<RunStamp>,
     bounds: Option<PixelBox>,
-    row_max_run: Vec<Option<usize>>,
+    row_max_run: Vec<Option<RunStamp>>,
     touched_rows: Vec<u32>,
     occupied: Vec<u64>,
-    word_max_run: Vec<usize>,
+    word_max_run: Vec<Option<RunStamp>>,
     touched_words: Vec<u32>,
     heads: Vec<Option<LinkId>>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RunStamp(NonZeroU32);
 
 #[derive(Clone, Copy, Debug)]
 struct LinkId(NonZeroU32);
@@ -40,8 +43,8 @@ struct LinkId(NonZeroU32);
 struct CellLink {
     pixels: PixelBox,
     next: Option<LinkId>,
-    run: usize,
-    tail_max_run: usize,
+    run: RunStamp,
+    tail_max_run: RunStamp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,63 @@ struct CellSlot {
     cell: usize,
     word: u32,
     bit: u64,
+}
+
+struct RowSlices<'level> {
+    occupied: &'level [u64],
+    word_max: &'level [Option<RunStamp>],
+    heads: &'level [Option<LinkId>],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColumnWordSpan {
+    word_start: usize,
+    word_end: usize,
+    first_mask: u64,
+    last_mask: u64,
+    single_mask: u64,
+}
+
+impl ColumnWordSpan {
+    fn from_columns(columns: Range<u32>, max_columns: usize, words_per_row: usize) -> Option<Self> {
+        let col_start = widen_u32_to_usize(columns.start);
+        let col_end = widen_u32_to_usize(columns.end).min(max_columns);
+        if col_start >= col_end {
+            return None;
+        }
+        let word_start = col_start >> WORD_SHIFT;
+        let word_end = col_end.div_ceil(WORD_BITS).min(words_per_row);
+        if word_start >= word_end {
+            return None;
+        }
+        let first_mask = u64::MAX << (col_start & WORD_MASK);
+        let last_bits = col_end & WORD_MASK;
+        let last_mask = if last_bits == 0 {
+            u64::MAX
+        } else {
+            (1_u64 << last_bits) - 1
+        };
+        Some(Self {
+            word_start,
+            word_end,
+            first_mask,
+            last_mask,
+            single_mask: first_mask & last_mask,
+        })
+    }
+
+    const fn mask_for(self, word_offset: usize) -> u64 {
+        let word_count = self.word_end - self.word_start;
+        if word_count == 1 {
+            self.single_mask
+        } else if word_offset == 0 {
+            self.first_mask
+        } else if word_offset + 1 == word_count {
+            self.last_mask
+        } else {
+            u64::MAX
+        }
+    }
 }
 
 fn level_holding_mut(levels: &mut [GridLevel], pixels: PixelBox) -> Option<&mut GridLevel> {
@@ -60,11 +120,33 @@ fn level_holding_mut(levels: &mut [GridLevel], pixels: PixelBox) -> Option<&mut 
     levels.get_mut(index)
 }
 
-fn bits_below(bit: usize) -> u64 {
-    u32::try_from(bit)
-        .ok()
-        .and_then(|shift| 1_u64.checked_shl(shift))
-        .map_or(u64::MAX, |high| high - 1)
+impl RunStamp {
+    const MAX: Self = Self(NonZeroU32::MAX);
+
+    fn try_from_run(run: usize) -> Option<Self> {
+        let run = u32::try_from(run).ok()?;
+        NonZeroU32::MIN.checked_add(run).map(Self)
+    }
+
+    fn of(run: usize) -> Result<Self, GpuDrawError> {
+        Self::try_from_run(run).ok_or(GpuDrawError::TooLarge {
+            value: CountedValue::DrawnRuns,
+        })
+    }
+
+    fn clamp_from(run: usize) -> Self {
+        Self::try_from_run(run).unwrap_or(Self::MAX)
+    }
+
+    const fn run(self) -> usize {
+        widen_u32_to_usize(self.0.get() - 1)
+    }
+}
+
+fn found_better(threshold: Option<RunStamp>, after: Option<RunStamp>) -> Option<usize> {
+    threshold
+        .filter(|&found| Some(found) > after)
+        .map(RunStamp::run)
 }
 
 const fn extent_box(extent: PixelExtent) -> PixelBox {
@@ -152,6 +234,7 @@ impl CellGrid {
     }
 
     fn insert(&mut self, pixels: PixelBox, run: usize) -> Result<(), GpuDrawError> {
+        let stamp = RunStamp::of(run)?;
         let Some(pixels) = pixels.intersection(extent_box(self.extent)) else {
             return Ok(());
         };
@@ -162,7 +245,7 @@ impl CellGrid {
             return Ok(());
         };
         let (rows, columns) = level.cells_of(pixels);
-        level.max_run = level.max_run.max(Some(run));
+        level.max_run = level.max_run.max(Some(stamp));
         level.bounds = Some(match level.bounds {
             Some(bounds) => bounds.union(pixels),
             None => pixels,
@@ -173,16 +256,15 @@ impl CellGrid {
                 break;
             };
             match row_slot {
-                Some(max_run) => *max_run = (*max_run).max(run),
+                Some(max_run) => *max_run = (*max_run).max(stamp),
                 slot @ None => {
-                    *slot = Some(run);
+                    *slot = Some(stamp);
                     level.touched_rows.push(row);
                 }
             }
             let row_cell = row_index.checked_mul(level.columns).ok_or_else(too_many)?;
             let row_word = row.checked_mul(level.words_per_row).ok_or_else(too_many)?;
             for column in columns.clone() {
-                let link = LinkId::of(self.links.len())?;
                 let slot = CellSlot {
                     cell: row_cell
                         .checked_add(widen_u32_to_usize(column))
@@ -192,16 +274,7 @@ impl CellGrid {
                         .ok_or_else(too_many)?,
                     bit: 1_u64 << (widen_u32_to_usize(column) & WORD_MASK),
                 };
-                let next = level.link_cell(slot, link, run)?;
-                let tail_max_run = next
-                    .and_then(|prev| self.links.get(prev.link()))
-                    .map_or(run, |entry| entry.tail_max_run.max(run));
-                self.links.push(CellLink {
-                    pixels,
-                    next,
-                    run,
-                    tail_max_run,
-                });
+                level.insert_cell(slot, pixels, stamp, &mut self.links)?;
             }
         }
         Ok(())
@@ -212,8 +285,12 @@ impl CellGrid {
         query: PixelBoxQuery<'_>,
         bounds: RunQueryBounds,
     ) -> Option<usize> {
-        let mut best = None;
-        let mut threshold = bounds.after;
+        let after = match bounds.after {
+            None => None,
+            Some(after) => Some(RunStamp::try_from_run(after)?),
+        };
+        let mut threshold = after;
+        let stop_at = RunStamp::clamp_from(bounds.stop_at);
         let active_levels = self.levels.get(self.start_level..)?;
         for level in active_levels.iter().rev() {
             if level.max_run <= threshold {
@@ -230,97 +307,80 @@ impl CellGrid {
                     continue;
                 };
                 if self
-                    .query_level(level, clipped, bounds.stop_at, &mut best, &mut threshold)
+                    .query_level(level, clipped, stop_at, &mut threshold)
                     .is_break()
                 {
-                    return best;
+                    return found_better(threshold, after);
                 }
                 if level.max_run <= threshold {
                     break;
                 }
             }
         }
-        best
+        found_better(threshold, after)
     }
 
     fn query_level(
         &self,
         level: &GridLevel,
         pixels: PixelBox,
-        stop_at: usize,
-        best: &mut Option<usize>,
-        threshold: &mut Option<usize>,
+        stop_at: RunStamp,
+        threshold: &mut Option<RunStamp>,
     ) -> ControlFlow<()> {
         let (rows, columns) = level.cells_of(pixels);
-        let (col_start, col_end) = (
-            widen_u32_to_usize(columns.start),
-            widen_u32_to_usize(columns.end),
-        );
-        if col_start >= col_end {
-            return ControlFlow::Continue(());
-        }
-        let words = (col_start >> WORD_SHIFT)..col_end.div_ceil(WORD_BITS);
         let words_per_row = widen_u32_to_usize(level.words_per_row);
-        'level: for row in widen_u32_to_usize(rows.start)..widen_u32_to_usize(rows.end) {
-            let Some(&row_max) = level.row_max_run.get(row) else {
-                break;
-            };
+        let Some(span) = ColumnWordSpan::from_columns(columns, level.columns, words_per_row) else {
+            return ControlFlow::Continue(());
+        };
+        let row_start = widen_u32_to_usize(rows.start);
+        let row_end = widen_u32_to_usize(rows.end).min(level.row_max_run.len());
+        let Some(row_max_slice) = level.row_max_run.get(row_start..row_end) else {
+            return ControlFlow::Continue(());
+        };
+        'level: for (row_offset, &row_max) in row_max_slice.iter().enumerate() {
             if row_max <= *threshold {
                 continue;
             }
-            let Some(row_word) = row.checked_mul(words_per_row) else {
+            let Some(row) = row_start.checked_add(row_offset) else {
                 break;
             };
-            let Some(row_cell) = row.checked_mul(level.columns) else {
+            let Some(slices) = level.row_slices(row, span) else {
                 break;
             };
-            for word_at in words.clone() {
-                let Some(first) = word_at.checked_shl(WORD_SHIFT) else {
-                    break;
-                };
-                let within = bits_below(col_end.saturating_sub(first))
-                    & !bits_below(col_start.saturating_sub(first));
-                let Some(word_index) = row_word.checked_add(word_at) else {
-                    break;
-                };
-                let Some(&occupied_word) = level.occupied.get(word_index) else {
-                    break;
-                };
-                let mut word = occupied_word & within;
-                if word == 0 {
+            for (word_offset, (&occupied_word, &word_max)) in
+                slices.occupied.iter().zip(slices.word_max).enumerate()
+            {
+                let mut word = occupied_word & span.mask_for(word_offset);
+                if word == 0 || word_max <= *threshold {
                     continue;
                 }
-                let Some(&word_max) = level.word_max_run.get(word_index) else {
-                    break;
-                };
-                if threshold.is_some_and(|min| word_max <= min) {
-                    continue;
-                }
-                let Some(word_cell) = row_cell.checked_add(first) else {
+                let Some(first) = span
+                    .word_start
+                    .checked_add(word_offset)
+                    .and_then(|word_index| word_index.checked_mul(WORD_BITS))
+                else {
                     break;
                 };
                 'word: while word != 0 {
-                    let Some(cell) =
-                        word_cell.checked_add(widen_u32_to_usize(word.trailing_zeros()))
+                    let Some(cell) = first.checked_add(widen_u32_to_usize(word.trailing_zeros()))
                     else {
                         break;
                     };
                     word &= word - 1;
-                    let mut link = level.heads.get(cell).copied().flatten();
+                    let mut link = slices.heads.get(cell).copied().flatten();
                     while let Some(id) = link {
                         let Some(&entry) = self.links.get(id.link()) else {
                             break;
                         };
-                        if threshold.is_some_and(|min| entry.tail_max_run <= min) {
+                        if Some(entry.tail_max_run) <= *threshold {
                             break;
                         }
                         link = entry.next;
-                        if threshold.is_some_and(|min| entry.run <= min) {
+                        if Some(entry.run) <= *threshold {
                             continue;
                         }
                         if entry.pixels.overlaps(pixels) {
-                            *best = Some(entry.run);
-                            *threshold = *best;
+                            *threshold = Some(entry.run);
                             if entry.run >= stop_at {
                                 return ControlFlow::Break(());
                             }
@@ -330,7 +390,7 @@ impl CellGrid {
                             if row_max <= *threshold {
                                 continue 'level;
                             }
-                            if word_max <= entry.run {
+                            if word_max <= *threshold {
                                 break 'word;
                             }
                             if entry.run == entry.tail_max_run {
@@ -384,7 +444,7 @@ impl GridLevel {
             row_max_run: vec![None; rows],
             touched_rows: Vec::new(),
             occupied: vec![0; word_count],
-            word_max_run: vec![0; word_count],
+            word_max_run: vec![None; word_count],
             touched_words: Vec::new(),
             heads: vec![None; cell_count],
         })
@@ -396,31 +456,63 @@ impl GridLevel {
         (rows, columns)
     }
 
-    fn link_cell(
+    fn row_slices(&self, row: usize, span: ColumnWordSpan) -> Option<RowSlices<'_>> {
+        let words_per_row = widen_u32_to_usize(self.words_per_row);
+        let row_word = row.checked_mul(words_per_row)?;
+        let word_start = row_word.checked_add(span.word_start)?;
+        let word_end = row_word.checked_add(span.word_end)?;
+        let row_cell = row.checked_mul(self.columns)?;
+        let row_cell_end = row_cell.checked_add(self.columns)?;
+        Some(RowSlices {
+            occupied: self.occupied.get(word_start..word_end)?,
+            word_max: self.word_max_run.get(word_start..word_end)?,
+            heads: self.heads.get(row_cell..row_cell_end)?,
+        })
+    }
+
+    fn insert_cell(
         &mut self,
         slot: CellSlot,
-        link: LinkId,
-        run: usize,
-    ) -> Result<Option<LinkId>, GpuDrawError> {
+        pixels: PixelBox,
+        run: RunStamp,
+        links: &mut Vec<CellLink>,
+    ) -> Result<(), GpuDrawError> {
         let word_index = widen_u32_to_usize(slot.word);
         let occupied = self.occupied.get_mut(word_index).ok_or_else(too_many)?;
         let word_max = self.word_max_run.get_mut(word_index).ok_or_else(too_many)?;
         let head = self.heads.get_mut(slot.cell).ok_or_else(too_many)?;
         let previous = *occupied;
+        if previous & slot.bit != 0
+            && let Some(existing) = head.and_then(|id| links.get(id.link()))
+            && existing.run == run
+            && existing.pixels.encloses(pixels)
+        {
+            return Ok(());
+        }
+        let link = LinkId::of(links.len())?;
         if previous == 0 {
             self.touched_words.push(slot.word);
-            *word_max = run;
+            *word_max = Some(run);
         } else {
-            *word_max = (*word_max).max(run);
+            *word_max = (*word_max).max(Some(run));
         }
-        let earlier = if previous & slot.bit == 0 {
+        let next = if previous & slot.bit == 0 {
             *occupied = previous | slot.bit;
             None
         } else {
             *head
         };
         *head = Some(link);
-        Ok(earlier)
+        let tail_max_run = next
+            .and_then(|prev| links.get(prev.link()))
+            .map_or(run, |entry| entry.tail_max_run.max(run));
+        links.push(CellLink {
+            pixels,
+            next,
+            run,
+            tail_max_run,
+        });
+        Ok(())
     }
 }
 

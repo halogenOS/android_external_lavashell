@@ -3,7 +3,9 @@ use super::PlacedOp;
 use super::clustered::BatchSink;
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
-use crate::packing::leaves::{LeafClipInterior, LeafPiecesCursor, OpPieces, leaf_clip_interior};
+use crate::packing::leaves::{
+    LeafClipInterior, LeafPiecesCursor, OpPieceSink, OpPieces, leaf_clip_interior,
+};
 use crate::packing::runs::{PieceBlend, RunPiece};
 use crate::packing::{Packing, RangeId};
 use crate::steps::PassStart;
@@ -29,6 +31,17 @@ struct SharedLeafSegment<'seg> {
     shape_base: usize,
     outline_base: usize,
     placement: Placement,
+}
+
+#[derive(Clone, Copy)]
+struct SharedSliceSegment<'seg> {
+    op_start: usize,
+    slice_start: usize,
+    leaf: &'seg LoweredLeafOps,
+    shape_base: usize,
+    outline_base: usize,
+    placement: Placement,
+    len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +109,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             match segment {
                 BatchOpSegment::Direct { op_start, ops } => {
                     for (offset, op) in ops.iter().enumerate() {
-                        self.emit_direct_op(op_start + offset, op, blend, current_leaf, ctx)?;
+                        self.emit_indexed_op(
+                            op_start + offset,
+                            EmittedOp::Direct(op),
+                            blend,
+                            current_leaf,
+                            ctx,
+                        )?;
                     }
                 }
                 BatchOpSegment::SharedLeaf {
@@ -127,15 +146,51 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     placement,
                     len,
                 } => {
-                    for (offset, op) in leaf.ops()[slice_start..slice_start + len]
-                        .iter()
-                        .enumerate()
-                    {
-                        let rebased = op.rebased(shape_base, outline_base, placement);
-                        self.emit_direct_op(op_start + offset, &rebased, blend, current_leaf, ctx)?;
-                    }
+                    self.emit_shared_slice(
+                        SharedSliceSegment {
+                            op_start,
+                            slice_start,
+                            leaf,
+                            shape_base,
+                            outline_base,
+                            placement,
+                            len,
+                        },
+                        blend,
+                        current_leaf,
+                        ctx,
+                    )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn emit_shared_slice(
+        &mut self,
+        segment: SharedSliceSegment<'_>,
+        blend: BlendMode,
+        current_leaf: &mut Option<LeafPiecesCursor<Sampling>>,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        for (offset, op) in segment.leaf.ops()
+            [segment.slice_start..segment.slice_start + segment.len]
+            .iter()
+            .enumerate()
+        {
+            self.emit_indexed_op(
+                segment.op_start + offset,
+                EmittedOp::Shared {
+                    op,
+                    shapes: segment.leaf.shapes(),
+                    shape_base: segment.shape_base,
+                    outline_base: segment.outline_base,
+                    placement: segment.placement,
+                },
+                blend,
+                current_leaf,
+                ctx,
+            )?;
         }
         Ok(())
     }
@@ -197,20 +252,17 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 outline_base: segment.outline_base,
                 placement: segment.placement,
             };
-            let (op_pieces, op_clip_interior) = match packed.pieces.get(local_index) {
-                Some(pieces) => (
-                    OpPieces::Leaf {
-                        range,
-                        pieces: pieces.as_slice(),
-                    },
+            if let Some(pieces) = packed.pieces.get(local_index) {
+                self.emit_op_pieces(
+                    emitted,
+                    blend,
+                    OpPieces::Leaf { range, pieces },
                     clip_interior,
-                ),
-                None => (
-                    OpPieces::Frame(emitted.with_rebased(|rebased| self.op_pieces(rebased))?),
-                    LeafClipInterior::PerPiece,
-                ),
-            };
-            self.emit_op_pieces(emitted, blend, op_pieces, op_clip_interior, ctx)?;
+                    ctx,
+                )?;
+            } else {
+                self.emit_frame_op(emitted, blend, ctx)?;
+            }
         }
         Ok(())
     }
@@ -229,30 +281,50 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 outline_base: segment.outline_base,
                 placement: segment.placement,
             };
-            let op_pieces =
-                OpPieces::Frame(emitted.with_rebased(|rebased| self.op_pieces(rebased))?);
-            self.emit_op_pieces(emitted, blend, op_pieces, LeafClipInterior::PerPiece, ctx)?;
+            self.emit_frame_op(emitted, blend, ctx)?;
         }
         Ok(())
     }
 
-    fn emit_direct_op(
+    fn emit_indexed_op(
         &mut self,
         index: usize,
-        op: &PrimitiveOp,
+        emitted: EmittedOp<'_>,
         blend: BlendMode,
         current_leaf: &mut Option<LeafPiecesCursor<Sampling>>,
         ctx: &mut BatchEmitContext<'_, Sampling>,
     ) -> Result<(), GpuDrawError> {
-        let (op_pieces, clip_interior) =
-            match LeafPiecesCursor::select(current_leaf, self, ctx.plan, index)? {
-                Some(selected) => selected,
-                None => (
-                    OpPieces::Frame(self.op_pieces(op)?),
+        if let Some((op_pieces, clip_interior)) =
+            LeafPiecesCursor::select(current_leaf, self, ctx.plan, index)?
+        {
+            return self.emit_op_pieces(emitted, blend, op_pieces, clip_interior, ctx);
+        }
+        self.emit_frame_op(emitted, blend, ctx)
+    }
+
+    fn emit_frame_op(
+        &mut self,
+        emitted: EmittedOp<'_>,
+        blend: BlendMode,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let mut scratch = std::mem::take(&mut self.data.op_pieces_scratch);
+        scratch.clear();
+        let result = emitted
+            .with_rebased(|rebased| {
+                self.op_pieces_into(rebased, &mut OpPieceSink::from_vec(&mut scratch))
+            })
+            .and_then(|()| {
+                self.emit_op_pieces(
+                    emitted,
+                    blend,
+                    OpPieces::Frame(&mut scratch),
                     LeafClipInterior::PerPiece,
-                ),
-            };
-        self.emit_op_pieces(EmittedOp::Direct(op), blend, op_pieces, clip_interior, ctx)
+                    ctx,
+                )
+            });
+        self.data.op_pieces_scratch = scratch;
+        result
     }
 
     fn emit_op_pieces(
@@ -316,3 +388,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

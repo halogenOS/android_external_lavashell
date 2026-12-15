@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::word_space::{narrow_to_f32, rect_edges};
-use lavashell_draw::{DrawError, PixelRect, RoundedRectShape};
+use lavashell_draw::{DrawError, PixelRect, PrimitiveShape, RoundedRectShape, ShapeArena, ShapeId};
 use lavashell_draw_shaders::records::AxisRrectRecord;
+
+#[derive(Clone, Copy)]
+pub(in crate::packing) enum AxisShape {
+    RoundedRect(ShapeId),
+    Band { outer: ShapeId, inner: ShapeId },
+}
+
+impl AxisShape {
+    pub(in crate::packing) const fn from_primitive(shape: &PrimitiveShape) -> Option<Self> {
+        match shape {
+            PrimitiveShape::RoundedRect(id) => Some(Self::RoundedRect(*id)),
+            PrimitiveShape::Band { outer, inner } => Some(Self::Band {
+                outer: *outer,
+                inner: *inner,
+            }),
+            PrimitiveShape::Field(_)
+            | PrimitiveShape::Path(_)
+            | PrimitiveShape::Shadow { .. }
+            | PrimitiveShape::Glyphs(_) => None,
+        }
+    }
+
+    pub(in crate::packing) fn outer_geometry(
+        self,
+        shapes: &ShapeArena,
+    ) -> Option<AxisRrectGeometry> {
+        let id = match self {
+            Self::RoundedRect(id) | Self::Band { outer: id, .. } => id,
+        };
+        shapes.shape(id).and_then(AxisRrectGeometry::of)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::packing) enum Containment {

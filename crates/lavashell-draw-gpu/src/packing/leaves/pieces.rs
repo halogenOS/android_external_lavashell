@@ -38,12 +38,141 @@ pub(in crate::packing) struct LeafPiecesCursor<Sampling> {
     clip_interior: LeafClipInterior,
 }
 
+pub(in crate::packing) struct OpPieceSink<'pieces, Sampling> {
+    pieces: &'pieces mut Vec<OpPiece<Sampling>>,
+    start: usize,
+}
+
+impl<'pieces, Sampling> OpPieceSink<'pieces, Sampling> {
+    pub(in crate::packing) const fn from_vec(pieces: &'pieces mut Vec<OpPiece<Sampling>>) -> Self {
+        let start = pieces.len();
+        Self { pieces, start }
+    }
+
+    pub(in crate::packing) fn push(&mut self, piece: OpPiece<Sampling>) {
+        self.pieces.push(piece);
+    }
+
+    pub(in crate::packing) fn extend(
+        &mut self,
+        pieces: impl IntoIterator<Item = OpPiece<Sampling>>,
+    ) {
+        self.pieces.extend(pieces);
+    }
+
+    pub(in crate::packing) const fn len(&self) -> usize {
+        self.pieces.len() - self.start
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::packing) struct LeafOpPieces<Sampling> {
+    pieces: Vec<OpPiece<Sampling>>,
+    ends: Vec<usize>,
+}
+
+impl<Sampling> LeafOpPieces<Sampling> {
+    pub(super) fn with_op_capacity(ops: usize) -> Self {
+        Self {
+            pieces: Vec::with_capacity(ops),
+            ends: Vec::with_capacity(ops),
+        }
+    }
+
+    pub(in crate::packing) const fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(super) const fn total_pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    pub(super) fn push_op<T, E>(
+        &mut self,
+        fill: impl FnOnce(&mut OpPieceSink<'_, Sampling>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let start = self.pieces.len();
+        let mut sink = OpPieceSink {
+            pieces: &mut self.pieces,
+            start,
+        };
+        match fill(&mut sink) {
+            Ok(value) => {
+                self.ends.push(self.pieces.len());
+                Ok(value)
+            }
+            Err(error) => {
+                self.pieces.truncate(start);
+                Err(error)
+            }
+        }
+    }
+
+    fn op_range(&self, op_index: usize) -> Option<Range<usize>> {
+        let &end = self.ends.get(op_index)?;
+        let start = op_index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        Some(start..end)
+    }
+
+    pub(in crate::packing) fn get(&self, op_index: usize) -> Option<&[OpPiece<Sampling>]> {
+        self.pieces.get(self.op_range(op_index)?)
+    }
+
+    pub(super) fn op_pieces(&self, op_index: usize) -> &[OpPiece<Sampling>] {
+        self.get(op_index).unwrap_or(&[])
+    }
+
+    pub(super) fn op_pieces_mut(&mut self, op_index: usize) -> &mut [OpPiece<Sampling>] {
+        self.op_range(op_index)
+            .and_then(|range| self.pieces.get_mut(range))
+            .unwrap_or(&mut [])
+    }
+
+    pub(super) fn extend_op(&mut self, op_pieces: impl IntoIterator<Item = OpPiece<Sampling>>) {
+        self.pieces.extend(op_pieces);
+        self.ends.push(self.pieces.len());
+    }
+
+    pub(super) fn extend_prefix_with_range(
+        &mut self,
+        source: &Self,
+        op_count: usize,
+        range: RangeId,
+    ) where
+        Sampling: Clone,
+    {
+        if op_count == 0 {
+            return;
+        }
+        let base = self.pieces.len();
+        let piece_count = source.ends[op_count - 1];
+        self.pieces.reserve(piece_count);
+        self.pieces
+            .extend(source.pieces[..piece_count].iter().map(|piece| OpPiece {
+                range,
+                ..piece.clone()
+            }));
+        self.ends.reserve(op_count);
+        self.ends
+            .extend(source.ends[..op_count].iter().map(|&end| base + end));
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[OpPiece<Sampling>]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let slice = &self.pieces[start..end];
+            start = end;
+            slice
+        })
+    }
+}
+
 pub(in crate::packing) enum OpPieces<'pieces, Sampling> {
     Leaf {
         range: RangeId,
         pieces: &'pieces [OpPiece<Sampling>],
     },
-    Frame(Vec<OpPiece<Sampling>>),
+    Frame(&'pieces mut Vec<OpPiece<Sampling>>),
 }
 
 impl<Sampling: ExternalSamplingKey> LeafPiecesCursor<Sampling> {
@@ -66,7 +195,7 @@ impl<Sampling: ExternalSamplingKey> LeafPiecesCursor<Sampling> {
         Ok(Some((
             OpPieces::Leaf {
                 range: RangeId::Leaf(held.index),
-                pieces: pieces.as_slice(),
+                pieces,
             },
             held.clip_interior,
         )))
@@ -153,7 +282,7 @@ impl<Sampling: ExternalSamplingKey> OpPieces<'_, Sampling> {
 
     pub(in crate::packing) fn into_owned_pieces(self) -> Vec<OpPiece<Sampling>> {
         match self {
-            Self::Frame(pieces) => pieces,
+            Self::Frame(pieces) => std::mem::take(pieces),
             Self::Leaf { range, pieces } => pieces
                 .iter()
                 .map(|piece| OpPiece {
@@ -189,5 +318,93 @@ impl<Sampling: ExternalSamplingKey> OpPieces<'_, Sampling> {
                 use_slice(&owned)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packing::axis_rrect::AxisPlacementDependence;
+    use crate::packing::drawn_quads::DrawnQuads;
+    use lavashell_draw_shaders::Coverage;
+    use lavashell_test_draw_gpu::StandInSampling;
+
+    fn piece(range: RangeId, instances: Range<u32>) -> OpPiece<StandInSampling> {
+        OpPiece {
+            range,
+            drawn: DrawnQuads::Empty,
+            coverage: Coverage::Shared,
+            mask: None,
+            image: None,
+            instances,
+            needs: PieceNeeds::default(),
+            axis_placement: AxisPlacementDependence::None,
+        }
+    }
+
+    #[test]
+    fn push_op_records_boundaries_rolls_back_on_error_and_extends_prefixes() -> Result<(), ()> {
+        let mut ops = LeafOpPieces::with_op_capacity(3);
+        ops.push_op(|out| -> Result<(), ()> {
+            assert_eq!(out.len(), 0);
+            out.push(piece(RangeId::Leaf(0), 0..2));
+            assert_eq!(out.len(), 1);
+            Ok(())
+        })?;
+        ops.push_op(|out| -> Result<(), ()> {
+            assert_eq!(out.len(), 0);
+            Ok(())
+        })?;
+        ops.push_op(|out| -> Result<(), ()> {
+            assert_eq!(out.len(), 0);
+            out.extend([piece(RangeId::Leaf(0), 2..4), piece(RangeId::Leaf(0), 4..7)]);
+            assert_eq!(out.len(), 2);
+            Ok(())
+        })?;
+        assert!(
+            ops.push_op(|out| {
+                assert_eq!(out.len(), 0);
+                out.push(piece(RangeId::Leaf(0), 7..9));
+                assert_eq!(out.len(), 1);
+                Err::<(), ()>(())
+            })
+            .is_err()
+        );
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops.total_pieces(), 3);
+        assert_eq!(ops.get(0).map(<[_]>::len), Some(1));
+        assert_eq!(ops.get(1).map(<[_]>::len), Some(0));
+        assert_eq!(ops.get(2).map(<[_]>::len), Some(2));
+        assert!(ops.get(3).is_none());
+        assert_eq!(ops.op_pieces(0)[0].instances, 0..2);
+        assert!(ops.op_pieces(1).is_empty());
+        assert_eq!(ops.op_pieces(2)[1].instances, 4..7);
+        let iterated: Vec<Vec<Range<u32>>> = ops
+            .iter()
+            .map(|slice| slice.iter().map(|entry| entry.instances.clone()).collect())
+            .collect();
+        assert_eq!(iterated, vec![vec![0..2], vec![], vec![2..4, 4..7]]);
+
+        let mut from_empty = LeafOpPieces::with_op_capacity(3);
+        from_empty.extend_prefix_with_range(&ops, 0, RangeId::Leaf(5));
+        assert_eq!(from_empty.len(), 0);
+        from_empty.extend_prefix_with_range(&ops, 3, RangeId::Leaf(5));
+        assert_eq!(from_empty.len(), 3);
+        assert_eq!(from_empty.op_pieces(0)[0].range, RangeId::Leaf(5));
+        assert_eq!(from_empty.op_pieces(2)[1].range, RangeId::Leaf(5));
+
+        let mut non_empty = LeafOpPieces::with_op_capacity(4);
+        non_empty.extend_op([piece(RangeId::Leaf(9), 10..12)]);
+        non_empty.extend_prefix_with_range(&ops, 3, RangeId::Leaf(7));
+        assert_eq!(non_empty.len(), 4);
+        assert_eq!(non_empty.total_pieces(), 4);
+        assert_eq!(non_empty.op_pieces(0)[0].instances, 10..12);
+        assert_eq!(non_empty.op_pieces(1)[0].range, RangeId::Leaf(7));
+        assert_eq!(non_empty.op_pieces(1)[0].instances, 0..2);
+        assert!(non_empty.op_pieces(2).is_empty());
+        assert_eq!(non_empty.op_pieces(3)[0].instances, 2..4);
+        assert_eq!(non_empty.op_pieces(3)[1].instances, 4..7);
+        assert_eq!(non_empty.op_pieces(3)[1].range, RangeId::Leaf(7));
+        Ok(())
     }
 }

@@ -28,10 +28,13 @@ use crate::instance_space::{InstanceSpace, LeafHeaderRecords};
 use crate::staged_bytes::{MaskStaging, SpaceWrite, StagedBytes};
 use crate::steps::{PassClear, PassStart, RootStart, Step};
 use crate::uploaded_images::ImageUse;
+use axis_rrect::SplitAxisQuads;
+use geometry::{ClusteredPassPieces, OpPiece};
 use lavashell_draw::{
     AtlasMaskKey, AtlasPlacement, AtlasSlot, BlurKernelKey, ExecutionPlan, ExternalImageId,
-    FrameCache, FramesInFlight, GlyphAtlas, GlyphMask, GlyphMaskPixels, OutputColorSpace, PassKind,
-    PixelExtent, PixelRange, Placement, RampMaskKey, ShapeArena, TimingLabel,
+    FastHashBuilder, FrameCache, FramesInFlight, GlyphAtlas, GlyphMask, GlyphMaskKey,
+    GlyphMaskPixels, OutputColorSpace, PassKind, PixelExtent, PixelRange, PixelRect, Placement,
+    RampMaskKey, ShapeArena, TimingLabel,
 };
 use lavashell_draw_shaders::DualSource;
 use lavashell_draw_shaders::records::{InstanceRecord, Words};
@@ -43,6 +46,7 @@ pub(crate) use range::HEADER_RECORDS;
 use range::RangePack;
 use runs::PassPieces;
 pub use runs::PieceRouting;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 pub use working_space::WorkingSpace;
@@ -72,7 +76,14 @@ pub struct FrameData<Sampling> {
     leaf_headers_scratch: Vec<LeafHeaderRecords>,
     order: Vec<OrderEntry>,
     filtered_clip_scratch: Vec<u32>,
+    clip_holes_scratch: Vec<PixelRect>,
+    axis_quad_split_scratch: SplitAxisQuads,
+    op_pieces_scratch: Vec<OpPiece<Sampling>>,
+    glyph_quads_scratch: Vec<PixelRect>,
+    seen_glyph_masks_scratch: HashSet<GlyphMaskKey, FastHashBuilder>,
+    inputs_scratch: Vec<LeafInput<Sampling>>,
     pass_pieces: Option<Box<PassPieces<Sampling>>>,
+    clustered_pass_pieces: Option<ClusteredPassPieces<Sampling>>,
     mask_staging: MaskStaging,
     rejected_ramps: FrameCache<RampMaskKey, ()>,
     rejected_srgb_ramps: FrameCache<RampMaskKey, ()>,
@@ -114,7 +125,6 @@ struct Packing<'frame, Sampling> {
     routing: PieceRouting<'frame>,
     root: RootInputs<'frame, Sampling>,
     working_space: WorkingSpace,
-    inputs: Vec<LeafInput<Sampling>>,
     op_used_optional_fallback: bool,
 }
 
@@ -128,7 +138,14 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             leaf_headers_scratch: Vec::new(),
             order: Vec::new(),
             filtered_clip_scratch: Vec::new(),
+            clip_holes_scratch: Vec::new(),
+            axis_quad_split_scratch: SplitAxisQuads::default(),
+            op_pieces_scratch: Vec::new(),
+            glyph_quads_scratch: Vec::new(),
+            seen_glyph_masks_scratch: HashSet::with_hasher(FastHashBuilder::new()),
+            inputs_scratch: Vec::new(),
             pass_pieces: Some(Box::new(PassPieces::default())),
+            clustered_pass_pieces: Some(ClusteredPassPieces::default()),
             mask_staging,
             rejected_ramps: FrameCache::default(),
             rejected_srgb_ramps: FrameCache::default(),
@@ -264,7 +281,6 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             routing: shading.routing,
             root,
             working_space,
-            inputs: Vec::new(),
             op_used_optional_fallback: false,
         };
         packing.pack_plan(plan, surface.space, progress)?;

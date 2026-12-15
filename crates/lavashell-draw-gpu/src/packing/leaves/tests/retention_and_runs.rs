@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{LeafPackTestFailure, SIDE, card_leaf, resident_packed};
+use super::{LeafPackTestFailure, SIDE, card_leaf, pack_leaf_at, resident_packed};
 use crate::frame_inputs::RootInputs;
 use crate::instance_space::LeafKey;
 use crate::packing::test_support::{
@@ -8,12 +8,15 @@ use crate::packing::test_support::{
 use crate::packing::{FrameShading, PieceRouting, SurfacePacking};
 use crate::steps::RootStart;
 use lavashell_draw::{
-    AffineTransform, CornerRadii, DrawError, FramePlanner, FrameSession, FramesInFlight,
-    GlyphAtlasHost, GradientExtend, GradientKind, GradientSpec, GradientStop, GradientStops,
-    InterpolationSpace, OutputColorSpace, OutputHeadroom, Paint, PixelExtent, PixelRect,
-    RetainedLeaf, RoundedRect, UnitInterval, VectorPoint, WorkingColor,
+    AffineTransform, AtlasFormat, CornerRadii, DrawError, FramePlanner, FrameSession,
+    FramesInFlight, GlyphAtlasHost, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
+    GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, GradientExtend, GradientKind,
+    GradientSpec, GradientStop, GradientStops, InterpolationSpace, OutputColorSpace,
+    OutputHeadroom, Paint, PathData, PixelExtent, PixelRect, PositionedGlyph, PositiveScalar,
+    RetainedLeaf, RoundedRect, RunGlyph, UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_draw_shaders::{DualSource, Partition};
+use lavashell_error_chain::erased_failure::ErasedFailure;
 use std::sync::Arc;
 
 fn pack_with_partition(
@@ -192,5 +195,77 @@ fn instance_space_keeps_blocks_across_one_frame_cull_and_evicts_after_two_missed
 
     pack_scene(&mut packer, false)?;
     assert!(packer.space.leaf(&first_key).is_none());
+    Ok(())
+}
+
+struct SolidBoxGlyphMasks {
+    side: u32,
+}
+
+impl GlyphMasks for SolidBoxGlyphMasks {
+    fn outline(&self, _key: &GlyphMaskKey) -> Result<Option<PathData>, ErasedFailure> {
+        Ok(None)
+    }
+
+    fn rasterize(&self, _key: &GlyphMaskKey) -> Result<Option<GlyphMask>, ErasedFailure> {
+        let extent = PixelExtent::new(self.side, self.side).map_err(ErasedFailure::of)?;
+        let levels = vec![255; extent.pixel_count()];
+        GlyphMask::new(0, 0, extent, GlyphMaskPixels::R8(levels))
+            .map(Some)
+            .map_err(ErasedFailure::of)
+    }
+}
+
+#[test]
+fn repeated_glyph_mask_key_deduplicates_leaf_input_and_rebuilds_after_eviction()
+-> Result<(), LeafPackTestFailure> {
+    let face = GlyphFaceId::next().ok_or(LeafPackTestFailure::ExhaustedGlyphFaces)?;
+    let size = PositiveScalar::new(8.0)?;
+    let glyphs = [4.0, 20.0, 36.0, 52.0]
+        .into_iter()
+        .map(|x| {
+            Ok(PositionedGlyph {
+                glyph: RunGlyph {
+                    face,
+                    glyph: 0,
+                    size,
+                },
+                origin: VectorPoint::new(x, 8.0)?,
+                ink: PixelRect::from_origin_size(x, 8.0, 8.0, 8.0)?,
+            })
+        })
+        .collect::<Result<Vec<_>, DrawError>>()?;
+    let run = GlyphRun::new(
+        glyphs,
+        GlyphPositioning::QuarterPixel,
+        GlyphMaskKind::Grayscale,
+        Arc::new(SolidBoxGlyphMasks { side: 8 }),
+    )?
+    .ok_or(LeafPackTestFailure::EmptyGlyphRun)?;
+    let paint = Paint::solid(WorkingColor::from_srgb_u8(240, 240, 240, 255));
+    let leaf = RetainedLeaf::record(|draft| {
+        draft.draw_glyphs(Arc::new(run), paint);
+    })?;
+
+    let mut packer = SurfacePacker::new(SIDE)?;
+    pack_leaf_at(&mut packer, &leaf, [0.0, 0.0], None, true)?;
+    let initial = resident_packed(&packer, &leaf)?;
+    assert_eq!(initial.inputs.len(), 1);
+    assert_eq!(packer.frame.mask_uploads.len(), 1);
+    assert_eq!(packer.atlas.page_count(AtlasFormat::R8), 1);
+
+    pack_leaf_at(&mut packer, &leaf, [0.0, 12.0], None, true)?;
+    assert!(Arc::ptr_eq(&initial, &resident_packed(&packer, &leaf)?));
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+
+    packer.run_atlas_frame(|_| Ok::<_, LeafPackTestFailure>(()))?;
+    packer.run_atlas_frame(|_| Ok::<_, LeafPackTestFailure>(()))?;
+    assert_eq!(packer.atlas.page_count(AtlasFormat::R8), 0);
+
+    pack_leaf_at(&mut packer, &leaf, [0.0, 12.0], None, true)?;
+    let rebuilt = resident_packed(&packer, &leaf)?;
+    assert!(!Arc::ptr_eq(&initial, &rebuilt));
+    assert_eq!(rebuilt.inputs.len(), 1);
+    assert_eq!(packer.frame.mask_uploads.len(), 1);
     Ok(())
 }

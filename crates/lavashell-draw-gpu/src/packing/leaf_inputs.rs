@@ -4,8 +4,9 @@ use crate::error::GpuDrawError;
 use crate::frame_inputs::{ExternalSamplingKey, SampledExternal};
 use crate::uploaded_images::ImageUse;
 use lavashell_draw::{
-    AtlasMaskKey, AtlasSlot, ClipStack, DrawError, ExternalImageId, ExternalToneMap, ImageHandle,
-    ImageSource, OutlineClip, ResidentHandle, RoundedRectShape, SampledTransfer, ShapeId,
+    AtlasMaskKey, AtlasSlot, ClipStack, DrawError, ExternalImageId, ExternalToneMap, GlyphMaskKey,
+    ImageHandle, ImageSource, OutlineClip, ResidentHandle, RoundedRectShape, SampledTransfer,
+    ShapeId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +31,7 @@ pub(super) enum LeafInput<Sampling> {
 impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
     fn read(&mut self, input: LeafInput<Sampling>) {
         if let RangeId::Leaf(_) = self.target {
-            self.inputs.push(input);
+            self.data.inputs_scratch.push(input);
         }
     }
 
@@ -45,15 +46,31 @@ impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
         self.shapes.outline_clips(clip)
     }
 
-    pub(super) fn read_mask(&mut self, key: AtlasMaskKey) {
-        if !matches!(self.target, RangeId::Leaf(_)) {
-            return;
-        }
+    fn record_mask(&mut self, key: AtlasMaskKey) {
         let input = match self.atlas.resident_mask_handle(&key) {
             Some((handle, slot)) => LeafInput::ResidentMask { handle, slot },
             None => LeafInput::MissingMask(key),
         };
-        self.read(input);
+        self.data.inputs_scratch.push(input);
+    }
+
+    pub(super) fn read_mask(&mut self, key: AtlasMaskKey) {
+        if matches!(self.target, RangeId::Leaf(_)) {
+            self.record_mask(key);
+        }
+    }
+
+    pub(super) fn start_glyph_mask_reads(&mut self) {
+        if matches!(self.target, RangeId::Leaf(_)) {
+            self.data.seen_glyph_masks_scratch.clear();
+        }
+    }
+
+    pub(super) fn read_glyph_mask(&mut self, key: GlyphMaskKey) {
+        if matches!(self.target, RangeId::Leaf(_)) && self.data.seen_glyph_masks_scratch.insert(key)
+        {
+            self.record_mask(AtlasMaskKey::Glyph(key));
+        }
     }
 
     pub(super) fn read_image(&mut self, source: &ImageSource, used: ImageUse) {

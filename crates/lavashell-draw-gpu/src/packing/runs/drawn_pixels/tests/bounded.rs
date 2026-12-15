@@ -222,3 +222,51 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
     }
     Ok(())
 }
+
+#[test]
+fn pass_pixel_boxes_skips_off_screen_many_quads_and_keeps_visible_many_quads()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(100, 100)?;
+    let off_screen_many = DrawnQuads::from_slice(&[
+        square(120, 10, 10)?,
+        square(140, 10, 10)?,
+        square(160, 10, 10)?,
+        square(180, 10, 10)?,
+        square(200, 10, 10)?,
+    ]);
+    assert!(matches!(off_screen_many, DrawnQuads::Many { .. }));
+
+    let partially_visible_many = DrawnQuads::from_slice(&[
+        square(10, 10, 10)?,
+        square(120, 10, 10)?,
+        square(50, 20, 12)?,
+        square(150, 10, 10)?,
+        square(180, 10, 10)?,
+    ]);
+    assert!(matches!(partially_visible_many, DrawnQuads::Many { .. }));
+
+    let mut boxes = PassPixelBoxes::default();
+    boxes.push_drawn(&off_screen_many, extent);
+    boxes.push_drawn(&partially_visible_many, extent);
+
+    assert_eq!(boxes.item(0), []);
+    assert_eq!(
+        boxes.item(1),
+        [
+            PixelBox {
+                left: 10,
+                right: 20,
+                top: 10,
+                bottom: 20,
+            },
+            PixelBox {
+                left: 50,
+                right: 62,
+                top: 20,
+                bottom: 32,
+            },
+        ]
+    );
+    assert_eq!(boxes.all().len(), 2);
+    Ok(())
+}

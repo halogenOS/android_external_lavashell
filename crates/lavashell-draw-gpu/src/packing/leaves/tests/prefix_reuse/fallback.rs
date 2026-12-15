@@ -158,7 +158,13 @@ fn no_room_fallback_in_prefix_retries_caching_once_atlas_room_frees_up()
     )?;
     let packed_1 = resident_packed(&packer, &frame_1)?;
     assert_eq!(packed_1.op_ends[0].reuse, OpReuseEligibility::Blocked);
-    assert!(packed_1.pieces[0].iter().all(|piece| piece.mask.is_none()));
+    assert!(
+        packed_1
+            .pieces
+            .op_pieces(0)
+            .iter()
+            .all(|piece| piece.mask.is_none())
+    );
 
     let open = UnlimitedAtlasHost {
         side: atlas_side,
@@ -167,7 +173,13 @@ fn no_room_fallback_in_prefix_retries_caching_once_atlas_room_frees_up()
     pack_leaf_with_host(&mut packer, &mut session, &mut planner, &frame_2, &open)?;
     let (blocks_2, packed_2) = resident_blocks_and_packed(&packer, &frame_2)?;
     assert_eq!(packed_2.op_ends[0].reuse, OpReuseEligibility::PrefixAndTail);
-    assert!(packed_2.pieces[0].iter().any(|piece| piece.mask.is_some()));
+    assert!(
+        packed_2
+            .pieces
+            .op_pieces(0)
+            .iter()
+            .any(|piece| piece.mask.is_some())
+    );
     assert_eq!(packer.frame.mask_uploads.len(), 1);
     let mut fresh = SurfacePacker::new(atlas_side)?;
     if blocks_2.start > 0 {

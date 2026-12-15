@@ -6,9 +6,8 @@ use super::super::{
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::Packing;
-use crate::packing::geometry::{
-    InstanceTemplate, OpPiece, covered_hole, instance_quads, record_with_clip,
-};
+use crate::packing::geometry::{InstanceTemplate, covered_hole, instance_quads, record_with_clip};
+use crate::packing::leaves::OpPieceSink;
 use crate::packing::needs::PieceNeeds;
 use crate::packing::outlines::{ClipRegion, PackedClip, PlacementClipShape, rect_shape_words_for};
 use lavashell_draw::{ClipStack, DrawError, PixelRect, PrimitiveOp, ShapeId};
@@ -50,6 +49,7 @@ fn subdivide_against_clips(
     mut quads: Vec<PixelRect>,
     clips: &[CurvedAxisClip],
 ) -> Result<Vec<PixelRect>, DrawError> {
+    let mut split_scratch = split::SplitAxisQuads::default();
     for clip in clips {
         if quads.is_empty() {
             break;
@@ -63,9 +63,14 @@ fn subdivide_against_clips(
                 next.push(quad);
                 continue;
             }
-            let pieces = split::split_axis_quads(&clip.geometry, &clip.narrowed, &[quad])?;
-            next.extend(pieces.interior);
-            next.extend(pieces.rim);
+            split::split_axis_quads_into(
+                &clip.geometry,
+                &clip.narrowed,
+                &[quad],
+                &mut split_scratch,
+            )?;
+            next.extend_from_slice(&split_scratch.interior);
+            next.extend_from_slice(&split_scratch.rim);
         }
         quads = next;
     }
@@ -104,7 +109,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         shape_id: ShapeId,
         clip_stack: ClipStack,
         domain: AxisPieceDomain<'_>,
-    ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
+        out: &mut OpPieceSink<'_, Sampling>,
+    ) -> Result<AxisPackOutcome, GpuDrawError> {
         if self.must_keep_op_together(op) {
             return Ok(AxisPackOutcome::Ineligible);
         }
@@ -134,7 +140,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             }
         }
         if interior_quads.is_empty() && rim_quads.is_empty() {
-            return Ok(AxisPackOutcome::Packed(Vec::new()));
+            return Ok(AxisPackOutcome::Packed);
         }
         let shape_packed = self.store_axis_rrect(shape_id, shape_record, is_sharp)?;
         let template = self.instance_template(op, domain.clip)?;
@@ -149,15 +155,15 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             curved_clips: &curved_clips,
             template: &template,
         };
-        let mut pieces = Vec::new();
         let mut unclipped_interior = Vec::new();
         let mut deferred = Vec::new();
+        let mut deferred_sink = OpPieceSink::from_vec(&mut deferred);
         for quad in interior_quads {
             self.classify_clipped_interior_quad(
                 &ctx,
                 quad,
                 &mut unclipped_interior,
-                &mut deferred,
+                &mut deferred_sink,
             )?;
         }
         if !unclipped_interior.is_empty() {
@@ -171,21 +177,21 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 &unclipped_interior,
                 template.paint_needs,
             )? {
-                pieces.push(piece);
+                out.push(piece);
             }
         }
-        pieces.extend(deferred);
+        out.extend(deferred);
         for quad in rim_quads {
-            self.classify_clipped_rim_quad(&ctx, quad, &mut pieces)?;
+            self.classify_clipped_rim_quad(&ctx, quad, out)?;
         }
-        Ok(AxisPackOutcome::Packed(pieces))
+        Ok(AxisPackOutcome::Packed)
     }
 
     fn push_clipped_quad(
         &mut self,
         template: &InstanceTemplate<Sampling>,
         spec: ClippedQuadSpec,
-        pieces: &mut Vec<OpPiece<Sampling>>,
+        pieces: &mut OpPieceSink<'_, Sampling>,
     ) -> Result<(), GpuDrawError> {
         if let Some(piece) = self.shape_piece(
             spec.shape,
@@ -205,7 +211,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         ctx: &ClippedRrectContext<'_, Sampling>,
         quad: PixelRect,
         unclipped_interior: &mut Vec<PixelRect>,
-        pieces: &mut Vec<OpPiece<Sampling>>,
+        pieces: &mut OpPieceSink<'_, Sampling>,
     ) -> Result<(), GpuDrawError> {
         let paint = ctx.template.paint_needs;
         let q_clip = self.clip_within(Some(ctx.clip_stack), ClipRegion::rect(quad))?;
@@ -272,7 +278,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         &mut self,
         ctx: &ClippedRrectContext<'_, Sampling>,
         quad: PixelRect,
-        pieces: &mut Vec<OpPiece<Sampling>>,
+        pieces: &mut OpPieceSink<'_, Sampling>,
     ) -> Result<(), GpuDrawError> {
         let paint = ctx.template.paint_needs;
         let region = ClipRegion::axis_rrect(quad, ctx.shape_geo);
@@ -328,7 +334,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         inner_id: ShapeId,
         clip_stack: ClipStack,
         domain: AxisPieceDomain<'_>,
-    ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
+        out: &mut OpPieceSink<'_, Sampling>,
+    ) -> Result<AxisPackOutcome, GpuDrawError> {
         if self.must_keep_op_together(op) {
             return Ok(AxisPackOutcome::Ineligible);
         }
@@ -357,14 +364,14 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         let base_quads = instance_quads(domain.quad, covered_hole(&inner), domain.clip_holes);
         if base_quads.is_empty() {
-            return Ok(AxisPackOutcome::Packed(Vec::new()));
+            return Ok(AxisPackOutcome::Packed);
         }
         let quads: Vec<PixelRect> = subdivide_against_clips(base_quads.to_vec(), &curved_clips)?
             .into_iter()
             .filter(|&quad| !split::is_outside_both(&outer_geo, &outer_narrowed, quad))
             .collect();
         if quads.is_empty() {
-            return Ok(AxisPackOutcome::Packed(Vec::new()));
+            return Ok(AxisPackOutcome::Packed);
         }
         let outer_at = self
             .store_axis_rrect(outer_id, outer_record, outer_sharp)?
@@ -374,7 +381,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             .at;
         let template = self.instance_template(op, domain.clip)?;
         let paint = template.paint_needs;
-        let mut pieces = Vec::new();
         for quad in quads {
             let region = ClipRegion::axis_rrect(quad, outer_geo);
             let q_clip = self.clip_within(Some(clip_stack), region)?;
@@ -408,8 +414,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     dependence,
                 }
             };
-            self.push_clipped_quad(&template, spec, &mut pieces)?;
+            self.push_clipped_quad(&template, spec, out)?;
         }
-        Ok(AxisPackOutcome::Packed(pieces))
+        Ok(AxisPackOutcome::Packed)
     }
 }

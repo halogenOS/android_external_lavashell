@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{OpPiece, edge_quads, record_with_clip};
+use super::{edge_quads, record_with_clip};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::Packing;
-use crate::packing::axis_rrect::AxisRrectGeometry;
+use crate::packing::axis_rrect::{AxisPlacementDependence, AxisRrectGeometry};
+use crate::packing::leaves::OpPieceSink;
 use crate::packing::outlines::{ClipRegion, PackedClip};
 use lavashell_draw::{PixelRect, PrimitiveOp, ShapeId};
+
+#[derive(Clone, Copy)]
+pub(super) struct FallbackRrectSpec {
+    pub(super) shape: ShapeId,
+    pub(super) quad: PixelRect,
+    pub(super) clip: PackedClip,
+    pub(super) drawn_shape: Option<AxisRrectGeometry>,
+    pub(super) dependence: AxisPlacementDependence,
+}
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn rounded_rect_pieces(
         &mut self,
         op: &PrimitiveOp,
-        shape: ShapeId,
-        quad: PixelRect,
-        clip: PackedClip,
-        drawn_shape: Option<AxisRrectGeometry>,
-    ) -> Result<Vec<OpPiece<Sampling>>, GpuDrawError> {
+        spec: &FallbackRrectSpec,
+        out: &mut OpPieceSink<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let FallbackRrectSpec {
+            shape,
+            quad,
+            clip,
+            drawn_shape,
+            dependence,
+        } = *spec;
         let outline = self.outline(shape)?;
         let interior = (outline.is_rounded())
             .then(|| outline.interior_pixels(quad))
@@ -28,21 +43,20 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let (Some(interior), Some(interior_clip)) = (interior, interior_clip) else {
             let template = self.instance_template(op, clip)?;
             let needs = template.needs.and(outline.fill_needs());
-            return Ok(self
-                .shape_piece(
-                    outline.filled_within(&[quad])?,
-                    template.record,
-                    None,
-                    template.image,
-                    &[quad],
-                    needs,
-                )?
-                .into_iter()
-                .collect());
+            if let Some(piece) = self.shape_piece(
+                outline.filled_within(&[quad])?,
+                template.record,
+                None,
+                template.image,
+                &[quad],
+                needs,
+            )? {
+                out.push(piece.with_axis_placement(dependence));
+            }
+            return Ok(());
         };
         let template = self.instance_template(op, clip)?;
         let paint = template.paint_needs;
-        let mut pieces = Vec::with_capacity(2);
         let interior_record = record_with_clip(template.record, interior_clip);
         if let Some(piece) = self.shape_piece(
             outline.rect_shape_words_within(&[interior])?,
@@ -52,7 +66,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             &[interior],
             paint,
         )? {
-            pieces.push(piece);
+            out.push(piece.with_axis_placement(dependence));
         }
         let rim_quads = edge_quads(quad, interior);
         if let Some(rim_bounds) = rim_quads.iter().copied().reduce(PixelRect::union) {
@@ -70,9 +84,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 &rim_quads,
                 rim_needs,
             )? {
-                pieces.push(piece);
+                out.push(piece.with_axis_placement(dependence));
             }
         }
-        Ok(pieces)
+        Ok(())
     }
 }

@@ -78,7 +78,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 return Ok(None);
             }
             range.instances[update.instance_index].quad = update.quad_f32;
-            pieces[update.op_index][0].drawn = DrawnQuads::One(update.quad);
+            pieces.op_pieces_mut(update.op_index)[0].drawn = DrawnQuads::One(update.quad);
         }
         Ok(Some((
             PackedLeaf::new(PackedLeafParts {
@@ -122,7 +122,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if !old_path.same_canonical_local_geometry(new_path) {
             return Ok(None);
         }
-        let [piece] = packed.pieces[op_index].as_slice() else {
+        let [piece] = packed.pieces.op_pieces(op_index) else {
             return Ok(None);
         };
         if piece.mask.is_none() || piece.instances.len() != 1 {
