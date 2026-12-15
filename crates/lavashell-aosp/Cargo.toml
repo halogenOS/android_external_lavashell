@@ -33,5 +33,5 @@ log.workspace = true
 ndk.workspace = true
 ndk-sys.workspace = true
 num-traits.workspace = true
-rustix = { workspace = true, features = ["event", "thread", "time"] }
+rustix = { workspace = true, features = ["event", "fs", "mm", "thread", "time"] }
 thiserror.workspace = true

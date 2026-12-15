@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{FontError, QueryFailure};
-use crate::face::{FaceData, FaceFile, FontFace, SharedBytes, read_file_bytes};
+use crate::face::{FaceData, FaceFile, FontFace, SharedFontBytes, read_file_bytes};
 use crate::matching::FaceWeight;
 use lavashell_store::Store;
 use skrifa::font::Blob;
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::{fmt, io};
+
+pub trait FontFileReader: Send + Sync {
+    fn try_read_file(&self, path: &Path) -> io::Result<Option<SharedFontBytes>>;
+}
 
 pub trait FontSource: Send + Sync {
     fn family_faces(&self, family: &str) -> Result<Vec<FamilyFaces>, QueryFailure>;
@@ -84,11 +89,16 @@ struct CachedFaces {
 #[derive(Clone, Default)]
 pub struct SystemFonts {
     sources: Vec<Arc<dyn FontSource>>,
+    file_readers: Vec<Arc<dyn FontFileReader>>,
     cache: Arc<Mutex<CachedFaces>>,
 }
 
 pub fn add_source(store: &mut Store, source: Arc<dyn FontSource>) {
     store.layer(|system_fonts: &mut SystemFonts| system_fonts.sources.push(source));
+}
+
+pub fn add_file_reader(store: &mut Store, reader: Arc<dyn FontFileReader>) {
+    store.layer(|system_fonts: &mut SystemFonts| system_fonts.file_readers.push(reader));
 }
 
 impl SystemFonts {
@@ -141,7 +151,7 @@ impl SystemFonts {
         }
     }
 
-    fn load_face(&self, file: &FaceFile) -> Result<(FontFace, SharedBytes), FontError> {
+    fn load_face(&self, file: &FaceFile) -> Result<(FontFace, SharedFontBytes), FontError> {
         if let Some(sfnt) =
             self.with_cache(|cache| cache.blobs.get(&file.data).and_then(Weak::upgrade))
         {
@@ -149,7 +159,7 @@ impl SystemFonts {
             return Ok((face, sfnt));
         }
         let raw = match &file.data {
-            FaceData::File(path) => read_file_bytes(file, path)?,
+            FaceData::File(path) => read_file_bytes(file, path, &self.file_readers)?,
             FaceData::Memory(bytes) => bytes.shared(),
         };
         let sfnt = FontFace::decompress_file(file, raw)?;
@@ -176,6 +186,7 @@ impl fmt::Debug for SystemFonts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (f.debug_struct("SystemFonts"))
             .field("sources", &self.sources.len())
+            .field("file_readers", &self.file_readers.len())
             .finish_non_exhaustive()
     }
 }

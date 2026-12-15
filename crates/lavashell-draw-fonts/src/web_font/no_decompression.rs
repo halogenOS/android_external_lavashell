@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::WebFontFormat;
-use crate::face::SharedBytes;
+use crate::face::SharedFontBytes;
 use std::fmt;
 
-pub(crate) fn decompress_to_sfnt(data: SharedBytes) -> Result<SharedBytes, WebFontFormat> {
+pub(crate) fn decompress_to_sfnt(data: SharedFontBytes) -> Result<SharedFontBytes, WebFontFormat> {
     WebFontFormat::of((*data).as_ref()).map_or(Ok(data), Err)
 }
 

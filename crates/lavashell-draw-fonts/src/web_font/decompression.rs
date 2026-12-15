@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::WebFontFormat;
-use crate::face::SharedBytes;
+use crate::face::SharedFontBytes;
 use std::fmt;
 use std::sync::Arc;
 use wuff::WuffErr;
 
-pub(crate) fn decompress_to_sfnt(data: SharedBytes) -> Result<SharedBytes, WebFontFormat> {
+pub(crate) fn decompress_to_sfnt(data: SharedFontBytes) -> Result<SharedFontBytes, WebFontFormat> {
     let bytes = (*data).as_ref();
     let Some(format) = WebFontFormat::of(bytes) else {
         return Ok(data);
@@ -16,7 +16,7 @@ pub(crate) fn decompress_to_sfnt(data: SharedBytes) -> Result<SharedBytes, WebFo
     };
     decompressed
         .map(|sfnt| {
-            let shared: SharedBytes = Arc::new(sfnt);
+            let shared: SharedFontBytes = Arc::new(sfnt);
             shared
         })
         .map_err(|WuffErr::GenericError| format)

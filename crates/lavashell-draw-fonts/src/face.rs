@@ -26,7 +26,7 @@ pub enum FaceData {
     Memory(FaceBytes),
 }
 
-pub(crate) type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+pub type SharedFontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct FaceBytes(Arc<[u8]>);
@@ -99,7 +99,7 @@ impl FaceBytes {
         Self(bytes.into())
     }
 
-    pub(crate) fn shared(&self) -> SharedBytes {
+    pub(crate) fn shared(&self) -> SharedFontBytes {
         Arc::new(Arc::clone(&self.0))
     }
 }
@@ -143,8 +143,8 @@ impl FontFace {
 
     pub(crate) fn decompress_file(
         file: &FaceFile,
-        data: SharedBytes,
-    ) -> Result<SharedBytes, FontError> {
+        data: SharedFontBytes,
+    ) -> Result<SharedFontBytes, FontError> {
         decompress_to_sfnt(data).map_err(|format| FontError::DecodeFaceFile {
             file: file.clone(),
             source: Box::new(FontError::DecompressWebFont { format }),
@@ -257,16 +257,23 @@ impl FontInstance {
     }
 }
 
-pub(crate) fn read_file_bytes(file: &FaceFile, path: &Path) -> Result<SharedBytes, FontError> {
-    std::fs::read(path)
-        .map(|bytes| {
-            let shared: SharedBytes = Arc::new(bytes);
-            shared
-        })
-        .map_err(|source| FontError::ReadFaceFile {
-            file: file.clone(),
-            source: Arc::new(source),
-        })
+pub(crate) fn read_file_bytes(
+    file: &FaceFile,
+    path: &Path,
+    readers: &[Arc<dyn crate::source::FontFileReader>],
+) -> Result<SharedFontBytes, FontError> {
+    let failed = |source| FontError::ReadFaceFile {
+        file: file.clone(),
+        source: Arc::new(source),
+    };
+    for reader in readers {
+        if let Some(bytes) = reader.try_read_file(path).map_err(failed)? {
+            return Ok(bytes);
+        }
+    }
+    let bytes = std::fs::read(path).map_err(failed)?;
+    let shared: SharedFontBytes = Arc::new(bytes);
+    Ok(shared)
 }
 
 fn traits_of(font: &Font, settings: &[AxisSetting], file_slope: Option<Slope>) -> FaceTraits {

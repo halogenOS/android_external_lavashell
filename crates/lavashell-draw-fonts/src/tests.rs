@@ -976,6 +976,8 @@ fn concurrent_loads_of_different_instances_from_one_file_share_one_blob() -> Res
     Ok(())
 }
 
+mod file_reader;
+
 #[cfg_attr(feature = "web-fonts", path = "tests/web_fonts.rs")]
 #[cfg_attr(not(feature = "web-fonts"), path = "tests/without_web_fonts.rs")]
 mod web_fonts;
