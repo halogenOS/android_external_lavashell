@@ -138,7 +138,7 @@ impl Fixture {
         )
     }
 
-    fn pipeline_into(
+    pub(super) fn pipeline_into(
         &self,
         cache: PipelineCacheRef<'_>,
         pass: &Arc<RenderPass>,

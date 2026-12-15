@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::pipelines::{PipelineKey, Pipelines};
+use crate::program_modules::ProgramModules;
 use lavashell_actor::{
     Actor, Closed, Flow, JoinAttempt, Merge, MergeEffect, Receiver, Sender, Spawned, mailbox,
     spawn_background,
 };
 use lavashell_draw::DrawError;
+use lavashell_draw_shaders::ShaderProgram;
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::{GraphicsPipeline, WorkerPipelineCache};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -49,6 +51,7 @@ enum CompileFailure {
 
 struct PipelineCompiler {
     pipelines: Pipelines<Arc<WorkerPipelineCache>>,
+    modules: HashMap<ShaderProgram, ProgramModules>,
     worker_cache: Arc<WorkerPipelineCache>,
     commands: Receiver<CompileCommand>,
     replies: Sender<CompileReply>,
@@ -111,6 +114,7 @@ impl PipelineCompiler {
     ) -> Self {
         Self {
             pipelines,
+            modules: HashMap::new(),
             worker_cache,
             commands,
             replies,
@@ -172,13 +176,7 @@ impl PipelineCompiler {
         priority: CompilePriority,
         key: PipelineKey,
     ) -> Result<Option<Arc<GraphicsPipeline>>, CompileFailure> {
-        let built = self.pipelines.prepare([key]).and_then(|()| {
-            self.pipelines
-                .pipeline(key)
-                .map(Arc::clone)
-                .map_err(DrawError::from)
-        });
-        match built {
+        match self.pipelines.prepare_with_modules(key, &mut self.modules) {
             Ok(pipeline) => Ok(Some(pipeline)),
             Err(failure) if priority == CompilePriority::Prebuild => {
                 log::warn!(
@@ -192,7 +190,8 @@ impl PipelineCompiler {
         }
     }
 
-    fn finish_stopped(&self) -> StepOutcome {
+    fn finish_stopped(&mut self) -> StepOutcome {
+        self.modules.clear();
         match self
             .replies
             .deliver(CompileReply::Stopped(Arc::clone(&self.worker_cache)))
@@ -204,13 +203,21 @@ impl PipelineCompiler {
     fn step(&mut self) -> Result<StepOutcome, CompileFailure> {
         let open = self.drain_commands();
         let Some((priority, key)) = self.next_pending() else {
+            self.modules.clear();
             return Ok(if open {
                 StepOutcome::Idle
             } else {
                 self.finish_stopped()
             });
         };
-        let reply = match self.compile_key(priority, key)? {
+        let built = match self.compile_key(priority, key) {
+            Ok(built) => built,
+            Err(failure) => {
+                self.modules.clear();
+                return Err(failure);
+            }
+        };
+        let reply = match built {
             Some(pipeline) => CompileReply::Built(key, pipeline),
             None => CompileReply::Failed(key),
         };
@@ -219,7 +226,10 @@ impl PipelineCompiler {
         match self.replies.deliver(reply) {
             Ok(()) if open => Ok(StepOutcome::Processed),
             Ok(()) => Ok(self.finish_stopped()),
-            Err(Closed) => Ok(StepOutcome::Stop),
+            Err(Closed) => {
+                self.modules.clear();
+                Ok(StepOutcome::Stop)
+            }
         }
     }
 }

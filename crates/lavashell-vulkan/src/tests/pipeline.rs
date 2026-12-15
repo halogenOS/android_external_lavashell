@@ -4,7 +4,7 @@ use super::*;
 use crate::pipeline::require_descriptor_limits;
 use crate::pipeline_cache::written_for;
 use lavashell_enum_values::FlagSet;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 const DUAL_SOURCE_SHADER: &str = "
 enable dual_source_blending;
@@ -455,6 +455,62 @@ fn a_worker_pipeline_cache_merges_into_the_owned_cache() -> Result<(), TestError
         fixture.cache.merge_from(&foreign_worker),
         Err(Error::ForeignObject)
     ));
+    Ok(())
+}
+
+#[test]
+fn worker_copies_creates_independent_caches_whose_distinct_pipelines_merge_into_owned_cache()
+-> Result<(), TestError> {
+    let mut fixture = fixture()?;
+    let workers = fixture
+        .cache
+        .worker_copies(NonZeroUsize::MIN.saturating_add(1))?;
+    assert_eq!(workers.len(), 2);
+    assert!(!Arc::ptr_eq(&workers[0], &workers[1]));
+    assert_ne!(
+        workers[0].cache_ref().handle(),
+        workers[1].cache_ref().handle()
+    );
+
+    let owned_pipeline = fixture.masked_into(fixture.cache.cache_ref())?;
+    assert_ne!(owned_pipeline.handle(), vk::Pipeline::null());
+    let owned_only_bytes = fixture.cache.bytes()?;
+
+    let last_color_layout = fixture.set_layout(&[(3, DescriptorKind::StorageBuffer)])?;
+    let worker_zero_pipeline = fixture.pipeline_into(
+        workers[0].cache_ref(),
+        &fixture.pass,
+        vec![last_color_layout],
+        Vec::new(),
+        "last_color",
+    )?;
+    assert_ne!(worker_zero_pipeline.handle(), vk::Pipeline::null());
+
+    let sampled_layout = fixture.set_layout(&[
+        (1, DescriptorKind::SampledImage),
+        (2, DescriptorKind::Sampler),
+    ])?;
+    let worker_one_pipeline = fixture.pipeline_into(
+        workers[1].cache_ref(),
+        &fixture.pass,
+        vec![sampled_layout],
+        Vec::new(),
+        "sampled",
+    )?;
+    assert_ne!(worker_one_pipeline.handle(), vk::Pipeline::null());
+
+    let properties = fixture.device.physical_device().properties();
+    fixture.cache.merge_from(&workers[0])?;
+    let after_first_merge = fixture.cache.bytes()?;
+    assert!(written_for(&after_first_merge, &properties));
+    assert_ne!(after_first_merge, owned_only_bytes);
+    assert!(after_first_merge.len() > owned_only_bytes.len());
+
+    fixture.cache.merge_from(&workers[1])?;
+    let after_second_merge = fixture.cache.bytes()?;
+    assert!(written_for(&after_second_merge, &properties));
+    assert_ne!(after_second_merge, after_first_merge);
+    assert!(after_second_merge.len() > after_first_merge.len());
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{PipelineKey, Pipelines, ProgramWords, TargetFormat};
+use super::{PipelineKey, Pipelines, ResolvedPipeline, TargetFormat};
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
     DeviceTestFailure, create_render_target, open_test_device_and_queue, open_test_device_with,
@@ -7,15 +7,18 @@ use crate::test_device::{
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
-    BlendMode, CanvasBackend, CornerRadii, FramePlanner, FrameSession, Paint, PixelExtent,
-    PixelRect, ProgramLayer, RoundedRect, WorkingColor,
+    BlendMode, CanvasBackend, CornerRadii, DrawError, FramePlanner, FrameSession, Paint,
+    PixelExtent, PixelRect, Program, ProgramId, ProgramLayer, ReadsCoverage, RoundedRect,
+    WorkingColor,
 };
 use lavashell_draw_shaders::{
-    BlendRoute, BlurStep, Brushing, Coverage, DualSource, MenuGroup, ShaderGroup, ShaderProgram,
+    BlendRoute, BlurStep, Brushing, Coverage, DualSource, MenuGroup, ProgramBrushing, ShaderGroup,
 };
 use lavashell_enum_values::FlagSet;
+use lavashell_error_chain::message_chain;
 use lavashell_vulkan::{DeviceFeature, Features, PipelineCache, ShaderPrecision};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 fn new_pipelines(features: Features) -> Result<Pipelines, DeviceTestFailure> {
@@ -128,13 +131,13 @@ fn assert_every_routed_draw_builds_only_the_pipelines_of_the_device_strategy(
 }
 
 #[test]
-fn new_pipelines_build_no_pipeline_and_parse_no_shader() -> Result<(), DeviceTestFailure> {
+fn new_pipelines_build_no_pipeline() -> Result<(), DeviceTestFailure> {
     let pipelines = new_pipelines(Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::RobustBufferAccess,
     ]))?;
     assert!(pipelines.built.is_empty());
-    assert!(pipelines.modules.is_empty());
+    assert_eq!(pipelines.pipelines_built(), 0);
     Ok(())
 }
 
@@ -163,8 +166,8 @@ fn a_device_without_dual_source_blending_gets_no_dual_source_pipeline()
 }
 
 #[test]
-fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(), DeviceTestFailure>
-{
+fn a_frame_of_one_solid_rect_builds_only_the_pipelines_it_draws_with()
+-> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
         PipelineCache::new(&device, None)?,
@@ -198,28 +201,19 @@ fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(
             PipelineKey::Encode(OutputTexels::Rgba16F),
         ])
     );
-    let parsed: HashSet<_> = pipelines.modules.keys().copied().collect();
-    assert_eq!(
-        parsed,
-        HashSet::from([ShaderProgram::Draw(rects), ShaderProgram::Encode])
-    );
     Ok(())
 }
 
 #[test]
-fn a_draw_group_built_before_the_full_group_parses_only_its_own_program()
+fn a_draw_group_built_before_the_full_group_builds_only_its_own_pipeline()
 -> Result<(), DeviceTestFailure> {
     let mut pipelines = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
     let rects = MenuGroup::Rects.group();
-    pipelines.prepare([PipelineKey::Draw(
-        Brushing::Shape,
-        source_over,
-        rects,
-        TargetFormat::Rgba16F,
-    )])?;
-    let parsed: HashSet<_> = pipelines.modules.keys().copied().collect();
-    assert_eq!(parsed, HashSet::from([ShaderProgram::Draw(rects)]));
+    let key = PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F);
+    pipelines.prepare([key])?;
+    assert_eq!(built(&pipelines), HashSet::from([key]));
+    assert_eq!(pipelines.pipelines_built(), 1);
     Ok(())
 }
 
@@ -273,12 +267,11 @@ fn relaxed_fragment_precision_applies_only_to_eight_bit_draw_and_blur_pipelines(
 }
 
 #[test]
-fn sharing_shapes_reuses_already_parsed_programs_without_reparsing() -> Result<(), DeviceTestFailure>
-{
+fn sharing_shapes_shares_pipeline_shapes_and_drops_shader_modules_after_prepare()
+-> Result<(), DeviceTestFailure> {
     let mut main = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
     let rects = MenuGroup::Rects.group();
-    let program = ShaderProgram::Draw(rects);
     main.prepare([PipelineKey::Draw(
         Brushing::Shape,
         source_over,
@@ -287,40 +280,214 @@ fn sharing_shapes_reuses_already_parsed_programs_without_reparsing() -> Result<(
     )])?;
     let worker_cache = main.worker_cache()?;
     let mut shared = main.sharing_shapes(worker_cache);
+    assert!(Arc::ptr_eq(main.shapes(), shared.shapes()));
     assert!(shared.built.is_empty());
-    assert_eq!(
-        shared.modules.keys().copied().collect::<HashSet<_>>(),
-        HashSet::from([program])
-    );
-    let main_words = main
-        .modules
-        .get(&program)
-        .ok_or(DeviceTestFailure::Missing("main parsed shader program"))?
-        .words();
-    let shared_words = shared
-        .modules
-        .get(&program)
-        .ok_or(DeviceTestFailure::Missing("shared parsed shader program"))?
-        .words();
-    assert!(matches!(
-        (main_words, shared_words),
-        (ProgramWords::Separate(main_program), ProgramWords::Separate(shared_program))
-            if Arc::ptr_eq(main_program, shared_program)
-    ));
+    let device_refs_before = Arc::strong_count(shared.device());
     let worker_key =
         PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba8Srgb);
-    shared.prepare([worker_key])?;
+    let mut modules = HashMap::new();
+    let built_pipeline = shared.prepare_with_modules(worker_key, &mut modules)?;
+    assert!(Arc::ptr_eq(&built_pipeline, shared.pipeline(worker_key)?));
+    drop(modules);
     assert!(shared.is_built(worker_key));
-    let shared_words_after = shared
-        .modules
-        .get(&program)
-        .ok_or(DeviceTestFailure::Missing("shared parsed shader program"))?
-        .words();
+    assert_eq!(Arc::strong_count(shared.device()), device_refs_before);
+    Ok(())
+}
+
+#[test]
+fn prepare_multiple_keys_builds_all_merges_cache_and_releases_shader_modules()
+-> Result<(), DeviceTestFailure> {
+    let mut pipelines = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let empty_cache = pipelines.cache_bytes()?;
+    let device_refs_before = Arc::strong_count(pipelines.device());
+    let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects = MenuGroup::Rects.group();
+    let keys = [
+        PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F),
+        PipelineKey::Draw(Brushing::Glyph, source_over, rects, TargetFormat::Rgba8Srgb),
+        PipelineKey::Blur(BlurStep::Convolve2d, TargetFormat::Rgba16F),
+        PipelineKey::Copy(TargetFormat::Rgba16F),
+        PipelineKey::Decode,
+        PipelineKey::HalveLevel,
+        PipelineKey::PlaceLevel,
+        PipelineKey::Copy(TargetFormat::Rgba16F),
+        PipelineKey::Decode,
+    ];
+    let expected: HashSet<PipelineKey> = keys.into_iter().collect();
+    let (resolved, resolve_error) = pipelines.resolve_missing(keys);
+    assert!(resolve_error.is_none());
+    let two_workers = NonZeroUsize::MIN.saturating_add(1);
+    pipelines.prepare_resolved(&resolved, two_workers)?;
+    assert_eq!(built(&pipelines), expected);
+    assert_eq!(pipelines.pipelines_built(), u64::try_from(expected.len())?);
+    assert_eq!(Arc::strong_count(pipelines.device()), device_refs_before);
+    let merged_cache = pipelines.cache_bytes()?;
+    assert!(merged_cache.len() > empty_cache.len());
+    pipelines.prepare(keys)?;
+    assert_eq!(pipelines.pipelines_built(), u64::try_from(expected.len())?);
+    Ok(())
+}
+
+#[test]
+fn new_sequential_pipelines_builds_multiple_keys_and_drops_shader_modules()
+-> Result<(), DeviceTestFailure> {
+    let device = open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let mut pipelines =
+        Pipelines::new_sequential(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let device_refs_before = Arc::strong_count(pipelines.device());
+    let keys = [
+        PipelineKey::Copy(TargetFormat::Rgba16F),
+        PipelineKey::Decode,
+        PipelineKey::HalveLevel,
+        PipelineKey::PlaceLevel,
+    ];
+    pipelines.prepare(keys)?;
+    assert_eq!(built(&pipelines), keys.into_iter().collect());
+    assert_eq!(pipelines.pipelines_built(), u64::try_from(keys.len())?);
+    assert_eq!(Arc::strong_count(pipelines.device()), device_refs_before);
+    Ok(())
+}
+
+#[test]
+fn stage_one_and_stage_two_failures_match_across_one_and_two_workers()
+-> Result<(), DeviceTestFailure> {
+    struct MissingFirst;
+    struct MissingSecond;
+
+    impl Program for MissingFirst {
+        type Parameters = [f32; 4];
+        type Element = ();
+        type Reads = ReadsCoverage;
+    }
+
+    impl Program for MissingSecond {
+        type Parameters = [f32; 4];
+        type Element = ();
+        type Reads = ReadsCoverage;
+    }
+
+    let first_id = ProgramId::of::<MissingFirst>();
+    let second_id = ProgramId::of::<MissingSecond>();
+    let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects = MenuGroup::Rects.group();
+    let curves = MenuGroup::Curves.group();
+    let rects_key = PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F);
+    let stage_one_keys = [
+        rects_key,
+        PipelineKey::Program(first_id, ProgramBrushing::Covered),
+        PipelineKey::Draw(Brushing::Shape, source_over, curves, TargetFormat::Rgba16F),
+        PipelineKey::Program(second_id, ProgramBrushing::Covered),
+    ];
+    let one_worker = NonZeroUsize::MIN;
+    let two_workers = NonZeroUsize::MIN.saturating_add(1);
+    for workers in [one_worker, two_workers] {
+        let mut pipelines = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+        let device_refs_before = Arc::strong_count(pipelines.device());
+        let (resolved, resolve_error) = pipelines.resolve_missing(stage_one_keys);
+        assert!(resolve_error.is_none());
+        let result = pipelines.prepare_resolved(&resolved, workers);
+        assert!(matches!(
+            result,
+            Err(DrawError::UnregisteredProgram { program }) if program == first_id
+        ));
+        assert_eq!(built(&pipelines), HashSet::from([rects_key]));
+        assert_eq!(pipelines.pipelines_built(), 1);
+        assert_eq!(Arc::strong_count(pipelines.device()), device_refs_before);
+    }
+
+    let dual_source_src = BlendRoute::DualSource(BlendMode::Src);
+    let stage_two_keys = [
+        rects_key,
+        PipelineKey::Draw(
+            Brushing::Shape,
+            dual_source_src,
+            rects,
+            TargetFormat::Rgba16F,
+        ),
+        PipelineKey::Draw(Brushing::Shape, source_over, curves, TargetFormat::Rgba16F),
+        PipelineKey::Draw(
+            Brushing::Shape,
+            dual_source_src,
+            curves,
+            TargetFormat::Rgba16F,
+        ),
+    ];
+    let mut stage_two_errors = Vec::new();
+    for workers in [one_worker, two_workers] {
+        let mut pipelines = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+        let device_refs_before = Arc::strong_count(pipelines.device());
+        let (resolved, resolve_error) = pipelines.resolve_missing(stage_two_keys);
+        assert!(resolve_error.is_none());
+        let error = pipelines
+            .prepare_resolved(&resolved, workers)
+            .err()
+            .ok_or(DeviceTestFailure::Missing("stage two dual-source error"))?;
+        stage_two_errors.push(message_chain(&error));
+        assert_eq!(built(&pipelines), HashSet::from([rects_key]));
+        assert_eq!(pipelines.pipelines_built(), 1);
+        assert_eq!(Arc::strong_count(pipelines.device()), device_refs_before);
+    }
+    assert_eq!(stage_two_errors[0], stage_two_errors[1]);
+
+    let mut prepared = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let prepare_error = prepared.prepare(stage_one_keys);
     assert!(matches!(
-        (main_words, shared_words_after),
-        (ProgramWords::Separate(main_program), ProgramWords::Separate(shared_program))
-            if Arc::ptr_eq(main_program, shared_program)
+        prepare_error,
+        Err(DrawError::UnregisteredProgram { program }) if program == first_id
     ));
+    assert_eq!(built(&prepared), HashSet::from([rects_key]));
+    assert_eq!(prepared.pipelines_built(), 1);
+    Ok(())
+}
+
+#[test]
+fn stage_three_failure_matches_error_order_and_keeps_built_pipelines_and_worker_cache()
+-> Result<(), DeviceTestFailure> {
+    let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects = MenuGroup::Rects.group();
+    let copy_key = PipelineKey::Copy(TargetFormat::Rgba16F);
+    let bad_draw_key =
+        PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F);
+    let decode_key = PipelineKey::Decode;
+    let bad_blur_key = PipelineKey::Blur(BlurStep::Convolve2d, TargetFormat::Rgba16F);
+
+    let build_resolved =
+        |pipelines: &mut Pipelines| -> Result<Vec<ResolvedPipeline>, DeviceTestFailure> {
+            let valid_copy = pipelines.resolve(copy_key)?;
+            let mut bad_draw = pipelines.resolve(bad_draw_key)?;
+            bad_draw.layout = Arc::clone(&pipelines.shapes().layouts.copy);
+            let valid_decode = pipelines.resolve(decode_key)?;
+            let mut bad_blur = pipelines.resolve(bad_blur_key)?;
+            bad_blur.layout = Arc::clone(&pipelines.shapes().layouts.levels);
+            Ok(vec![valid_copy, bad_draw, valid_decode, bad_blur])
+        };
+
+    let one_worker = NonZeroUsize::MIN;
+    let two_workers = NonZeroUsize::MIN.saturating_add(1);
+
+    let mut seq = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let seq_refs_before = Arc::strong_count(seq.device());
+    let seq_resolved = build_resolved(&mut seq)?;
+    let seq_error = seq
+        .prepare_resolved(&seq_resolved, one_worker)
+        .err()
+        .ok_or(DeviceTestFailure::Missing("sequential stage three error"))?;
+    assert_eq!(built(&seq), HashSet::from([copy_key]));
+    assert_eq!(seq.pipelines_built(), 1);
+    assert_eq!(Arc::strong_count(seq.device()), seq_refs_before);
+
+    let mut par = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let par_refs_before = Arc::strong_count(par.device());
+    let par_resolved = build_resolved(&mut par)?;
+    let par_error = par
+        .prepare_resolved(&par_resolved, two_workers)
+        .err()
+        .ok_or(DeviceTestFailure::Missing("parallel stage three error"))?;
+    assert_eq!(message_chain(&seq_error), message_chain(&par_error));
+    assert_eq!(built(&par), HashSet::from([copy_key, decode_key]));
+    assert_eq!(par.pipelines_built(), 2);
+    assert_eq!(Arc::strong_count(par.device()), par_refs_before);
+    assert!(par.cache_bytes()?.len() > seq.cache_bytes()?.len());
     Ok(())
 }
 

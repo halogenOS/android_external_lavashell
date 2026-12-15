@@ -194,8 +194,8 @@ fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_sta
     );
     let worker_cache = backend.resources.pipelines.worker_cache()?;
     let mut helper_pipelines = backend.resources.pipelines.sharing_shapes(worker_cache);
-    helper_pipelines.prepare([unrendered_key])?;
-    let adopted = Arc::clone(helper_pipelines.pipeline(unrendered_key)?);
+    let mut modules = std::collections::HashMap::new();
+    let adopted = helper_pipelines.prepare_with_modules(unrendered_key, &mut modules)?;
     backend
         .resources
         .pipelines

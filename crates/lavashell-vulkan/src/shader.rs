@@ -6,6 +6,7 @@ use lavashell_enum_values::FlagSet;
 use lavashell_enum_values::flag_set;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use naga::back::spv;
+use naga::compact::{KeepUnused, compact};
 use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
 use naga::valid::{
     Capabilities, FunctionInfo, ModuleInfo, ValidationError, ValidationFlags, Validator,
@@ -20,6 +21,8 @@ use std::sync::Arc;
 
 mod combined_sampler;
 mod relaxed_precision;
+#[cfg(test)]
+mod tests;
 
 pub use combined_sampler::{CombineSamplerError, ImageSamplerPair, PairRole, ResourceSlot};
 pub use relaxed_precision::RelaxPrecisionError;
@@ -126,24 +129,15 @@ impl ValidatedShaderWords {
         stage: ShaderStage,
         entry_point: &str,
     ) -> Result<Self, ShaderError> {
-        let mut module = module.clone();
-        module
-            .entry_points
-            .retain(|entry| entry.name == entry_point && entry.stage == stage.naga());
-        let module = &module;
-        let capabilities = Capabilities::PUSH_CONSTANT | Capabilities::DUAL_SOURCE_BLENDING;
-        let info = Validator::new(ValidationFlags::all(), capabilities)
-            .validate(module)
-            .map_err(|error| ShaderError::Validate(Box::new(error)))?;
         let name = CString::new(entry_point).map_err(ShaderError::EntryPointName)?;
-        let index = (module.entry_points.iter())
-            .position(|entry| entry.name == entry_point && entry.stage == stage.naga())
-            .ok_or_else(|| ShaderError::EntryPoint {
-                stage,
-                name: entry_point.to_owned(),
-            })?;
-        refuse_unsigned_image_load_coordinates(module, &info)?;
-        let interface = interface(module, &info, index)?;
+        let mut module = module.clone();
+        retain_entry_point(&mut module, stage, entry_point)?;
+        let full_info = validate(&module)?;
+        refuse_unsigned_image_load_coordinates(&module, &full_info)?;
+        compact(&mut module, KeepUnused::No);
+        let module = &module;
+        let info = validate(module)?;
+        let interface = interface(module, &info, 0)?;
         let pipeline = spv::PipelineOptions {
             shader_stage: stage.naga(),
             entry_point: entry_point.to_owned(),
@@ -154,7 +148,7 @@ impl ValidatedShaderWords {
             words,
             stage,
             entry_point: name,
-            needs: needed_features(module, index, &interface),
+            needs: needed_features(module, 0, &interface),
             interface,
         })
     }
@@ -277,6 +271,30 @@ impl NamesNextStep for ShaderError {
             | Self::RelaxPrecision(_) => NextStep::ReportTheFailure,
         }
     }
+}
+
+fn retain_entry_point(
+    module: &mut Module,
+    stage: ShaderStage,
+    entry_point: &str,
+) -> Result<(), ShaderError> {
+    module
+        .entry_points
+        .retain(|entry| entry.name == entry_point && entry.stage == stage.naga());
+    if module.entry_points.is_empty() {
+        return Err(ShaderError::EntryPoint {
+            stage,
+            name: entry_point.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate(module: &Module) -> Result<ModuleInfo, ShaderError> {
+    let capabilities = Capabilities::PUSH_CONSTANT | Capabilities::DUAL_SOURCE_BLENDING;
+    Validator::new(ValidationFlags::all(), capabilities)
+        .validate(module)
+        .map_err(|error| ShaderError::Validate(Box::new(error)))
 }
 
 fn interface(

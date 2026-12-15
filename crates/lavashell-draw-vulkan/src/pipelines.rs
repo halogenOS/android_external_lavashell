@@ -1,33 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod prepare;
+mod registered;
+mod scoped;
 mod shapes;
 
 use crate::blend_state::pipeline_blend;
 use crate::drawn_pipelines::PersistablePipelineKey;
 use crate::error::VulkanDrawError;
-use crate::external_layouts::{EXTERNAL_PAIR, ExternalBuild, ExternalLayouts, ExternalRoute};
+use crate::external_layouts::{ExternalBuild, ExternalLayouts, ExternalRoute};
 use crate::output_encode::OutputTexels;
 use crate::program_modules::{PipelineShape, ProgramModules, ProgramWords, ValidatedProgram};
-use crate::spirv_programs::words;
 use crate::steps::Shading;
-use lavashell_draw::{DrawError, MaskPrecision, ProgramId, ProgramLayer, RegisteredProgram};
+use lavashell_draw::{DrawError, MaskPrecision, ProgramId, ProgramLayer};
 use lavashell_draw_gpu::ProgramSupport;
 use lavashell_draw_shaders::{
     BlendRoute, BlurStep, Brushing, COPY_ENTRY, COVER_VERTEX_ENTRY, DECODE_ENTRY, DualSource,
-    ENCODE_ENTRY, HALVE_LEVEL_ENTRY, PLACE_LEVEL_ENTRY, Program, ProgramBrushing,
-    SHADOW_MASK_ENTRY, ShaderGroup, ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
+    ENCODE_ENTRY, HALVE_LEVEL_ENTRY, PLACE_LEVEL_ENTRY, ProgramBrushing, SHADOW_MASK_ENTRY,
+    ShaderGroup, ShaderProgram, VS_INDEXED_ENTRY,
 };
 use lavashell_vulkan::{
-    AttachmentLoad, Blend, Device, GraphicsPipeline, PipelineCache, PipelineCacheMerge,
-    PipelineCacheRef, PipelineLayout, RenderPass, ShaderPrecision, ShaderStage,
-    WorkerPipelineCache,
+    AttachmentLoad, Device, GraphicsPipeline, PipelineCache, PipelineCacheMerge, PipelineCacheRef,
+    ShaderPrecision, WorkerPipelineCache,
 };
-use shapes::DrawLayouts;
+use prepare::{ResolvedPipeline, prepare_batch};
+use registered::validate_all_registered;
+use scoped::PrepareConcurrency;
 pub(crate) use shapes::{
     LEVEL_FORMAT, PipelineShapes, RenderPasses, SINGLE_IMAGE_BINDING, SetLayouts, TargetFormat,
     WORKING_FORMAT, placed_set_layouts, render_pass,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,11 +75,11 @@ impl PipelineCacheHandle for Arc<WorkerPipelineCache> {
 
 pub(crate) struct Pipelines<C = PipelineCache> {
     cache: C,
+    concurrency: PrepareConcurrency,
     built_count: u64,
     shapes: Arc<PipelineShapes>,
     external: ExternalLayouts,
     registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
-    modules: HashMap<ShaderProgram, ProgramModules>,
     built: HashMap<PipelineKey, Arc<GraphicsPipeline>>,
 }
 
@@ -146,101 +150,38 @@ impl PipelineKey {
     }
 }
 
-fn words_of(
-    program: ShaderProgram,
-    registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
-) -> Result<ProgramWords, DrawError> {
-    let target = ShaderTarget::VULKAN;
-    let parsed =
-        |program: Result<Program, _>| program.map(Arc::new).map_err(VulkanDrawError::Shaders);
-    Ok(match program {
-        ShaderProgram::Draw(group) => {
-            ProgramWords::Separate(parsed(Program::parse_draw(group, target))?)
-        }
-        ShaderProgram::Blur(output) => {
-            ProgramWords::Separate(parsed(Program::parse_blur(output, target))?)
-        }
-        ShaderProgram::Encode => ProgramWords::Separate(parsed(Program::parse_encode(target))?),
-        ShaderProgram::Decode => ProgramWords::Separate(parsed(Program::parse_decode(target))?),
-        ShaderProgram::Copy => ProgramWords::Separate(parsed(Program::parse_copy(target))?),
-        ShaderProgram::Levels => ProgramWords::Separate(parsed(Program::parse_levels(target))?),
-        ShaderProgram::ShadowMask => {
-            ProgramWords::Separate(parsed(Program::parse_shadow_mask(target))?)
-        }
-        ShaderProgram::External => {
-            ProgramWords::Combining(parsed(Program::parse_external(target))?, EXTERNAL_PAIR)
-        }
-        ShaderProgram::Registered(id) => ProgramWords::Validated(Arc::clone(
-            (registered.get(&id)).ok_or(DrawError::UnregisteredProgram { program: id })?,
-        )),
-    })
-}
-
-fn compiled(
-    modules: &mut HashMap<ShaderProgram, ProgramModules>,
-    program: ShaderProgram,
-    compile: impl FnOnce() -> Result<ProgramModules, DrawError>,
-) -> Result<&mut ProgramModules, DrawError> {
-    Ok(match modules.entry(program) {
-        Entry::Occupied(compiled) => compiled.into_mut(),
-        Entry::Vacant(missing) => missing.insert(compile()?),
-    })
-}
-
-fn validate_registered(
-    layouts: &DrawLayouts,
-    dual_source: DualSource,
-    id: ProgramId,
-    registered: &RegisteredProgram,
-) -> Result<ValidatedProgram, VulkanDrawError> {
-    let program = Program::parse_registered(
-        id,
-        registered.wgsl(),
-        registered.input(),
-        ShaderTarget::VULKAN,
-    )?;
-    let vertex_entry = VS_INDEXED_ENTRY;
-    let vertex = words(&program, ShaderStage::Vertex, vertex_entry)?;
-    let fragments = (ProgramBrushing::of_input(registered.input()).iter())
-        .map(|&brushing| {
-            let entry_point = PipelineKey::Program(id, brushing).fragment_entry(dual_source);
-            let fragment = words(&program, ShaderStage::Fragment, entry_point)?;
-            (layouts.of_program(id, brushing, dual_source))
-                .require_shaders(&vertex, &fragment)
-                .map_err(|source| VulkanDrawError::ProgramInterface {
-                    program: ShaderProgram::Registered(id),
-                    entry_point,
-                    source,
-                })?;
-            Ok((entry_point, fragment))
-        })
-        .collect::<Result<_, VulkanDrawError>>()?;
-    Ok(ValidatedProgram::new(
-        ShaderProgram::Registered(id),
-        vertex_entry,
-        vertex,
-        fragments,
-    ))
-}
-
 impl Pipelines<PipelineCache> {
     pub(crate) fn new(
         cache: PipelineCache,
         programs: &ProgramLayer,
     ) -> Result<Self, VulkanDrawError> {
+        Self::open(cache, programs, PrepareConcurrency::Parallel)
+    }
+
+    pub(crate) fn new_sequential(
+        cache: PipelineCache,
+        programs: &ProgramLayer,
+    ) -> Result<Self, VulkanDrawError> {
+        Self::open(cache, programs, PrepareConcurrency::Sequential)
+    }
+
+    fn open(
+        cache: PipelineCache,
+        programs: &ProgramLayer,
+        concurrency: PrepareConcurrency,
+    ) -> Result<Self, VulkanDrawError> {
         let shapes = PipelineShapes::new(cache.device())?;
-        let registered = (programs.programs())
-            .map(|(id, registered)| {
-                let draws = &shapes.layouts.draws;
-                let validated = validate_registered(draws, shapes.dual_source, id, registered)?;
-                Ok((id, Arc::new(validated)))
-            })
-            .collect::<Result<_, VulkanDrawError>>()?;
+        let registered = validate_all_registered(
+            &shapes.layouts.draws,
+            shapes.dual_source,
+            programs,
+            concurrency,
+        )?;
         Ok(Self::with_shapes(
             cache,
+            concurrency,
             Arc::new(shapes),
             registered,
-            HashMap::new(),
         ))
     }
 
@@ -248,10 +189,12 @@ impl Pipelines<PipelineCache> {
         &self,
         cache: Arc<WorkerPipelineCache>,
     ) -> Pipelines<Arc<WorkerPipelineCache>> {
-        let modules = (self.modules.iter())
-            .map(|(&program, existing)| (program, ProgramModules::new(existing.words().clone())))
-            .collect();
-        Pipelines::with_shapes(cache, Arc::clone(&self.shapes), HashMap::new(), modules)
+        Pipelines::with_shapes(
+            cache,
+            PrepareConcurrency::Sequential,
+            Arc::clone(&self.shapes),
+            HashMap::new(),
+        )
     }
 
     pub(crate) fn cache_bytes(&self) -> Result<Vec<u8>, lavashell_vulkan::Error> {
@@ -294,22 +237,100 @@ impl Pipelines<PipelineCache> {
             }
         }
     }
+
+    pub(crate) fn prepare(
+        &mut self,
+        keys: impl IntoIterator<Item = PipelineKey>,
+    ) -> Result<(), DrawError> {
+        let (resolved, resolve_error) = self.resolve_missing(keys);
+        if !resolved.is_empty() {
+            let workers = self.concurrency.workers_for(resolved.len());
+            self.prepare_resolved(&resolved, workers)?;
+        }
+        resolve_error.map_or(Ok(()), Err)
+    }
+
+    fn prepare_resolved(
+        &mut self,
+        resolved: &[ResolvedPipeline],
+        workers: NonZeroUsize,
+    ) -> Result<(), DrawError> {
+        let outcome = prepare_batch(
+            &mut self.cache,
+            self.shapes.dual_source,
+            &self.registered,
+            resolved,
+            workers,
+        );
+        self.record_built(outcome.built);
+        outcome.error.map_or(Ok(()), Err)
+    }
+
+    fn resolve_missing(
+        &mut self,
+        keys: impl IntoIterator<Item = PipelineKey>,
+    ) -> (Vec<ResolvedPipeline>, Option<DrawError>) {
+        let mut seen = HashSet::new();
+        let mut resolved = Vec::new();
+        for key in keys {
+            if self.built.contains_key(&key) || !seen.insert(key) {
+                continue;
+            }
+            match self.resolve(key) {
+                Ok(target) => resolved.push(target),
+                Err(error) => return (resolved, Some(error)),
+            }
+        }
+        (resolved, None)
+    }
+}
+
+impl Pipelines<Arc<WorkerPipelineCache>> {
+    pub(crate) fn prepare_with_modules(
+        &mut self,
+        key: PipelineKey,
+        modules: &mut HashMap<ShaderProgram, ProgramModules>,
+    ) -> Result<Arc<GraphicsPipeline>, DrawError> {
+        if let Some(existing) = self.built.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let target = self.resolve(key)?;
+        let program = target.key.program();
+        let compiled_modules = match modules.entry(program) {
+            Entry::Occupied(compiled) => compiled.into_mut(),
+            Entry::Vacant(missing) => missing.insert(ProgramModules::new(ProgramWords::of(
+                program,
+                &self.registered,
+            )?)),
+        };
+        let shape = PipelineShape {
+            pass: &target.pass,
+            layout: &target.layout,
+            vertex: target.key.vertex_entry(),
+            entry: target.key.fragment_entry(self.shapes.dual_source),
+            precision: target.key.fragment_precision(),
+            blend: target.blend,
+        };
+        let pipeline = compiled_modules.build(self.cache.cache_ref(), shape)?;
+        self.record_built(vec![(key, Arc::clone(&pipeline))]);
+        Ok(pipeline)
+    }
 }
 
 impl<C: PipelineCacheHandle> Pipelines<C> {
     fn with_shapes(
         cache: C,
+        concurrency: PrepareConcurrency,
         shapes: Arc<PipelineShapes>,
         registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
-        modules: HashMap<ShaderProgram, ProgramModules>,
     ) -> Self {
         Self {
             cache,
+            concurrency,
             built_count: 0,
             shapes,
             external: ExternalLayouts::default(),
             registered,
-            modules,
             built: HashMap::new(),
         }
     }
@@ -326,18 +347,11 @@ impl<C: PipelineCacheHandle> Pipelines<C> {
         &self.shapes
     }
 
-    pub(crate) fn prepare(
-        &mut self,
-        keys: impl IntoIterator<Item = PipelineKey>,
-    ) -> Result<(), DrawError> {
-        for key in keys {
-            if !self.built.contains_key(&key) {
-                let pipeline = self.build(key)?;
-                self.built_count = self.built_count.saturating_add(1);
-                self.built.extend([(key, pipeline)]);
-            }
+    fn record_built(&mut self, built: Vec<(PipelineKey, Arc<GraphicsPipeline>)>) {
+        for (key, pipeline) in built {
+            self.built_count = self.built_count.saturating_add(1);
+            self.built.extend([(key, pipeline)]);
         }
-        Ok(())
     }
 
     pub(crate) fn is_built(&self, key: PipelineKey) -> bool {
@@ -364,91 +378,76 @@ impl<C: PipelineCacheHandle> Pipelines<C> {
         }
     }
 
-    fn build_shape(
-        &mut self,
-        key: PipelineKey,
-        pass: &Arc<RenderPass>,
-        layout: &Arc<PipelineLayout>,
-        blend: Option<Blend>,
-    ) -> Result<Arc<GraphicsPipeline>, DrawError> {
-        let shape = PipelineShape {
-            pass,
-            layout,
-            vertex: key.vertex_entry(),
-            entry: key.fragment_entry(self.shapes.dual_source),
-            precision: key.fragment_precision(),
-            blend,
-        };
-        let Self {
-            cache,
-            registered,
-            modules,
-            ..
-        } = self;
-        let program = key.program();
-        let compiled_modules = compiled(modules, program, || {
-            Ok(ProgramModules::new(words_of(program, registered)?))
-        })?;
-        Ok(compiled_modules.build(cache.cache_ref(), shape)?)
-    }
-
-    fn build(&mut self, key: PipelineKey) -> Result<Arc<GraphicsPipeline>, DrawError> {
-        let shapes = Arc::clone(&self.shapes);
+    fn resolve(&mut self, key: PipelineKey) -> Result<ResolvedPipeline, DrawError> {
+        let shapes = &self.shapes;
         let layouts = &shapes.layouts;
         let dual_source = shapes.dual_source;
-        match key {
+        let (pass, layout, blend) = match key {
             PipelineKey::Draw(brushing, route, group, format) => {
                 let passes =
                     (shapes.passes_for(format)).ok_or_else(|| format.unsupported_error())?;
                 let layout = Arc::clone(layouts.draws.of(Shading::Built(brushing, group), route));
-                self.build_shape(key, &passes.loading, &layout, pipeline_blend(route))
+                (Arc::clone(&passes.loading), layout, pipeline_blend(route))
             }
             PipelineKey::Program(program, brushing) => {
                 let layout = Arc::clone(layouts.draws.of_program(program, brushing, dual_source));
                 let blend = pipeline_blend(brushing.route(dual_source));
-                self.build_shape(key, &shapes.working.loading, &layout, blend)
+                (Arc::clone(&shapes.working.loading), layout, blend)
             }
-            PipelineKey::External((_brushing, sampling, route)) => {
+            PipelineKey::External((.., sampling, route)) => {
                 let build = ExternalBuild {
                     device: self.cache.device(),
                     frame: &shapes.sets.frame,
                     constants: &shapes.draw_constants,
                 };
                 let layout = Arc::clone(self.external.pipeline_layout(&build, sampling)?);
-                self.build_shape(key, &shapes.working.loading, &layout, pipeline_blend(route))
+                (
+                    Arc::clone(&shapes.working.loading),
+                    layout,
+                    pipeline_blend(route),
+                )
             }
-            PipelineKey::Blur(_, format) => {
-                let layout = Arc::clone(&layouts.blur);
-                self.build_shape(key, shapes.blur_pass_for(format), &layout, None)
-            }
+            PipelineKey::Blur(.., format) => (
+                Arc::clone(shapes.blur_pass_for(format)),
+                Arc::clone(&layouts.blur),
+                None,
+            ),
             PipelineKey::Encode(texels) => {
                 let pass = render_pass(self.cache.device(), texels.format(), AttachmentLoad::Load)?;
-                let layout = Arc::clone(&layouts.encode);
-                self.build_shape(key, &pass, &layout, None)
+                (pass, Arc::clone(&layouts.encode), None)
             }
-            PipelineKey::Decode => {
-                let layout = Arc::clone(&layouts.decode);
-                self.build_shape(key, &shapes.working.loading, &layout, None)
-            }
+            PipelineKey::Decode => (
+                Arc::clone(&shapes.working.loading),
+                Arc::clone(&layouts.decode),
+                None,
+            ),
             PipelineKey::Copy(format) => {
                 let passes =
                     (shapes.passes_for(format)).ok_or_else(|| format.unsupported_error())?;
-                let layout = Arc::clone(&layouts.copy);
-                self.build_shape(key, &passes.loading, &layout, None)
+                (Arc::clone(&passes.loading), Arc::clone(&layouts.copy), None)
             }
-            PipelineKey::HalveLevel => {
-                let layout = Arc::clone(&layouts.levels);
-                self.build_shape(key, &shapes.level_pass, &layout, None)
-            }
-            PipelineKey::PlaceLevel => {
-                let layout = Arc::clone(&layouts.levels);
-                self.build_shape(key, &shapes.working.loading, &layout, None)
-            }
-            PipelineKey::ShadowMask(precision) => {
-                let layout = Arc::clone(&layouts.shadow_mask);
-                self.build_shape(key, shapes.shadow_mask_pass(precision), &layout, None)
-            }
-        }
+            PipelineKey::HalveLevel => (
+                Arc::clone(&shapes.level_pass),
+                Arc::clone(&layouts.levels),
+                None,
+            ),
+            PipelineKey::PlaceLevel => (
+                Arc::clone(&shapes.working.loading),
+                Arc::clone(&layouts.levels),
+                None,
+            ),
+            PipelineKey::ShadowMask(precision) => (
+                Arc::clone(shapes.shadow_mask_pass(precision)),
+                Arc::clone(&layouts.shadow_mask),
+                None,
+            ),
+        };
+        Ok(ResolvedPipeline {
+            key,
+            pass,
+            layout,
+            blend,
+        })
     }
 
     pub(crate) fn pipeline(

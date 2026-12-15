@@ -328,7 +328,7 @@ impl ProbeWorker {
             .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
             .map_err(DrawError::from)
             .map_err(ProbeFailure::Start)?;
-        let sibling_pipelines = Pipelines::new(sibling_cache, &ProgramLayer::default())
+        let sibling_pipelines = Pipelines::new_sequential(sibling_cache, &ProgramLayer::default())
             .map_err(DrawError::from)
             .map_err(ProbeFailure::Start)?;
         let backend = VulkanDrawBackend::probing(sibling_pipelines)

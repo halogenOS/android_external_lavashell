@@ -2,10 +2,10 @@
 use super::*;
 use crate::error::VulkanDrawError;
 use lavashell_draw::{Program, ProgramId, ReadsCoverage, ReadsLayer, register_program};
-use lavashell_draw_shaders::{DrawShaderError, ProgramBrushing};
+use lavashell_draw_shaders::{DrawShaderError, ProgramBrushing, ShaderProgram, VS_INDEXED_ENTRY};
 use lavashell_enum_values::FlagSet;
 use lavashell_store::Store;
-use lavashell_vulkan::{DescriptorKind, PipelineError, ShaderStage};
+use lavashell_vulkan::{DescriptorKind, PipelineError, ShaderError, ShaderStage};
 
 macro_rules! program_reading {
     ($name:ident, $reads:ty) => {
@@ -20,13 +20,21 @@ macro_rules! program_reading {
 }
 
 program_reading!(Tint, ReadsCoverage);
+program_reading!(Glow, ReadsCoverage);
 program_reading!(Misspelled, ReadsCoverage);
 program_reading!(LayerPeek, ReadsCoverage);
+program_reading!(UnusedBrokenHelper, ReadsCoverage);
 program_reading!(Wash, ReadsLayer);
 
 const TINT: &str = "
 fn run_program(local: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(program_parameter(0u), local.x * 0.0, 0.0, 1.0);
+}
+";
+
+const GLOW: &str = "
+fn run_program(local: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(0.0, program_parameter(0u), local.y * 0.0, 1.0);
 }
 ";
 
@@ -48,6 +56,18 @@ fn run_program(local: vec2<f32>) -> vec4<f32> {
 }
 ";
 
+const UNUSED_BROKEN_HELPER: &str = "
+fn unused_broken(flag: bool) -> f32 {
+    if (flag) {
+        return 1.0;
+    }
+}
+
+fn run_program(local: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(program_parameter(0u), local.x * 0.0, 0.0, 1.0);
+}
+";
+
 fn pipelines_for(
     register: impl FnOnce(&mut Store),
 ) -> Result<Result<Pipelines, VulkanDrawError>, DeviceTestFailure> {
@@ -63,14 +83,15 @@ fn pipelines_for(
 }
 
 #[test]
-fn new_pipelines_check_every_registered_program_without_building_a_pipeline_or_a_module()
+fn new_pipelines_check_every_registered_program_without_building_a_pipeline()
 -> Result<(), DeviceTestFailure> {
     let pipelines = pipelines_for(|store| {
         register_program::<Tint>(store, TINT);
+        register_program::<Glow>(store, GLOW);
         register_program::<Wash>(store, WASH);
     })??;
     assert!(pipelines.built.is_empty());
-    assert!(pipelines.modules.is_empty());
+    assert_eq!(pipelines.registered.len(), 3);
     Ok(())
 }
 
@@ -121,10 +142,43 @@ fn a_coverage_program_that_reads_the_layer_image_fails_the_new_pipelines_on_the_
 #[test]
 fn a_registered_program_builds_its_pipeline_from_the_words_checked_when_the_pipelines_started()
 -> Result<(), DeviceTestFailure> {
-    let mut pipelines = pipelines_for(|store| register_program::<Tint>(store, TINT))??;
-    let key = PipelineKey::Program(ProgramId::of::<Tint>(), ProgramBrushing::Covered);
-    pipelines.prepare([key])?;
-    assert!(pipelines.pipeline(key).is_ok());
-    assert_eq!(pipelines.modules.len(), 1);
+    let mut pipelines = pipelines_for(|store| {
+        register_program::<Tint>(store, TINT);
+        register_program::<Glow>(store, GLOW);
+        register_program::<Wash>(store, WASH);
+    })??;
+    let device_refs_before = Arc::strong_count(pipelines.device());
+    let keys = [
+        PipelineKey::Program(ProgramId::of::<Tint>(), ProgramBrushing::Covered),
+        PipelineKey::Program(ProgramId::of::<Glow>(), ProgramBrushing::Covered),
+        PipelineKey::Program(ProgramId::of::<Wash>(), ProgramBrushing::Shape),
+    ];
+    pipelines.prepare(keys)?;
+    for key in keys {
+        assert!(pipelines.pipeline(key).is_ok());
+    }
+    assert_eq!(pipelines.pipelines_built(), 3);
+    assert_eq!(Arc::strong_count(pipelines.device()), device_refs_before);
+    Ok(())
+}
+
+#[test]
+fn a_registered_program_with_an_invalid_unused_helper_fails_validation()
+-> Result<(), DeviceTestFailure> {
+    let failed = pipelines_for(|store| {
+        register_program::<UnusedBrokenHelper>(store, UNUSED_BROKEN_HELPER);
+    })?
+    .err();
+    assert!(
+        matches!(
+            failed,
+            Some(VulkanDrawError::CompileProgram {
+                program: ShaderProgram::Registered(program),
+                entry_point: VS_INDEXED_ENTRY,
+                source: lavashell_vulkan::Error::Shader(ShaderError::Validate(_)),
+            }) if program == ProgramId::of::<UnusedBrokenHelper>()
+        ),
+        "{failed:?}"
+    );
     Ok(())
 }

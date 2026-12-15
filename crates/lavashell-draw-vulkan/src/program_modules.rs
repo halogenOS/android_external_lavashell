@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{BackendStep, VulkanDrawError};
+use crate::external_layouts::EXTERNAL_PAIR;
 use crate::spirv_programs::{combining_fragment_module, fragment_module, stage_module};
-use lavashell_draw_shaders::{Program, ShaderProgram};
+use lavashell_draw::{DrawError, ProgramId};
+use lavashell_draw_shaders::{Program, ShaderProgram, ShaderTarget};
 use lavashell_vulkan::{
     Blend, Device, GraphicsPipeline, GraphicsPipelineSpec, ImageSamplerPair, PipelineCacheRef,
     PipelineLayout, RenderPass, ShaderModule, ShaderPrecision, ShaderStage, ValidatedShaderWords,
@@ -96,7 +98,37 @@ impl ValidatedProgram {
 }
 
 impl ProgramWords {
-    fn vertex_module(
+    pub(crate) fn of(
+        program: ShaderProgram,
+        registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
+    ) -> Result<Self, DrawError> {
+        let target = ShaderTarget::VULKAN;
+        let parsed =
+            |program: Result<Program, _>| program.map(Arc::new).map_err(VulkanDrawError::Shaders);
+        Ok(match program {
+            ShaderProgram::Draw(group) => {
+                Self::Separate(parsed(Program::parse_draw(group, target))?)
+            }
+            ShaderProgram::Blur(output) => {
+                Self::Separate(parsed(Program::parse_blur(output, target))?)
+            }
+            ShaderProgram::Encode => Self::Separate(parsed(Program::parse_encode(target))?),
+            ShaderProgram::Decode => Self::Separate(parsed(Program::parse_decode(target))?),
+            ShaderProgram::Copy => Self::Separate(parsed(Program::parse_copy(target))?),
+            ShaderProgram::Levels => Self::Separate(parsed(Program::parse_levels(target))?),
+            ShaderProgram::ShadowMask => {
+                Self::Separate(parsed(Program::parse_shadow_mask(target))?)
+            }
+            ShaderProgram::External => {
+                Self::Combining(parsed(Program::parse_external(target))?, EXTERNAL_PAIR)
+            }
+            ShaderProgram::Registered(id) => Self::Validated(Arc::clone(
+                (registered.get(&id)).ok_or(DrawError::UnregisteredProgram { program: id })?,
+            )),
+        })
+    }
+
+    pub(crate) fn vertex_module(
         &self,
         device: &Arc<Device>,
         entry_point: &'static str,
@@ -109,7 +141,7 @@ impl ProgramWords {
         }
     }
 
-    fn fragment_module(
+    pub(crate) fn fragment_module(
         &self,
         device: &Arc<Device>,
         entry_point: &'static str,
@@ -125,6 +157,24 @@ impl ProgramWords {
     }
 }
 
+pub(crate) fn create_pipeline(
+    pass: &Arc<RenderPass>,
+    layout: &Arc<PipelineLayout>,
+    cache: PipelineCacheRef<'_>,
+    vertex: &ShaderModule,
+    fragment: &ShaderModule,
+    blend: Option<Blend>,
+) -> Result<Arc<GraphicsPipeline>, VulkanDrawError> {
+    let spec = GraphicsPipelineSpec {
+        cache,
+        vertex,
+        fragment,
+        blend,
+    };
+    GraphicsPipeline::new(pass, layout, spec)
+        .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
+}
+
 impl ProgramModules {
     pub(crate) fn new(words: ProgramWords) -> Self {
         Self {
@@ -132,10 +182,6 @@ impl ProgramModules {
             vertices: HashMap::new(),
             fragments: HashMap::new(),
         }
-    }
-
-    pub(crate) const fn words(&self) -> &ProgramWords {
-        &self.words
     }
 
     pub(crate) fn build(
@@ -157,13 +203,13 @@ impl ProgramModules {
                 shape.precision,
             )?),
         };
-        let spec = GraphicsPipelineSpec {
+        create_pipeline(
+            shape.pass,
+            shape.layout,
             cache,
             vertex,
             fragment,
-            blend: shape.blend,
-        };
-        GraphicsPipeline::new(shape.pass, shape.layout, spec)
-            .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
+            shape.blend,
+        )
     }
 }

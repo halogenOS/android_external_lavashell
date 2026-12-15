@@ -302,8 +302,8 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
     assert!(!wakes_rx.take_arrived()?.is_empty());
 
     let mut worker_pipelines = pipelines.sharing_shapes(worker_cache);
-    worker_pipelines.prepare([curves])?;
-    let curves_pipeline = Arc::clone(worker_pipelines.pipeline(curves)?);
+    let mut modules = HashMap::new();
+    let curves_pipeline = worker_pipelines.prepare_with_modules(curves, &mut modules)?;
     replies_tx.deliver(CompileReply::Built(curves, curves_pipeline))?;
     let compiler = compiler
         .adopt_replies(&mut pipelines)
@@ -313,8 +313,7 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
     assert!(compiler.has_in_flight());
     assert_eq!(pipelines.pipelines_built(), 1);
 
-    worker_pipelines.prepare([rects])?;
-    let rects_pipeline = Arc::clone(worker_pipelines.pipeline(rects)?);
+    let rects_pipeline = worker_pipelines.prepare_with_modules(rects, &mut modules)?;
     replies_tx.deliver(CompileReply::Built(rects, rects_pipeline))?;
     let compiler = compiler
         .adopt_replies(&mut pipelines)
@@ -459,8 +458,8 @@ fn delivery_failure_drains_and_merges_already_arrived_replies() -> Result<(), Co
         Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let worker_cache = pipelines.worker_cache()?;
     let mut worker_pipelines = pipelines.sharing_shapes(Arc::clone(&worker_cache));
-    worker_pipelines.prepare([rects])?;
-    let rects_pipeline = Arc::clone(worker_pipelines.pipeline(rects)?);
+    let mut modules = HashMap::new();
+    let rects_pipeline = worker_pipelines.prepare_with_modules(rects, &mut modules)?;
     let ControlledCompiler {
         compiler,
         commands_rx,
@@ -563,5 +562,83 @@ fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
         compiler.step(),
         Err(CompileFailure::Build(DrawError::UnregisteredProgram { .. }))
     ));
+    assert!(compiler.modules.is_empty());
+    Ok(())
+}
+
+#[test]
+fn compiler_reuses_program_modules_across_burst_and_clears_them_when_idle_or_stopped()
+-> Result<(), CompileTestFailure> {
+    let device = open_test_device()?;
+    let cache = PipelineCache::new(&device, None)?;
+    let main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
+    let worker_cache = main_pipelines.worker_cache()?;
+    let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
+    let (commands_tx, commands_rx) = mailbox();
+    let (replies_tx, replies_rx) = mailbox();
+    let mut compiler =
+        PipelineCompiler::new(worker_pipelines, worker_cache, commands_rx, replies_tx);
+
+    let rects = MenuGroup::Rects.group();
+    let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects_f16 = PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F);
+    let rects_srgb =
+        PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba8Srgb);
+    let rects_overwrite = PipelineKey::Draw(
+        Brushing::Shape,
+        BlendRoute::Overwrite,
+        rects,
+        TargetFormat::Rgba16F,
+    );
+    let device_refs_before = Arc::strong_count(compiler.pipelines.device());
+
+    commands_tx.deliver(CompileCommand::Live(rects_f16))?;
+    commands_tx.deliver(CompileCommand::Live(rects_srgb))?;
+    commands_tx.deliver(CompileCommand::Live(rects_overwrite))?;
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.modules.len(), 1);
+    assert!(compiler.modules.contains_key(&ShaderProgram::Draw(rects)));
+    assert_eq!(
+        Arc::strong_count(compiler.pipelines.device()),
+        device_refs_before + 2
+    );
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.modules.len(), 1);
+    assert!(compiler.modules.contains_key(&ShaderProgram::Draw(rects)));
+    assert_eq!(
+        Arc::strong_count(compiler.pipelines.device()),
+        device_refs_before + 3
+    );
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.modules.len(), 1);
+    assert!(compiler.modules.contains_key(&ShaderProgram::Draw(rects)));
+    assert_eq!(
+        Arc::strong_count(compiler.pipelines.device()),
+        device_refs_before + 3
+    );
+
+    assert_eq!(compiler.step()?, StepOutcome::Idle);
+    assert!(compiler.modules.is_empty());
+    assert_eq!(
+        Arc::strong_count(compiler.pipelines.device()),
+        device_refs_before
+    );
+    assert_eq!(
+        built_keys(replies_rx.take_arrived()?)?,
+        vec![rects_f16, rects_srgb, rects_overwrite]
+    );
+
+    let curves = shape_key(MenuGroup::Curves.group());
+    commands_tx.deliver(CompileCommand::Live(curves))?;
+    drop(commands_tx);
+    assert_eq!(compiler.handle(CompileWake)?, Flow::Stop);
+    assert!(compiler.modules.is_empty());
+    assert_eq!(
+        Arc::strong_count(compiler.pipelines.device()),
+        device_refs_before
+    );
     Ok(())
 }

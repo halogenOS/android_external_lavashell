@@ -4,6 +4,7 @@ use ash::vk;
 use lavashell_actor::Outlet;
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub struct PipelineCache {
@@ -64,9 +65,23 @@ impl PipelineCache {
             .map_err(Error::PipelineCacheData)
     }
 
+    fn worker_copy_from_bytes(&self, bytes: &[u8]) -> Result<Arc<WorkerPipelineCache>, Error> {
+        WorkerPipelineCache::new(&self.device, Some(bytes))
+    }
+
     pub fn worker_copy(&self) -> Result<Arc<WorkerPipelineCache>, Error> {
         let bytes = self.bytes()?;
-        WorkerPipelineCache::new(&self.device, Some(&bytes))
+        self.worker_copy_from_bytes(&bytes)
+    }
+
+    pub fn worker_copies(
+        &self,
+        count: NonZeroUsize,
+    ) -> Result<Vec<Arc<WorkerPipelineCache>>, Error> {
+        let bytes = self.bytes()?;
+        std::iter::repeat_with(|| self.worker_copy_from_bytes(&bytes))
+            .take(count.get())
+            .collect()
     }
 
     pub fn merge_from(&mut self, source: &WorkerPipelineCache) -> Result<(), Error> {
