@@ -13,11 +13,13 @@ impl Planning<'_, '_> {
         pass: &mut OpenPass,
     ) -> Result<(), DrawError> {
         let visible = pass.visible_within(scope);
-        let mut skipped = Vec::new();
+        self.skipped_errors.clear();
         let written = match commands
             .drawn_area_collecting(
                 scope.transform,
-                self.on_scene_error.is_some().then_some(&mut skipped),
+                self.on_scene_error
+                    .is_some()
+                    .then_some(&mut *self.skipped_errors),
             )?
             .placed_by(scope.placement())
         {
@@ -26,7 +28,7 @@ impl Planning<'_, '_> {
             DrawnArea::Everywhere => visible,
         };
         let Some(written) = written.map(PixelRect::covered_pixels) else {
-            self.report_skipped(&skipped);
+            self.report_skipped();
             self.plan.culled_count += 1;
             return Ok(());
         };

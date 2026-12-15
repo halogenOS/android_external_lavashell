@@ -79,7 +79,7 @@ fn repainted_rotated_path_leaf_updates_similarity_entry_in_place() -> Result<(),
         });
         let scene = draft.finish_borrowed();
         let plan = planner.plan(scene)?;
-        let direct_ops = lower_direct(leaf, at, None, BlendMode::SrcOver)?;
+        let direct_ops = lower_direct(leaf, at, BlendMode::SrcOver)?;
         assert_eq!(plan.ops().len(), direct_ops.len());
         assert_eq!(plan.ops()[0].paint(), direct_ops[0].paint());
         assert_eq!(planner.scratch.leaves.similarity.len(), 1);
@@ -224,8 +224,17 @@ fn distinct_leaves_sharing_resident_id_in_one_frame_keep_distinct_stable_cache_s
         Ok(plan)
     };
 
+    let cached_variants = |planner: &FramePlanner| -> usize {
+        planner
+            .scratch
+            .leaves
+            .entries
+            .values()
+            .map(|slot| 1 + slot.extra.len())
+            .sum()
+    };
     let frame_1 = plan_both(&mut planner)?;
-    assert_eq!(planner.scratch.leaves.entries.len(), 2);
+    assert_eq!(cached_variants(&planner), 2);
     let first_id_1 = frame_1.leaves()[0].lowering().cloned();
     let second_id_1 = frame_1.leaves()[1].lowering().cloned();
     assert!(first_id_1.is_some());
@@ -233,7 +242,7 @@ fn distinct_leaves_sharing_resident_id_in_one_frame_keep_distinct_stable_cache_s
     assert_ne!(first_id_1, second_id_1);
 
     let frame_2 = plan_both(&mut planner)?;
-    assert_eq!(planner.scratch.leaves.entries.len(), 2);
+    assert_eq!(cached_variants(&planner), 2);
     assert_eq!(frame_2.leaves()[0].lowering().cloned(), first_id_1);
     assert_eq!(frame_2.leaves()[1].lowering().cloned(), second_id_1);
     Ok(())
@@ -338,7 +347,7 @@ fn zero_copy_cached_leaf_plan_avoids_eager_materialization_and_matches_fresh_pla
 #[test]
 fn leaf_lowering_cache_survives_one_frame_cull_and_evicts_after_two_missed_frames()
 -> Result<(), DrawError> {
-    let (leaf, _other) = sample_cards()?;
+    let leaf = sample_cards()?.0;
     let extent = PixelExtent::new(128, 128)?;
     let visible = AffineTransform::translation(12.0, 12.0)?;
     let offscreen = AffineTransform::translation(500.0, 500.0)?;
@@ -377,5 +386,64 @@ fn leaf_lowering_cache_survives_one_frame_cull_and_evicts_after_two_missed_frame
     let frame_5_culled = plan_at(&mut planner, offscreen)?;
     assert_eq!(frame_5_culled.leaves(), []);
     assert_eq!(planner.scratch.leaves.entries.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn rotated_then_axis_aligned_placements_of_same_leaf_reuse_both_caches_without_relowering()
+-> Result<(), DrawError> {
+    let icon = curved_icon()?;
+    let paint = Paint::solid(WorkingColor::from_srgb_u8(120, 190, 240, 255));
+    let leaf = RetainedLeaf::record(|draft| {
+        draft.fill_path(icon, FillRule::NonZero, paint);
+    })?;
+    let extent = PixelExtent::new(256, 256)?;
+    let rotated =
+        AffineTransform::translation(64.0, 64.0)?.concat(AffineTransform::rotation(0.45)?)?;
+    let aligned = AffineTransform::translation(160.0, 64.0)?;
+    let mut session = FrameSession::default();
+    let mut planner = FramePlanner::default();
+
+    let mut plan_frame = |planner: &mut FramePlanner| -> Result<ExecutionPlan, DrawError> {
+        let mut draft = session.begin(extent);
+        draft.draw(|frame| {
+            frame.transformed(rotated, |at| at.place_retained(&leaf));
+            frame.transformed(aligned, |at| at.place_retained(&leaf));
+        });
+        let scene = draft.finish_borrowed();
+        let plan = planner.plan(scene)?;
+        assert_eq!(plan, FramePlanner::default().plan(scene)?);
+        Ok(plan)
+    };
+
+    let frame_1 = plan_frame(&mut planner)?;
+    assert_eq!(frame_1.leaves().len(), 2);
+    let rotated_id_1 = frame_1.leaves()[0].lowering().cloned();
+    let aligned_id_1 = frame_1.leaves()[1].lowering().cloned();
+    assert!(rotated_id_1.is_some());
+    assert!(aligned_id_1.is_some());
+    assert_eq!(planner.scratch.leaves.similarity.len(), 1);
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+    let slot = planner
+        .scratch
+        .leaves
+        .entries
+        .get(leaf.resident_id())
+        .ok_or(DrawError::GeometryOverflow)?;
+    assert_eq!(slot.extra.len(), 0);
+
+    let frame_2 = plan_frame(&mut planner)?;
+    assert_eq!(frame_2.leaves().len(), 2);
+    assert_eq!(frame_2.leaves()[0].lowering().cloned(), rotated_id_1);
+    assert_eq!(frame_2.leaves()[1].lowering().cloned(), aligned_id_1);
+    assert_eq!(planner.scratch.leaves.similarity.len(), 1);
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+    let slot = planner
+        .scratch
+        .leaves
+        .entries
+        .get(leaf.resident_id())
+        .ok_or(DrawError::GeometryOverflow)?;
+    assert_eq!(slot.extra.len(), 0);
     Ok(())
 }

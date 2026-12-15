@@ -9,8 +9,9 @@ use crate::gradient::{GradientExtend, GradientKind, GradientSpec, GradientStop, 
 use crate::paint::Paint;
 use crate::path::{FillRule, PathCommand, PathContour, PathData};
 use crate::planner::FramePlanner;
+use crate::primitive::PrimitiveOp;
 use crate::scalar::{NonNegativeScalar, PositiveScalar, UnitInterval};
-use crate::scene::{FrameSession, Group};
+use crate::scene::{CommandKind, FrameSession, Group};
 use crate::stroke::{Stroke, StrokeCap, StrokeJoin};
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -245,29 +246,29 @@ fn cached_leaf_with_union_field_shifts_member_ring_ids_and_matches_fresh_plannin
 fn lower_direct(
     leaf: &RetainedLeaf,
     transform: AffineTransform,
-    clip: Option<crate::shape::ClipStack>,
     blend: BlendMode,
 ) -> Result<Vec<PrimitiveOp>, DrawError> {
     let scope = LoweringScope {
         transform,
-        clip,
+        clip: None,
         leaf: None,
         blend,
     }
     .entering_leaf()?;
-    let mut shapes = ShapeArena::default();
+    let placement = scope.placement();
     let mut paths = PathCache::default();
     let mut ops = Vec::new();
-    let mut culled = 0;
-    lower_leaf_commands(
-        leaf.commands(),
-        scope,
-        &mut shapes,
+    drop(lower_leaf_into(
+        leaf,
+        scope.transform,
+        scope.blend,
         &mut paths,
         &mut ops,
-        &mut culled,
-    )?;
-    Ok(ops)
+    )?);
+    Ok(ops
+        .into_iter()
+        .map(|op| op.rebased(0, 0, placement))
+        .collect())
 }
 
 #[test]
@@ -325,7 +326,7 @@ fn rotating_path_leaf_matches_direct_lowering_across_nested_transforms_clip_and_
             });
             let scene = draft.finish_borrowed();
             let cached_plan = cached_planner.plan(scene)?;
-            let direct_ops = lower_direct(&icon_leaf, at, None, BlendMode::SrcOver)?;
+            let direct_ops = lower_direct(&icon_leaf, at, BlendMode::SrcOver)?;
             assert_eq!(cached_plan.ops().len(), direct_ops.len());
             for (cached_op, direct_op) in cached_plan.ops().iter().zip(&direct_ops) {
                 assert_eq!(cached_op.shape(), direct_op.shape());
@@ -376,7 +377,7 @@ fn repeated_axis_aligned_path_leaf_instances_stay_cached_without_thrashing() -> 
     let first = AffineTransform::translation(10.25, 20.5)?;
     let second = AffineTransform::translation(80.75, 20.5)?;
 
-    for _frame in 0..3 {
+    for _ in 0..3 {
         let mut draft = session.begin(extent);
         draft.draw(|frame| {
             frame.transformed(first, |at| at.place_retained(&leaf));
@@ -384,7 +385,14 @@ fn repeated_axis_aligned_path_leaf_instances_stay_cached_without_thrashing() -> 
         });
         let plan = planner.plan(draft.finish_borrowed())?;
         assert_eq!(plan.ops().len(), 2);
-        assert_eq!(planner.scratch.leaves.entries.len(), 2);
+        let cached_variants: usize = planner
+            .scratch
+            .leaves
+            .entries
+            .values()
+            .map(|slot| 1 + slot.extra.len())
+            .sum();
+        assert_eq!(cached_variants, 2);
         assert_eq!(planner.scratch.leaves.similarity.len(), 0);
     }
     Ok(())
@@ -414,7 +422,7 @@ fn ineligible_rotated_path_leaf_is_negatively_cached_and_matches_direct_lowering
             frame.transformed(at, |rotated| rotated.place_retained(&stretched_leaf));
         });
         let plan = planner.plan(draft.finish_borrowed())?;
-        let direct_ops = lower_direct(&stretched_leaf, at, None, BlendMode::SrcOver)?;
+        let direct_ops = lower_direct(&stretched_leaf, at, BlendMode::SrcOver)?;
         assert_eq!(plan.ops(), direct_ops.as_slice());
         assert_eq!(planner.scratch.leaves.similarity.len(), 1);
         assert!(

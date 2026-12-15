@@ -7,6 +7,32 @@ use crate::placement::Placement;
 use crate::primitive::PrimitiveOp;
 use std::ops::Range;
 
+pub(super) fn push_batch_in(
+    batches: &mut Vec<PlannedBatch>,
+    first_batch: usize,
+    ops: Range<usize>,
+    blend: BlendMode,
+    bounds: PixelRect,
+    reads_destination: bool,
+) {
+    if batches.len() > first_batch
+        && let Some(last) = batches.last_mut()
+        && last.blend == blend
+        && (blend.coverage_folds_into_source() || !last.bounds.shares_a_pixel_with(bounds))
+    {
+        last.bounds = last.bounds.union(bounds);
+        last.ops.end = ops.end;
+        last.reads_destination |= reads_destination;
+    } else {
+        batches.push(PlannedBatch {
+            blend,
+            bounds,
+            ops,
+            reads_destination,
+        });
+    }
+}
+
 impl ExecutionPlan {
     fn append_batch(
         &mut self,
@@ -16,23 +42,14 @@ impl ExecutionPlan {
         bounds: PixelRect,
         reads_destination: bool,
     ) {
-        let batches_in_pass = self.batches.len() - pass.first_batch;
-        if let Some(last) = self.batches.last_mut()
-            && batches_in_pass > 0
-            && last.blend == blend
-            && (blend.coverage_folds_into_source() || !last.bounds.shares_a_pixel_with(bounds))
-        {
-            last.bounds = last.bounds.union(bounds);
-            last.ops.end = ops.end;
-            last.reads_destination |= reads_destination;
-        } else {
-            self.batches.push(PlannedBatch {
-                blend,
-                bounds,
-                ops,
-                reads_destination,
-            });
-        }
+        push_batch_in(
+            &mut self.batches,
+            pass.first_batch,
+            ops,
+            blend,
+            bounds,
+            reads_destination,
+        );
     }
 
     pub(super) fn push_visible_op(

@@ -37,6 +37,45 @@ impl OpChunk {
             Self::Direct { logical, .. } | Self::CachedLeaf { logical, .. } => logical.end,
         }
     }
+
+    pub(super) fn append_rebased_slice(&self, range: Range<usize>, out: &mut Vec<PrimitiveOp>) {
+        if let Self::CachedLeaf {
+            logical,
+            leaf,
+            shape_base,
+            outline_base,
+            placement,
+            ..
+        } = self
+        {
+            let start = range.start - logical.start;
+            let end = range.end - logical.start;
+            out.extend(
+                leaf.ops()[start..end]
+                    .iter()
+                    .map(|op| op.rebased(*shape_base, *outline_base, *placement)),
+            );
+        }
+    }
+}
+
+pub(super) fn push_direct_chunk(
+    chunks: &mut Vec<OpChunk>,
+    logical_index: usize,
+    direct_index: usize,
+) {
+    if let Some(OpChunk::Direct { logical, direct }) = chunks.last_mut()
+        && logical.end == logical_index
+        && direct.end == direct_index
+    {
+        logical.end += 1;
+        direct.end += 1;
+    } else {
+        chunks.push(OpChunk::Direct {
+            logical: logical_index..logical_index + 1,
+            direct: direct_index..direct_index + 1,
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -274,18 +313,7 @@ impl ExecutionPlan {
         let logical_index = self.op_count;
         let direct_index = self.direct_ops.len();
         self.direct_ops.push(op);
-        if let Some(OpChunk::Direct { logical, direct }) = self.op_chunks.last_mut()
-            && logical.end == logical_index
-            && direct.end == direct_index
-        {
-            logical.end += 1;
-            direct.end += 1;
-        } else {
-            self.op_chunks.push(OpChunk::Direct {
-                logical: logical_index..logical_index + 1,
-                direct: direct_index..direct_index + 1,
-            });
-        }
+        push_direct_chunk(&mut self.op_chunks, logical_index, direct_index);
         self.op_count += 1;
         logical_index
     }
@@ -316,7 +344,7 @@ impl ExecutionPlan {
         (start..end, chunk_index)
     }
 
-    fn chunk_index_for(&self, op_index: usize) -> Option<usize> {
+    pub(super) fn chunk_index_for(&self, op_index: usize) -> Option<usize> {
         let next = self
             .op_chunks
             .partition_point(|chunk| chunk.logical_start() <= op_index);
@@ -331,46 +359,12 @@ impl ExecutionPlan {
                 OpChunk::Direct { direct, .. } => {
                     materialized.extend_from_slice(&self.direct_ops[direct.clone()]);
                 }
-                OpChunk::CachedLeaf {
-                    leaf,
-                    shape_base,
-                    outline_base,
-                    placement,
-                    ..
-                } => {
-                    materialized.extend(
-                        leaf.ops()
-                            .iter()
-                            .map(|op| op.rebased(*shape_base, *outline_base, *placement)),
-                    );
+                OpChunk::CachedLeaf { logical, .. } => {
+                    chunk.append_rebased_slice(logical.clone(), &mut materialized);
                 }
             }
         }
         materialized
-    }
-
-    pub(super) fn materialize_into_direct(&mut self) -> &mut [PrimitiveOp] {
-        if self.has_cached_chunks {
-            let ops = self
-                .materialized_ops
-                .take()
-                .unwrap_or_else(|| self.materialize_ops());
-            self.direct_ops = ops;
-            self.op_chunks.clear();
-            if self.op_count > 0 {
-                self.op_chunks.push(OpChunk::Direct {
-                    logical: 0..self.op_count,
-                    direct: 0..self.op_count,
-                });
-            }
-            self.has_cached_chunks = false;
-            for leaf in &mut self.leaves {
-                leaf.cached_chunk = None;
-            }
-        } else {
-            drop(self.materialized_ops.take());
-        }
-        &mut self.direct_ops
     }
 
     #[must_use]

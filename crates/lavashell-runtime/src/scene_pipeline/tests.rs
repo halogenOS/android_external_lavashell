@@ -148,7 +148,9 @@ fn every_stop_returns_the_failure_of_a_scene_builder_stopped_by_a_first_frame_th
             .is_some_and(|(first, again)| Arc::ptr_eq(&first, &again))
     );
     let change = Change::Remove { id: SceneNodeId(1) };
-    assert_eq!(pipeline.sink(surface, None).change(change), Err(Closed));
+    let mut sink = pipeline.sink(surface, None);
+    sink.change(change)?;
+    assert_eq!(sink.end_frame(), Err(Closed));
     Ok(())
 }
 

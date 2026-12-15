@@ -5,13 +5,14 @@ use crate::geometry::{AffineTransform, PixelExtent, PixelRect};
 use crate::scene::{CommandKind, DrawnArea, SceneCommands, SceneItem, SceneScope};
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadTarget {
     Frame,
     IsolatedLayer,
 }
 
-struct DestinationReadArea {
+#[derive(Debug)]
+pub(super) struct DestinationReadArea {
     area: PixelRect,
     reach: f64,
     target: ReadTarget,
@@ -50,8 +51,10 @@ pub(super) fn redrawn_region(
     requested: PixelRect,
     extent: PixelExtent,
     skip_scene_errors: bool,
+    reads: &mut Vec<DestinationReadArea>,
+    skipped: &mut Vec<DrawError>,
 ) -> Result<RedrawnRegion, DrawError> {
-    let mut reads = Vec::new();
+    reads.clear();
     let frame = ReadScope {
         transform: AffineTransform::IDENTITY,
         bounds: None,
@@ -60,7 +63,8 @@ pub(super) fn redrawn_region(
     if commands.reads_destination() {
         let mut collector = ReadCollector {
             extent,
-            reads: &mut reads,
+            reads,
+            skipped,
             skip_scene_errors,
             fell_back_to_full: false,
         };
@@ -128,6 +132,7 @@ impl ReadScope {
 struct ReadCollector<'a> {
     extent: PixelExtent,
     reads: &'a mut Vec<DestinationReadArea>,
+    skipped: &'a mut Vec<DrawError>,
     skip_scene_errors: bool,
     fell_back_to_full: bool,
 }
@@ -206,11 +211,11 @@ impl ReadCollector<'_> {
                     let reach = (BlurPyramidPlan::plan(sigma, BlurEdgeMode::Decal, self.extent))
                         .map_err(DrawError::lowering(CommandKind::Group))?
                         .reach();
-                    let mut skipped = Vec::new();
+                    self.skipped.clear();
                     let drawn = group.drawn_area_collecting(
                         commands,
                         scope.transform,
-                        self.skip_scene_errors.then_some(&mut skipped),
+                        self.skip_scene_errors.then_some(self.skipped),
                     )?;
                     self.reads.extend(layer.read(drawn, reach, self.extent));
                 }

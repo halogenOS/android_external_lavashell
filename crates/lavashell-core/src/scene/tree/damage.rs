@@ -13,6 +13,7 @@ pub struct DamageTracker {
     viewport: Option<Viewport>,
     records: HashMap<NodeKey, Record>,
     presentation: u64,
+    carried: Option<Rect>,
 }
 
 struct Record {
@@ -113,6 +114,11 @@ impl DamageTracker {
         self.viewport = None;
         self.records.clear();
         self.presentation = 0;
+        self.carried = None;
+    }
+
+    pub fn carry(&mut self, unpresented: Rect) {
+        add(&mut self.carried, unpresented);
     }
 
     pub fn damage(&mut self, scene: Presented<'_>, viewport: Viewport) -> Option<Rect> {
@@ -120,6 +126,12 @@ impl DamageTracker {
         let presentation = self.presentation;
         let previous_len = self.records.len();
         let area = Rect::from_size(viewport.size);
+        let initial_damage = if self.viewport == Some(viewport) {
+            self.carried.take()
+        } else {
+            self.carried = None;
+            Some(area)
+        };
         let mut pass = Pass {
             records: &mut self.records,
             presentation,
@@ -129,7 +141,7 @@ impl DamageTracker {
                 changed: false,
                 area: VisibleArea::new(area),
             },
-            damage: (self.viewport != Some(viewport)).then_some(area),
+            damage: initial_damage,
         };
         scene.paint_order().walk_stored(&mut pass);
         let Pass {

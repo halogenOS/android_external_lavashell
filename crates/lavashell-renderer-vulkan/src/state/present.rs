@@ -102,8 +102,12 @@ impl<C: SurfaceControl> AttachedSurface<C> {
         let outcome = resolve_outcome(surface, outcome, rejected_scene, gpu, painter)?;
         let draw_failures = painter.take_draw_failures();
         control.after_present(outcome);
-        if outcome != FrameOutcome::Shown {
-            paint.invalidate();
+        match outcome {
+            FrameOutcome::Shown => {}
+            FrameOutcome::Pending => paint.keep_unpresented(),
+            FrameOutcome::EmptySurface | FrameOutcome::Stale | FrameOutcome::RejectedScene => {
+                paint.invalidate();
+            }
         }
         let gpu_time = (outcome == FrameOutcome::Shown)
             .then(|| painter.take_gpu_frame_time(surface))

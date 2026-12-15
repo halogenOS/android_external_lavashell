@@ -61,15 +61,14 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 hosts.push((Host::Hosted(guest.namespace()), hosted.guests_in(&view)));
             }
         }
-        self.remove_ungrafted_namespaces(id)
+        self.remove_ungrafted_namespaces(id);
+        Ok(())
     }
 
-    fn remove_ungrafted_namespaces(&mut self, id: SurfaceId) -> Result<(), ViewError> {
+    fn remove_ungrafted_namespaces(&mut self, id: SurfaceId) {
         let Some(grafted) = self.surfaces.records().grafted_within(id) else {
-            return Ok(());
+            return;
         };
-        (self.actors.scene)
-            .remove_ungrafted_namespaces(id, &grafted)
-            .map_err(stopped)
+        self.actors.scene.remove_ungrafted_namespaces(id, &grafted);
     }
 }

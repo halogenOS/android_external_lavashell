@@ -2,7 +2,7 @@
 use super::*;
 use crate::test_event_loop::{SteppedEventLoop, WakeOrder};
 use lavashell_actor::{EventLoop, SteppedClock};
-use lavashell_core::scene::tree::{Group, Node};
+use lavashell_core::scene::tree::{Content, Group, NamespaceIds, Node};
 use std::rc::Rc;
 
 struct LoopPipeline {
@@ -188,5 +188,204 @@ fn starting_without_an_intake_wake_never_latches_intake_held() -> TestResult {
             Some(FrameSequence(4)),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn sink_changes_stay_buffered_until_end_frame_wakes_the_choreographer_once() -> TestResult {
+    let LoopPipeline {
+        event_loop,
+        mut pipeline,
+        reports,
+        ..
+    } = start_on_event_loop()?;
+    let surface = surface()?;
+    let configure = new_configure();
+    let mut sink = pipeline.sink(surface, Some(FrameSequence(1)));
+    sink.set_state(configure.clone())?;
+    sink.change(Change::Insert {
+        id: SceneNodeId(1),
+        parent: None,
+        index: 0,
+        node: Node::Group(Group::default()),
+    })?;
+    sink.change(Change::Insert {
+        id: SceneNodeId(2),
+        parent: Some(SceneNodeId(1)),
+        index: 0,
+        node: Node::Group(Group::default()),
+    })?;
+    sink.change(Change::Insert {
+        id: SceneNodeId(3),
+        parent: Some(SceneNodeId(2)),
+        index: 0,
+        node: Node::Group(Group::default()),
+    })?;
+    assert_eq!(event_loop.woken_turns(), 0);
+    sink.end_frame()?;
+    assert_eq!(event_loop.woken_turns(), 1);
+    event_loop.run_until_idle();
+    let built = until_built(&reports)?;
+    assert_eq!(built.sequence, Some(FrameSequence(1)));
+    assert!(built.state.contains(&configure));
+    assert!(!built.scene.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sink_restart_discards_buffered_uncommitted_changes() -> TestResult {
+    let LoopPipeline {
+        event_loop,
+        mut pipeline,
+        reports,
+        ..
+    } = start_on_event_loop()?;
+    let surface = surface()?;
+    insert_group(&mut pipeline, 1, None, 1)?;
+    event_loop.run_until_idle();
+    drop(until_built(&reports)?);
+
+    let mut sink = pipeline.sink(surface, Some(FrameSequence(2)));
+    sink.change(Change::Remove {
+        id: SceneNodeId(u64::MAX),
+    })?;
+    sink.change(Change::Insert {
+        id: SceneNodeId(2),
+        parent: Some(SceneNodeId(1)),
+        index: 0,
+        node: Node::Group(Group::default()),
+    })?;
+    sink.restart()?;
+    let viewport = Viewport::new(Size::new(100.dp(), 100.dp()), Density::ONE);
+    let mut view = square(&State::new(Color::WHITE));
+    let failures = frame_into(&mut view, viewport, &mut NoText, &mut sink)?;
+    assert_eq!(failures.into_iter().count(), 0);
+    event_loop.run_until_idle();
+
+    let built = match reports.recv()? {
+        BuilderReport::Built {
+            surface: built_surface,
+            sequence: Some(FrameSequence(2)),
+            built,
+        } if built_surface == surface => built,
+        other => return Err(TestError::UnexpectedReport(other)),
+    };
+    assert_eq!(leaves(&built.scene), 1);
+    assert_eq!(reports.try_iter().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn remove_ungrafted_namespaces_buffers_removals_until_the_next_frame_end() -> TestResult {
+    let LoopPipeline {
+        event_loop,
+        mut pipeline,
+        reports,
+        ..
+    } = start_on_event_loop()?;
+    let surface = surface()?;
+    let namespace = NamespaceIds::default().next_id()?;
+    {
+        let mut root = pipeline.sink(surface, Some(FrameSequence(1)));
+        root.change(Change::Insert {
+            id: SceneNodeId(1),
+            parent: None,
+            index: 0,
+            node: Node::Leaf(Content::Graft(namespace)),
+        })?;
+        root.end_frame()?;
+    }
+    let viewport = Viewport::new(Size::new(100.dp(), 100.dp()), Density::ONE);
+    let mut guest = square(&State::new(Color::WHITE));
+    {
+        let mut grafted = pipeline
+            .grafted_sink(surface, namespace)
+            .ok_or(TestError::Missing("grafted sink"))?;
+        let failures = frame_into(&mut guest, viewport, &mut NoText, &mut grafted)?;
+        assert_eq!(failures.into_iter().count(), 0);
+    }
+    event_loop.run_until_idle();
+    let mut latest = None;
+    for report in reports.try_iter() {
+        if let BuilderReport::Built { built, .. } = report {
+            latest = Some(built);
+        }
+    }
+    let initial = latest.ok_or(TestError::Missing("initial grafted build"))?;
+    assert_eq!(leaves(&initial.scene), 1);
+
+    pipeline.remove_ungrafted_namespaces(surface, &BTreeSet::new());
+    assert_eq!(event_loop.woken_turns(), 0);
+    assert!(pipeline.grafted_sink(surface, namespace).is_none());
+
+    let status = pipeline
+        .sink(surface, Some(FrameSequence(2)))
+        .end_state_frame()?;
+    assert_eq!(status, FrameStatus::Ended);
+    assert_eq!(event_loop.woken_turns(), 1);
+    event_loop.run_until_idle();
+
+    let built = match reports.recv()? {
+        BuilderReport::Built {
+            surface: built_surface,
+            sequence: Some(FrameSequence(2)),
+            built,
+        } if built_surface == surface => built,
+        other => return Err(TestError::UnexpectedReport(other)),
+    };
+    assert_eq!(leaves(&built.scene), 0);
+    assert_eq!(reports.try_iter().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn grafted_sink_end_frame_flushes_root_buffered_changes_in_exact_order() -> TestResult {
+    let LoopPipeline {
+        event_loop,
+        mut pipeline,
+        reports,
+        ..
+    } = start_on_event_loop()?;
+    let surface = surface()?;
+    let namespace = NamespaceIds::default().next_id()?;
+    {
+        let mut root = pipeline.sink(surface, None);
+        root.change(Change::Insert {
+            id: SceneNodeId(1),
+            parent: None,
+            index: 0,
+            node: Node::Group(Group::default()),
+        })?;
+        root.change(Change::Insert {
+            id: SceneNodeId(2),
+            parent: Some(SceneNodeId(1)),
+            index: 0,
+            node: Node::Leaf(Content::Graft(namespace)),
+        })?;
+    }
+    assert_eq!(event_loop.woken_turns(), 0);
+
+    let viewport = Viewport::new(Size::new(100.dp(), 100.dp()), Density::ONE);
+    let mut guest = square(&State::new(Color::WHITE));
+    {
+        let mut grafted = pipeline
+            .grafted_sink(surface, namespace)
+            .ok_or(TestError::Missing("grafted sink"))?;
+        let failures = frame_into(&mut guest, viewport, &mut NoText, &mut grafted)?;
+        assert_eq!(failures.into_iter().count(), 0);
+    }
+    assert_eq!(event_loop.woken_turns(), 1);
+    event_loop.run_until_idle();
+
+    let built = match reports.recv()? {
+        BuilderReport::Built {
+            surface: built_surface,
+            sequence: None,
+            built,
+        } if built_surface == surface => built,
+        other => return Err(TestError::UnexpectedReport(other)),
+    };
+    assert_eq!(leaves(&built.scene), 1);
+    assert_eq!(reports.try_iter().count(), 0);
     Ok(())
 }

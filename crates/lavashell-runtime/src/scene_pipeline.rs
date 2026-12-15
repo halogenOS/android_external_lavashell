@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::builder_actor::BuilderActor;
 use crate::choreographer_actor::{ChoreographerActor, ChoreographerInput};
-use crate::scene_item::{SceneChange, SceneItem};
+use crate::scene_item::SceneChange;
 use crate::scheduler::FrameSequence;
 use crate::stoppable_actor::{StoppableActor, log_ended_before_stop_request};
 use lavashell_actor::{
@@ -185,22 +185,20 @@ impl ScenePipeline {
         &mut self,
         surface: SurfaceId,
         grafted: &BTreeSet<NamespaceId>,
-    ) -> Result<(), Closed> {
+    ) {
         let Some(state) = self.sinks.get_mut(&surface) else {
-            return Ok(());
+            return;
         };
-        let ungrafted: Vec<NamespaceId> = (state.grafted.keys().copied())
+        let removed: Vec<NamespaceId> = state
+            .grafted
+            .keys()
+            .copied()
             .filter(|namespace| !grafted.contains(namespace))
             .collect();
-        state
-            .grafted
-            .retain(|namespace, _| grafted.contains(namespace));
-        for namespace in ungrafted {
-            let removed = SceneItem::Scene(SceneChange::RemoveNamespace(namespace));
-            self.choreographer
-                .send(ChoreographerInput::change(surface, removed))?;
+        for namespace in removed {
+            drop(state.grafted.remove(&namespace));
+            state.push_scene(SceneChange::RemoveNamespace(namespace));
         }
-        Ok(())
     }
 
     pub(crate) fn grafted_sink(

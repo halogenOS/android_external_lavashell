@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::builder_actor::BuilderInput;
-use crate::scene_item::{SceneFrame, SceneItem, SceneKey};
+use crate::scene_item::{SceneFrame, SceneItem};
 use crate::scheduler::FrameSequence;
 use lavashell_actor::{Actor, Closed, Flow, FrameBatcher, Intake, Merge, MergeEffect, Sender};
 use lavashell_core::surface::SurfaceId;
@@ -8,38 +8,26 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 pub(crate) enum ChoreographerInput {
-    Change(SurfaceId, Box<SceneItem>),
-    End(SurfaceId, Option<FrameSequence>),
+    End {
+        surface: SurfaceId,
+        changes: Vec<SceneItem>,
+        sequence: Option<FrameSequence>,
+    },
     Restart(SurfaceId),
     Retire(SurfaceId),
     Ask(Vec<(SurfaceId, usize)>),
     Stop,
 }
 
-impl ChoreographerInput {
-    pub(crate) fn change(surface: SurfaceId, item: SceneItem) -> Self {
-        Self::Change(surface, Box::new(item))
-    }
-}
-
 impl Merge for ChoreographerInput {
-    type Key = (SurfaceId, SceneKey);
+    type Key = ();
 
-    fn effect(&self) -> MergeEffect<(SurfaceId, SceneKey)> {
-        match self {
-            Self::Change(surface, item) => item.effect().map(|key| (*surface, key)),
-            Self::End(..) | Self::Restart(_) | Self::Retire(_) | Self::Ask(_) | Self::Stop => {
-                MergeEffect::Appends
-            }
-        }
+    fn effect(&self) -> MergeEffect<()> {
+        MergeEffect::Appends
     }
 
     fn passes_closed_intake(&self) -> bool {
-        match self {
-            Self::Change(_, item) => item.passes_closed_intake(),
-            Self::End(..) | Self::Restart(_) | Self::Retire(_) => false,
-            Self::Ask(_) | Self::Stop => true,
-        }
+        matches!(self, Self::Ask(_) | Self::Stop)
     }
 }
 
@@ -103,12 +91,16 @@ impl Actor for ChoreographerActor {
 
     fn handle(&mut self, input: ChoreographerInput) -> Result<Flow, Infallible> {
         match input {
-            ChoreographerInput::Change(surface, item) => {
-                self.surface_frames(surface).frames.push(*item);
-                return Ok(Flow::Continue);
-            }
-            ChoreographerInput::End(surface, sequence) => {
-                self.surface_frames(surface).frames.end_frame(sequence);
+            ChoreographerInput::End {
+                surface,
+                changes,
+                sequence,
+            } => {
+                let frames = &mut self.surface_frames(surface).frames;
+                for item in changes {
+                    frames.push(item);
+                }
+                frames.end_frame(sequence);
             }
             ChoreographerInput::Restart(surface) => self.surface_frames(surface).restart(),
             ChoreographerInput::Retire(surface) => {

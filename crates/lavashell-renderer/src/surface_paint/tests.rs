@@ -5,8 +5,9 @@ use crate::test_font::no_system_fonts;
 use crate::test_surfaces::{EFFECT_SURFACE, WIDE_SURFACE};
 use crate::text::TextConfiguration;
 use lavashell_core::prelude::{Brush, Density, DpExt, DrawCommand, SceneTree};
+use lavashell_core::scene::tree::{Change, Content, Packet, SceneNodeId};
 use lavashell_store::Store;
-use lavashell_test_fixtures::{issued_surface_id, tree_with_leaf};
+use lavashell_test_fixtures::{issued_surface_id, tree_of_leaves, tree_with_leaf};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -192,5 +193,67 @@ fn a_new_outline_repaints_every_pixel_of_an_unchanged_frame() -> Result<(), Test
     let outlined = plan_scissor(&mut paint)?;
     assert_ne!(unchanged, everything);
     assert_eq!(outlined, everything);
+    Ok(())
+}
+
+#[test]
+fn keeping_unpresented_damage_carries_partial_damage_across_a_skipped_frame()
+-> Result<(), TestError> {
+    let first_rect = Rect::new(10.dp(), 10.dp(), 10.dp(), 10.dp());
+    let second_rect = Rect::new(30.dp(), 10.dp(), 10.dp(), 10.dp());
+    let leaf = |rect: Rect| -> Result<Content, TestError> {
+        let fill = DrawCommand::Fill {
+            shape: rect.into(),
+            brush: Brush::Solid(Color::WHITE),
+        };
+        Ok(Content::Packet(Packet::new(Arc::from([fill]))?))
+    };
+    let mut tree = tree_of_leaves([leaf(first_rect)?, leaf(second_rect)?])?;
+    let initial = tree.snapshot();
+    let mut damage = SurfaceDamage::default();
+    let unchanged = inputs(initial.lineage());
+    assert_eq!(
+        damage.area(
+            initial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            current()
+        )?,
+        Some(whole())
+    );
+    tree.apply_change(
+        SceneTree::ROOT,
+        Change::SetContent {
+            id: SceneNodeId(1),
+            content: leaf(first_rect)?,
+        },
+    )?;
+    let skipped = tree.snapshot();
+    let first_damage = damage.area(
+        skipped.at(Duration::ZERO),
+        viewport(),
+        &unchanged,
+        current(),
+    )?;
+    assert_eq!(
+        first_damage,
+        Some(Rect::new(9.dp(), 9.dp(), 12.dp(), 12.dp()))
+    );
+    damage.keep_unpresented();
+    tree.apply_change(
+        SceneTree::ROOT,
+        Change::SetContent {
+            id: SceneNodeId(2),
+            content: leaf(second_rect)?,
+        },
+    )?;
+    let next = tree.snapshot();
+    let combined = damage.area(next.at(Duration::ZERO), viewport(), &unchanged, current())?;
+    assert_eq!(combined, Some(Rect::new(9.dp(), 9.dp(), 32.dp(), 12.dp())));
+    assert_ne!(combined, Some(whole()));
+    assert_eq!(
+        damage.area(next.at(Duration::ZERO), viewport(), &unchanged, current())?,
+        None
+    );
     Ok(())
 }

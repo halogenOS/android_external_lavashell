@@ -31,6 +31,7 @@ pub(super) struct SinkState {
     surface: SurfaceState,
     open: OpenFrame,
     pub(super) grafted: BTreeMap<NamespaceId, SinkId>,
+    pending: Vec<SceneItem>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -57,7 +58,7 @@ impl SceneSink<'_> {
         if self.state.surface.contains(&change) {
             return Ok(());
         }
-        self.push(SceneItem::Surface(change.clone()))?;
+        self.state.push(SceneItem::Surface(change.clone()));
         self.state.surface.apply(change);
         if self.state.open == OpenFrame::WithoutState {
             self.state.open = OpenFrame::WithState;
@@ -71,32 +72,45 @@ impl SceneSink<'_> {
             (OpenFrame::WithoutState, None) | (OpenFrame::AwaitingScene, _) => FrameStatus::Open,
         };
         if status == FrameStatus::Ended {
-            (self.choreographer).send(ChoreographerInput::End(self.surface, self.end))?;
+            self.state
+                .flush_end(self.choreographer, self.surface, self.end)?;
             self.state.open = OpenFrame::WithoutState;
         }
         Ok(status)
     }
-
-    fn push(&mut self, item: SceneItem) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::change(self.surface, item))
-    }
 }
 
 impl SinkState {
-    fn create_grafted(
-        &mut self,
-        change: &Change,
-        surface: SurfaceId,
-        choreographer: &mut ChoreographerLink,
-    ) -> Result<(), Closed> {
+    fn create_grafted(&mut self, change: &Change) {
         let Some(namespace) =
             (change.grafted_namespace()).filter(|namespace| !self.grafted.contains_key(namespace))
         else {
-            return Ok(());
+            return;
         };
         self.grafted.extend([(namespace, SinkId::default())]);
-        let created = SceneItem::Scene(SceneChange::CreateNamespace(namespace));
-        choreographer.send(ChoreographerInput::change(surface, created))
+        self.push_scene(SceneChange::CreateNamespace(namespace));
+    }
+
+    fn push(&mut self, item: SceneItem) {
+        self.pending.push(item);
+    }
+
+    pub(super) fn push_scene(&mut self, change: SceneChange) {
+        self.push(SceneItem::Scene(change));
+    }
+
+    fn flush_end(
+        &mut self,
+        choreographer: &mut ChoreographerLink,
+        surface: SurfaceId,
+        sequence: Option<FrameSequence>,
+    ) -> Result<(), Closed> {
+        let changes = std::mem::take(&mut self.pending);
+        choreographer.send(ChoreographerInput::End {
+            surface,
+            changes,
+            sequence,
+        })
     }
 }
 
@@ -108,12 +122,14 @@ impl ChangeSink for SceneSink<'_> {
     }
 
     fn change(&mut self, change: Change) -> Result<(), Closed> {
-        (self.state).create_grafted(&change, self.surface, self.choreographer)?;
-        self.push(SceneItem::Scene(SceneChange::Root(change)))
+        self.state.create_grafted(&change);
+        self.state.push_scene(SceneChange::Root(change));
+        Ok(())
     }
 
     fn end_frame(&mut self) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::End(self.surface, self.end))?;
+        self.state
+            .flush_end(self.choreographer, self.surface, self.end)?;
         self.state.any_frame_ended = true;
         self.state.open = OpenFrame::WithoutState;
         Ok(())
@@ -121,22 +137,11 @@ impl ChangeSink for SceneSink<'_> {
 
     fn restart(&mut self) -> Result<(), Closed> {
         (self.choreographer).send(ChoreographerInput::Restart(self.surface))?;
+        self.state.pending.clear();
         self.state.grafted.clear();
-        for change in self.state.surface.changes() {
-            (self.choreographer).send(ChoreographerInput::change(
-                self.surface,
-                SceneItem::Surface(change),
-            ))?;
-        }
+        (self.state.pending).extend(self.state.surface.changes().map(SceneItem::Surface));
         self.state.open = OpenFrame::AwaitingScene;
         Ok(())
-    }
-}
-
-impl GraftedSink<'_> {
-    fn push(&mut self, change: SceneChange) -> Result<(), Closed> {
-        let item = SceneItem::Scene(change);
-        (self.choreographer).send(ChoreographerInput::change(self.surface, item))
     }
 }
 
@@ -148,15 +153,19 @@ impl ChangeSink for GraftedSink<'_> {
     }
 
     fn change(&mut self, change: Change) -> Result<(), Closed> {
-        (self.state).create_grafted(&change, self.surface, self.choreographer)?;
-        self.push(SceneChange::Grafted(self.namespace, change))
+        self.state.create_grafted(&change);
+        self.state
+            .push_scene(SceneChange::Grafted(self.namespace, change));
+        Ok(())
     }
 
     fn end_frame(&mut self) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::End(self.surface, None))
+        self.state.flush_end(self.choreographer, self.surface, None)
     }
 
     fn restart(&mut self) -> Result<(), Closed> {
-        self.push(SceneChange::ClearNamespace(self.namespace))
+        self.state
+            .push_scene(SceneChange::ClearNamespace(self.namespace));
+        Ok(())
     }
 }

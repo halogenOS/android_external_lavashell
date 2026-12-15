@@ -2,14 +2,22 @@
 mod split;
 
 use super::{
-    ExecutionPlan, GeometryPass, PassKind, TargetStart, WorkingTargetId, reads_through_fades,
+    ExecutionPlan, GeometryPass, OpenedGroup, PassKind, TargetStart, WorkingTargetId,
+    reads_through_fades,
 };
 use crate::DrawError;
 use crate::geometry::{PixelExtent, PixelRect};
 use crate::placement::Placement;
 use crate::primitive::{PrimitiveOp, PrimitivePaint};
 use crate::timing::TimingLabel;
-use split::{SplitOutcome, SplitTarget, find_split_target, try_split_geometry_pass};
+use split::{SplitOutcome, SplitScratch, SplitTarget, find_split_target, try_split_geometry_pass};
+
+#[derive(Debug, Default)]
+pub(super) struct BackdropScratch {
+    timed: Vec<TimingLabel>,
+    enclosing: Vec<OpenedGroup>,
+    split: SplitScratch,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PassRelation {
@@ -17,7 +25,7 @@ enum PassRelation {
     Dependent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct OpFootprint {
     write: Option<PixelRect>,
     read: Option<PixelRect>,
@@ -277,37 +285,49 @@ fn coalesce_geometry_passes(passes: &mut Vec<PassKind>, first_pass: usize) {
     if passes.len() <= first_pass + 1 {
         return;
     }
-    let tail: Vec<PassKind> = passes.drain(first_pass..).collect();
-    for pass in tail {
-        let has_prev = passes.len() > first_pass;
-        if has_prev
+    let mut write = first_pass + 1;
+    for read in first_pass + 1..passes.len() {
+        let merged = if let [left_slice @ .., right] = &mut passes[..=read]
             && let (Some(PassKind::Geometry(left)), PassKind::Geometry(right)) =
-                (passes.last_mut(), &pass)
+                (left_slice.get_mut(write - 1), right)
             && can_merge_geometry(left, right)
         {
             left.batches.end = right.batches.end;
             left.reads_destination |= right.reads_destination;
-            continue;
+            true
+        } else {
+            false
+        };
+        if !merged {
+            if write != read {
+                passes.swap(write, read);
+            }
+            write += 1;
         }
-        passes.push(pass);
     }
+    passes.truncate(write);
 }
 
 pub(super) fn hoist_disjoint_backdrops(
     plan: &mut ExecutionPlan,
     first_pass: usize,
     target: WorkingTargetId,
+    scratch: &mut BackdropScratch,
 ) -> Result<(), DrawError> {
     let extent = plan.extent;
     let mut index = first_pass;
     while index < plan.passes.len() {
-        let (read, written, timed, enclosing) = match &plan.passes[index] {
-            PassKind::BackdropBlur(backdrop) if backdrop.target == target => (
-                backdrop.read_area(extent)?.covered_pixels(),
-                backdrop.written.covered_pixels(),
-                backdrop.timed.clone(),
-                backdrop.enclosing.clone(),
-            ),
+        let (read, written) = match &plan.passes[index] {
+            PassKind::BackdropBlur(backdrop) if backdrop.target == target => {
+                scratch.timed.clear();
+                scratch.timed.extend_from_slice(&backdrop.timed);
+                scratch.enclosing.clear();
+                scratch.enclosing.extend_from_slice(&backdrop.enclosing);
+                (
+                    backdrop.read_area(extent)?.covered_pixels(),
+                    backdrop.written.covered_pixels(),
+                )
+            }
             _ => {
                 index += 1;
                 continue;
@@ -315,7 +335,7 @@ pub(super) fn hoist_disjoint_backdrops(
         };
         let hoisted = HoistedBackdrop {
             target,
-            timed: &timed,
+            timed: &scratch.timed,
             read,
             written,
         };
@@ -326,8 +346,8 @@ pub(super) fn hoist_disjoint_backdrops(
                 &plan.passes[earlier],
                 PassKind::BackdropBlur(anchor)
                     if anchor.target == target
-                        && anchor.timed == timed
-                        && anchor.enclosing == enclosing
+                        && anchor.timed == scratch.timed
+                        && anchor.enclosing == scratch.enclosing
             );
             if matches_anchor {
                 insert_at = Some(earlier + 1);
@@ -339,10 +359,15 @@ pub(super) fn hoist_disjoint_backdrops(
         }
         if insert_at.is_none()
             && let Some(blocking_pass) = blocked_at
-            && let Some(SplitTarget { pair, insert_slot }) =
-                find_split_target(plan, first_pass, blocking_pass, &hoisted, &enclosing)?
+            && let Some(SplitTarget { pair, insert_slot }) = find_split_target(
+                plan,
+                first_pass,
+                blocking_pass,
+                &hoisted,
+                &scratch.enclosing,
+            )?
         {
-            match try_split_geometry_pass(plan, pair, &hoisted)? {
+            match try_split_geometry_pass(plan, pair, &hoisted, &mut scratch.split)? {
                 SplitOutcome::NotSplit => {}
                 SplitOutcome::BlockingPassKept => {
                     insert_at = Some(insert_slot);

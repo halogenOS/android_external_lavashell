@@ -92,6 +92,10 @@ impl SurfacePaint {
     pub fn invalidate(&mut self) {
         self.damage.invalidate();
     }
+
+    pub fn keep_unpresented(&mut self) {
+        self.damage.keep_unpresented();
+    }
 }
 
 impl Painter {
@@ -160,6 +164,7 @@ struct SurfaceDamage {
     tracker: DamageTracker,
     described: Option<(TreeId, Option<u64>)>,
     scale: Option<PixelScale>,
+    unpresented: Option<Rect>,
 }
 
 impl SurfaceDamage {
@@ -175,7 +180,15 @@ impl SurfaceDamage {
             self.invalidate();
             self.described = described;
         }
-        Ok(self.tracker.damage(shown, viewport))
+        let damage = self.tracker.damage(shown, viewport);
+        self.unpresented = damage;
+        Ok(damage)
+    }
+
+    fn keep_unpresented(&mut self) {
+        if let Some(damage) = self.unpresented.take() {
+            self.tracker.carry(damage);
+        }
     }
 
     fn draw_at(&mut self, scale: PixelScale) {
@@ -188,5 +201,6 @@ impl SurfaceDamage {
     fn invalidate(&mut self) {
         self.tracker.invalidate();
         self.described = None;
+        self.unpresented = None;
     }
 }

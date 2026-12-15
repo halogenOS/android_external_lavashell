@@ -450,3 +450,33 @@ fn a_removed_source_filter_damages_the_effect_area_it_painted() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn carried_unpresented_damage_unions_into_the_next_frame_without_full_repaint() -> TestResult {
+    let first = Rect::new(10.dp(), 10.dp(), 20.dp(), 20.dp());
+    let second = Rect::new(60.dp(), 30.dp(), 20.dp(), 20.dp());
+    let mut tree = presented([
+        insert(1, None, 0, fill(first)?),
+        insert(2, None, 1, fill(second)?),
+    ])?;
+    tree.apply([Change::SetContent {
+        id: SceneNodeId(1),
+        content: fill_content(first)?,
+    }])?;
+    let skipped = tree
+        .damage(Duration::ZERO)
+        .required("skipped frame damage")?;
+    assert_eq!(skipped, Rect::new(9.dp(), 9.dp(), 22.dp(), 22.dp()));
+    tree.presented.carry(skipped);
+    assert_eq!(tree.damage(Duration::ZERO), Some(skipped));
+    tree.presented.carry(skipped);
+    tree.apply([Change::SetContent {
+        id: SceneNodeId(2),
+        content: fill_content(second)?,
+    }])?;
+    let expected = skipped.union(Rect::new(59.dp(), 29.dp(), 22.dp(), 22.dp()));
+    assert_eq!(tree.damage(Duration::ZERO), Some(expected));
+    assert_ne!(expected, Rect::from_size(VIEWPORT.size));
+    assert_eq!(tree.damage(Duration::ZERO), None);
+    Ok(())
+}
