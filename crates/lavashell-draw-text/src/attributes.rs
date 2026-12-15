@@ -69,6 +69,11 @@ impl<'t> AttributedText<'t> {
         self.text
     }
 
+    pub(crate) fn parts(&self) -> (&'t str, &TextAttributes, &[(Range<usize>, TextAttributes)]) {
+        let Self { text, base, spans } = self;
+        (text, base, spans)
+    }
+
     pub(crate) fn styles(&self) -> impl Iterator<Item = &TextAttributes> {
         std::iter::once(&self.base).chain(self.spans.iter().map(|(_, attributes)| attributes))
     }

@@ -11,7 +11,7 @@ const OBLIQUE_ANGLE: f32 = 14.0;
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct FaceWeight(f32);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Slope {
     #[default]
     Upright,

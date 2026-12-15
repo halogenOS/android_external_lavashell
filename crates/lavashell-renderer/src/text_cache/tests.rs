@@ -29,10 +29,10 @@ fn a_text_cache_keeps_the_paragraphs_of_the_last_frame_as_the_text_grows_and_shr
     let mut layouts = 0;
     ask(&mut cache, &["one", "two", "three"], &mut layouts);
     assert_eq!(layouts, 3);
-    cache.start_frame();
+    assert!(!cache.start_frame());
     ask(&mut cache, &["one"], &mut layouts);
     assert_eq!(layouts, 3);
-    cache.start_frame();
+    assert!(cache.start_frame());
     ask(&mut cache, &["one", "two"], &mut layouts);
     assert_eq!(layouts, 4);
 }
@@ -107,7 +107,6 @@ fn retained_paragraphs_survive_animated_frames_and_sweep_once_dropped() -> Resul
             },
         );
         Paragraph::layout(font_set, &attributed, &paragraph_style)
-            .map(|laid_out| laid_out.found)
             .map_err(|error| crate::text::failure_of(&error).into())
     };
 
@@ -120,7 +119,7 @@ fn retained_paragraphs_survive_animated_frames_and_sweep_once_dropped() -> Resul
         let cached = cache
             .paragraph(&label, &style, Dp::INFINITY, || {
                 layouts += 1;
-                Some(built)
+                Some(Arc::new(built))
             })
             .ok_or(TestError::Missing("static paragraph"))?;
         retained.push(cached);
@@ -128,20 +127,20 @@ fn retained_paragraphs_survive_animated_frames_and_sweep_once_dropped() -> Resul
     assert_eq!(layouts, 100);
 
     for frame in 0..10_u32 {
-        cache.start_frame();
+        assert_eq!(cache.start_frame(), frame >= 2);
         let animated = format!("Tick {frame}");
         let built = make_paragraph(&animated)?;
         let ephemeral = cache
             .paragraph(&animated, &style, Dp::INFINITY, || {
                 layouts += 1;
-                Some(built)
+                Some(Arc::new(built))
             })
             .ok_or(TestError::Missing("animated paragraph"))?;
         assert_eq!(Arc::strong_count(&ephemeral), 2);
     }
     assert_eq!(layouts, 110);
 
-    cache.start_frame();
+    assert!(cache.start_frame());
     for (index, kept) in retained.iter().enumerate() {
         let label = format!("Static paragraph {index}");
         let hit = cache
@@ -155,16 +154,75 @@ fn retained_paragraphs_survive_animated_frames_and_sweep_once_dropped() -> Resul
     assert_eq!(layouts, 110);
 
     drop(retained);
-    cache.start_frame();
-    cache.start_frame();
+    assert!(cache.start_frame());
+    assert!(cache.start_frame());
     let first = make_paragraph("Static paragraph 0")?;
     let reloaded = cache
         .paragraph("Static paragraph 0", &style, Dp::INFINITY, || {
             layouts += 1;
-            Some(first)
+            Some(Arc::new(first))
         })
         .ok_or(TestError::Missing("reloaded static paragraph"))?;
     assert_eq!(Arc::strong_count(&reloaded), 2);
     assert_eq!(layouts, 111);
+    Ok(())
+}
+
+#[test]
+fn two_text_caches_sharing_a_paragraph_do_not_retain_each_other_past_unused_frames()
+-> Result<(), TestError> {
+    let loaded = test_font()?.load(crate::failure::Failures::default())?;
+    let style = probe_style();
+    let paragraph_style = ParagraphStyle {
+        width: None,
+        alignment: HorizontalAlignment::Left,
+        direction: Direction::LeftToRight,
+        max_lines: None,
+        line_height: None,
+        ellipsis: None,
+    };
+    let size = PositiveScalar::new(style.size.get())?;
+    let attributed = AttributedText::new(
+        "Tick 0",
+        TextAttributes {
+            families: loaded.families(&style.family),
+            style: FaceStyle::default(),
+            size,
+            letter_spacing: FiniteScalar::ZERO,
+            features: Vec::new(),
+        },
+    );
+    let shared = Arc::new(
+        Paragraph::layout(loaded.set(), &attributed, &paragraph_style)
+            .map_err(|error| crate::text::failure_of(&error))?,
+    );
+    let weak = Arc::downgrade(&shared);
+    let mut view_cache = TextCache::default();
+    let mut renderer_cache = TextCache::default();
+
+    let from_view = view_cache
+        .paragraph("Tick 0", &style, Dp::INFINITY, || Some(Arc::clone(&shared)))
+        .ok_or(TestError::Missing("view paragraph"))?;
+    let from_renderer = renderer_cache
+        .paragraph("Tick 0", &style, Dp::INFINITY, || Some(Arc::clone(&shared)))
+        .ok_or(TestError::Missing("renderer paragraph"))?;
+    assert!(Arc::ptr_eq(&from_view, &from_renderer));
+    drop(shared);
+    drop(from_view);
+    drop(from_renderer);
+    assert_eq!(weak.strong_count(), 2);
+
+    assert!(!view_cache.start_frame());
+    assert!(!renderer_cache.start_frame());
+    assert_eq!(weak.strong_count(), 2);
+
+    assert!(!view_cache.start_frame());
+    assert_eq!(weak.strong_count(), 1);
+    assert!(renderer_cache.start_frame());
+    assert_eq!(weak.strong_count(), 0);
+    assert!(renderer_cache.is_empty());
+
+    assert!(view_cache.start_frame());
+    assert!(view_cache.is_empty());
     Ok(())
 }

@@ -15,6 +15,7 @@ const WOFF_HEADER: usize = 44;
 const WOFF_TABLE_ENTRY: usize = 20;
 const SFNT_HEADER: usize = 12;
 const SFNT_TABLE_RECORD: usize = 16;
+const TTC_HEADER: usize = 12;
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
@@ -22,6 +23,8 @@ enum TestError {
     UnsetVariable(&'static str),
     #[error("the test font is not an sfnt font")]
     NotAnSfnt,
+    #[error("the test does not produce {0}")]
+    Missing(&'static str),
     #[error(transparent)]
     Font(#[from] FontError),
     #[error(transparent)]
@@ -79,9 +82,9 @@ fn listed(files: Vec<FaceFile>) -> FamilyFaces {
 }
 
 fn read_faces(variable: &'static str) -> Result<Vec<FontFace>, TestError> {
-    Ok((face_files(variable)?.iter())
-        .map(FontFace::read)
-        .collect::<Result<_, _>>()?)
+    (font_paths(variable)?.into_iter())
+        .map(|path| Ok(FontFace::new(std::fs::read(path)?, 0)?))
+        .collect()
 }
 
 fn registered(name: &str, variable: &'static str) -> Result<FontSet, TestError> {
@@ -114,7 +117,7 @@ fn drawn_weight(instance: &FontInstance) -> FaceWeight {
 }
 
 fn instance_weight(fonts: &FontSet, family: &str, weight: FaceWeight) -> Option<FaceWeight> {
-    let found = fonts.family(family).found?;
+    let found = fonts.family(family)?;
     found.instance(weighing(weight)).as_ref().map(drawn_weight)
 }
 
@@ -168,7 +171,7 @@ fn woff_of(sfnt: &[u8]) -> Result<Vec<u8>, TestError> {
 #[test]
 fn a_family_instances_a_variable_face_at_the_requested_weight() -> Result<(), TestError> {
     let fonts = registered("probe", VARIABLE_FONT)?;
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let instance = family.and_then(|family| family.instance(weighing(FaceWeight::new(550.0))));
     assert_eq!(
         instance.as_ref().map(drawn_weight),
@@ -187,7 +190,7 @@ fn a_family_instances_a_variable_face_at_the_requested_weight() -> Result<(), Te
 #[test]
 fn the_font_of_an_instance_draws_at_the_location_of_the_instance() -> Result<(), TestError> {
     let fonts = registered("probe", VARIABLE_FONT)?;
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let advance = |weight| {
         let font = (family.as_ref())
             .and_then(|family| family.instance(weighing(FaceWeight::new(weight))))
@@ -207,15 +210,15 @@ fn an_instance_at_the_default_weight_of_a_variable_face_leaves_the_weight_axis_u
     let data = std::fs::read(
         font_paths(VARIABLE_FONT)?
             .first()
-            .ok_or(TestError::NotAnSfnt)?,
+            .ok_or(TestError::Missing("variable font path"))?,
     )?;
     let font = skrifa::FontRef::new(&data).map_err(|_not_an_sfnt| TestError::NotAnSfnt)?;
     let default_weight = (skrifa::MetadataProvider::axes(&font)
         .get_by_tag(skrifa::Tag::new(&AxisTag::WEIGHT.0)))
     .map(|axis| axis.default_value())
-    .ok_or(TestError::NotAnSfnt)?;
+    .ok_or(TestError::Missing("weight axis"))?;
     let fonts = registered("probe", VARIABLE_FONT)?;
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let instance =
         family.and_then(|family| family.instance(weighing(FaceWeight::new(default_weight))));
     assert_eq!(
@@ -236,7 +239,7 @@ fn static_faces_match_the_closest_weight() -> Result<(), TestError> {
     assert_eq!(weight(FaceWeight::MEDIUM), Some(FaceWeight::NORMAL));
     assert_eq!(weight(FaceWeight::new(600.0)), Some(FaceWeight::BOLD));
     assert_eq!(weight(FaceWeight::new(300.0)), Some(FaceWeight::NORMAL));
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     assert!(
         (family.and_then(|family| family.instance(FaceStyle::default())))
             .is_some_and(|face| face.location().is_empty())
@@ -261,7 +264,7 @@ fn a_face_keeps_the_axis_settings_its_file_lists() -> Result<(), TestError> {
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let instance = family.and_then(|family| family.instance(FaceStyle::default()));
     assert_eq!(instance.as_ref().map(drawn_weight), Some(FaceWeight::BOLD));
     let weights: Vec<_> = (instance.iter().flat_map(FontInstance::location))
@@ -287,7 +290,7 @@ fn a_face_its_file_lists_as_italic_answers_italic_requests_and_not_upright_ones(
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let answer_for = |slope| {
         (family.as_ref())
             .and_then(|family| {
@@ -339,7 +342,7 @@ fn a_variable_face_listed_beside_its_named_weights_shows_every_weight_its_axis_c
         .chain(named_without_the_default.map(|weight| at_weight(&master, weight)))
         .collect();
     let fonts = listed_family(listed(files));
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let shown = family
         .as_ref()
         .map(|family| family.face_weights(Slope::Upright));
@@ -380,7 +383,7 @@ fn the_weights_a_family_shows_for_a_slope_come_from_the_faces_matched_for_that_s
         ..file.clone()
     });
     let fonts = listed_family(listed(italic_bold.chain(upright).collect()));
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     let shown = |slope| family.as_ref().map(|family| family.face_weights(slope));
     assert_eq!(
         shown(Slope::Upright),
@@ -397,7 +400,7 @@ fn a_family_held_at_one_weight_shows_only_that_weight() -> Result<(), TestError>
         weight: Some(FaceWeight::BOLD),
         ..listed(face_files(VARIABLE_FONT)?)
     });
-    let family = fonts.family("probe").found;
+    let family = fonts.family("probe");
     assert_eq!(
         family.map(|family| family.face_weights(Slope::Upright)),
         Some(weights(&[700.0]))
@@ -417,19 +420,19 @@ fn fallback_draws_the_named_families_in_order_then_the_default_family() -> Resul
     let registered = BTreeMap::from([("probe".to_owned(), read_faces(STATIC_FONTS)?)]);
     let fonts = FontSet::new(registered, system_fonts(source));
     let fallback = fonts.fallback(&["missing", "probe"], weighing(FaceWeight::new(600.0)));
-    let weights: Vec<_> = fallback.found.iter().map(drawn_weight).collect();
+    let weights: Vec<_> = fallback.iter().map(drawn_weight).collect();
     assert_eq!(weights, [FaceWeight::BOLD]);
     assert!(matches!(
-        fonts.fallback_chain(&["missing", "probe"]).found.as_slice(),
+        fonts.fallback_chain(&["missing", "probe"]).as_slice(),
         [ChainedFamily::Registered(_), ChainedFamily::Listed(_)]
     ));
-    assert_eq!(fonts.family("missing").found.map(|_| ()), None);
+    assert_eq!(fonts.family("missing").map(|_| ()), None);
     let fallback = fonts.fallback(&["sans-serif", "probe"], weighing(FaceWeight::BOLD));
     let bold = AxisSetting {
         axis: AxisTag::WEIGHT,
         value: FaceWeight::BOLD.value(),
     };
-    assert!((fallback.found.first()).is_some_and(|first| first.location().contains(&bold)));
+    assert!((fallback.first()).is_some_and(|first| first.location().contains(&bold)));
     Ok(())
 }
 
@@ -443,7 +446,7 @@ fn a_family_two_names_bind_is_chained_once() -> Result<(), TestError> {
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
-    assert_eq!(fonts.fallback_chain(&["first", "second"]).found.len(), 1);
+    assert_eq!(fonts.fallback_chain(&["first", "second"]).len(), 1);
     Ok(())
 }
 
@@ -528,7 +531,7 @@ fn fallback_chains_strong_families_then_weak_ones_each_by_place_then_the_default
     )]);
     let fonts = FontSet::new(registered, system_fonts(source));
     let requested: Vec<_> = tiers.iter().rev().map(|&(name, ..)| name).collect();
-    let chain = fonts.fallback_chain(&requested).found;
+    let chain = fonts.fallback_chain(&requested);
     let bindings: Vec<_> = chain.iter().map(ChainedFamily::binding).collect();
     let tier_bindings =
         (tiers.iter()).map(|&(_, _, strength, place)| FamilyBinding { strength, place });
@@ -564,12 +567,13 @@ fn a_character_the_first_family_maps_reads_no_family_behind_it() -> Result<(), T
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
+    let mut seen = fonts.failure_cursor();
     let mapped = fonts.face_for('a', &["bound"], FaceStyle::default());
-    assert!(mapped.found.is_some());
-    assert_eq!(mapped.failures.len(), 0);
+    assert!(mapped.is_some());
+    assert_eq!(fonts.failures_since(&mut seen).len(), 0);
     let unmapped = fonts.face_for(NO_FONT_MAPS, &["bound"], FaceStyle::default());
-    assert!(unmapped.found.is_none());
-    assert_eq!(unmapped.failures.len(), 2);
+    assert!(unmapped.is_none());
+    assert_eq!(fonts.failures_since(&mut seen).len(), 2);
     Ok(())
 }
 
@@ -577,17 +581,18 @@ fn a_character_the_first_family_maps_reads_no_family_behind_it() -> Result<(), T
 fn a_failing_source_returns_its_failure_once_and_the_registered_family() -> Result<(), TestError> {
     let registered = BTreeMap::from([("probe".to_owned(), read_faces(STATIC_FONTS)?)]);
     let fonts = FontSet::new(registered, system_fonts(FailingSource));
+    let mut seen = fonts.failure_cursor();
     let fallback = fonts.fallback(&["missing", "probe"], FaceStyle::default());
-    assert_eq!(fallback.found.len(), 1);
+    assert_eq!(fallback.len(), 1);
     assert!(matches!(
-        fallback.failures.as_slice(),
+        fonts.failures_since(&mut seen).as_slice(),
         [
             FontSourceError::ListFamilyFaces { family: missing, cause: QueryFailure::Unavailable },
             FontSourceError::ListFamilyFaces { family: default, .. },
         ] if missing == "missing" && default == "sans-serif"
     ));
     let again = fonts.fallback(&["missing", "probe"], FaceStyle::default());
-    assert_eq!((again.found.len(), again.failures.len()), (1, 0));
+    assert_eq!((again.len(), fonts.failures_since(&mut seen).len()), (1, 0));
     Ok(())
 }
 
@@ -599,27 +604,16 @@ fn a_character_no_listed_family_maps_comes_from_the_faces_a_source_lists_for_it(
         ..ListedFaces::default()
     });
     let mut store = Store::default();
-    add_source(&mut store, Arc::clone(&source) as Arc<dyn FontSource>);
+    let cloned = Arc::clone(&source);
+    let registered: Arc<dyn FontSource> = cloned;
+    add_source(&mut store, registered);
     let fonts = FontSet::new(BTreeMap::new(), SystemFonts::registered_in(&store));
     let style = weighing(FaceWeight::BOLD);
     let covering = fonts.face_for('a', &["missing"], style);
-    assert_eq!(
-        covering.found.as_ref().map(drawn_weight),
-        Some(FaceWeight::BOLD)
-    );
-    assert!(fonts.face_for('a', &["missing"], style).found.is_some());
-    assert!(
-        fonts
-            .face_for(NO_FONT_MAPS, &["missing"], style)
-            .found
-            .is_none()
-    );
-    assert!(
-        fonts
-            .face_for(NO_FONT_MAPS, &["missing"], style)
-            .found
-            .is_none()
-    );
+    assert_eq!(covering.as_ref().map(drawn_weight), Some(FaceWeight::BOLD));
+    assert!(fonts.face_for('a', &["missing"], style).is_some());
+    assert!(fonts.face_for(NO_FONT_MAPS, &["missing"], style).is_none());
+    assert!(fonts.face_for(NO_FONT_MAPS, &["missing"], style).is_none());
     assert_eq!(source.fallback_queries.load(Ordering::Relaxed), 2);
     Ok(())
 }
@@ -628,12 +622,9 @@ fn a_character_no_listed_family_maps_comes_from_the_faces_a_source_lists_for_it(
 fn a_listed_family_that_maps_the_character_answers_before_the_sources() -> Result<(), TestError> {
     let fonts = registered("probe", STATIC_FONTS)?;
     let listed = fonts.face_for('a', &["probe"], FaceStyle::default());
-    let probe = fonts.family("probe").found;
+    let probe = fonts.family("probe");
     let first = probe.and_then(|family| family.instance(FaceStyle::default()));
-    assert_eq!(
-        listed.found.map(|face| face.id()),
-        first.map(|face| face.id())
-    );
+    assert_eq!(listed.map(|face| face.id()), first.map(|face| face.id()));
     Ok(())
 }
 
@@ -648,7 +639,7 @@ fn a_registered_face_and_the_system_face_read_from_its_file_have_different_ids()
     let registered = BTreeMap::from([("probe".to_owned(), read_faces(STATIC_FONTS)?)]);
     let fonts = FontSet::new(registered, system_fonts(source));
     let first_id = |family: &str| {
-        (fonts.family(family).found)
+        (fonts.family(family))
             .and_then(|family| family.instance(FaceStyle::default()))
             .map(|instance| instance.id())
     };
@@ -667,11 +658,11 @@ fn a_family_no_source_lists_is_absent_and_a_face_file_that_is_no_font_is_reporte
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
-    assert!(fonts.family("absent").found.is_none());
-    let manifest = fonts.family("manifest");
-    assert!(manifest.found.is_none());
+    let mut seen = fonts.failure_cursor();
+    assert!(fonts.family("absent").is_none());
+    assert!(fonts.family("manifest").is_none());
     assert!(matches!(
-        manifest.failures.as_slice(),
+        fonts.failures_since(&mut seen).as_slice(),
         [FontSourceError::ReadSystemFace {
             source: FontError::DecodeFaceFile { .. }
         }]
@@ -714,7 +705,7 @@ fn a_face_listed_in_memory_loads_and_equal_bytes_listed_twice_share_one_id() -> 
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
     let first_id = |family: &str| {
-        (fonts.family(family).found)
+        (fonts.family(family))
             .and_then(|family| family.instance(FaceStyle::default()))
             .map(|instance| instance.id())
     };
@@ -740,10 +731,10 @@ fn a_face_that_is_no_font_is_reported_as_the_font_file_or_the_font_in_memory_it_
         ..ListedFaces::default()
     };
     let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
-    let reported = |family: &str| -> Vec<String> {
-        let lookup = fonts.family(family);
-        assert!(lookup.found.is_none());
-        (lookup.failures.iter())
+    let mut seen = fonts.failure_cursor();
+    let mut reported = |family: &str| -> Vec<String> {
+        assert!(fonts.family(family).is_none());
+        (fonts.failures_since(&mut seen).iter())
             .map(|failure| match failure {
                 FontSourceError::ReadSystemFace { source } => source.to_string(),
                 other => other.to_string(),
@@ -761,6 +752,228 @@ fn a_face_that_is_no_font_is_reported_as_the_font_file_or_the_font_in_memory_it_
             manifest.display()
         )]
     );
+}
+
+fn blob_pointer(instance: &FontInstance) -> Result<*const u8, TestError> {
+    match instance.font().source() {
+        skrifa::font::Source::Blob(blob) => Ok(blob.as_ref().as_ptr()),
+        skrifa::font::Source::TableFunction(_) => Err(TestError::Missing("blob-backed font")),
+    }
+}
+
+fn two_face_ttc_of(sfnt: &[u8]) -> Result<Vec<u8>, TestError> {
+    let face_count: usize = 2;
+    let header_len = TTC_HEADER + face_count * size_of::<u32>();
+    let font = skrifa::FontRef::new(sfnt)
+        .ok()
+        .ok_or(TestError::NotAnSfnt)?;
+    let num_tables = usize::from(font.table_directory().num_tables());
+    let mut shifted = sfnt.to_vec();
+    for table in 0..num_tables {
+        let offset_at = SFNT_HEADER + table * SFNT_TABLE_RECORD + 8;
+        let bytes: [u8; 4] = shifted
+            .get(offset_at..offset_at + 4)
+            .ok_or(TestError::NotAnSfnt)?
+            .try_into()
+            .ok()
+            .ok_or(TestError::NotAnSfnt)?;
+        let adjusted = u32::from_be_bytes(bytes)
+            .checked_add(u32::try_from(header_len)?)
+            .ok_or(TestError::NotAnSfnt)?;
+        if let Some(slot) = shifted.get_mut(offset_at..offset_at + 4) {
+            slot.copy_from_slice(&adjusted.to_be_bytes());
+        }
+    }
+    let mut ttc = Vec::with_capacity(header_len + shifted.len());
+    ttc.extend(b"ttcf");
+    ttc.extend([0, 1, 0, 0]);
+    ttc.extend(be32(face_count)?);
+    ttc.extend(std::iter::repeat_n(be32(header_len)?, face_count).flatten());
+    ttc.extend(shifted);
+    Ok(ttc)
+}
+
+struct TempFontFile(PathBuf);
+
+impl Drop for TempFontFile {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "cannot remove temporary font file {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn two_variable_instances_from_one_file_path_share_one_blob() -> Result<(), TestError> {
+    let path = font_paths(VARIABLE_FONT)?
+        .into_iter()
+        .next()
+        .ok_or(TestError::Missing("variable font path"))?;
+    let at_weight = |value: f32| FaceFile {
+        settings: vec![AxisSetting {
+            axis: AxisTag::WEIGHT,
+            value,
+        }],
+        ..FaceFile::new(path.clone(), 0)
+    };
+    let source = ListedFaces {
+        families: BTreeMap::from([
+            ("regular", vec![listed(vec![at_weight(400.0)])]),
+            ("bold", vec![listed(vec![at_weight(700.0)])]),
+        ]),
+        ..ListedFaces::default()
+    };
+    let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
+    let regular = fonts
+        .family("regular")
+        .and_then(|family| family.instance(FaceStyle::default()))
+        .ok_or(TestError::Missing("regular instance"))?;
+    let bold = fonts
+        .family("bold")
+        .and_then(|family| family.instance(FaceStyle::default()))
+        .ok_or(TestError::Missing("bold instance"))?;
+    assert_ne!(regular.id(), bold.id());
+    assert!(std::ptr::eq(blob_pointer(&regular)?, blob_pointer(&bold)?));
+    Ok(())
+}
+
+#[test]
+fn two_collection_indices_from_one_ttc_file_share_one_blob() -> Result<(), TestError> {
+    let sfnt = std::fs::read(
+        font_paths(VARIABLE_FONT)?
+            .first()
+            .ok_or(TestError::Missing("variable font path"))?,
+    )?;
+    let ttc_path = std::env::temp_dir().join(format!(
+        "lavashell-draw-fonts-collection-{}.ttc",
+        std::process::id()
+    ));
+    let temp = TempFontFile(ttc_path.clone());
+    std::fs::write(&temp.0, two_face_ttc_of(&sfnt)?)?;
+    let source = ListedFaces {
+        families: BTreeMap::from([
+            (
+                "first",
+                vec![listed(vec![FaceFile::new(ttc_path.clone(), 0)])],
+            ),
+            ("second", vec![listed(vec![FaceFile::new(ttc_path, 1)])]),
+        ]),
+        ..ListedFaces::default()
+    };
+    let fonts = FontSet::new(BTreeMap::new(), system_fonts(source));
+    let first = fonts
+        .family("first")
+        .and_then(|family| family.instance(FaceStyle::default()))
+        .ok_or(TestError::Missing("first collection instance"))?;
+    let second = fonts
+        .family("second")
+        .and_then(|family| family.instance(FaceStyle::default()))
+        .ok_or(TestError::Missing("second collection instance"))?;
+    assert_ne!(first.id(), second.id());
+    assert!(std::ptr::eq(blob_pointer(&first)?, blob_pointer(&second)?));
+    Ok(())
+}
+
+#[test]
+fn concurrent_fallback_failures_for_one_face_file_record_once_without_dropping()
+-> Result<(), TestError> {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let source = ListedFaces {
+        covering: vec![FaceFile::new(manifest, 0)],
+        ..ListedFaces::default()
+    };
+    let fonts = Arc::new(FontSet::new(BTreeMap::new(), system_fonts(source)));
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = ['a', 'a', 'b', 'c']
+        .into_iter()
+        .map(|character| {
+            let fonts = Arc::clone(&fonts);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let _arrived = barrier.wait();
+                assert!(
+                    fonts
+                        .face_for(character, &["missing"], FaceStyle::default())
+                        .is_none()
+                );
+                let mut seen = fonts.failure_cursor();
+                assert_eq!(fonts.failures_since(&mut seen).len(), 1);
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle
+            .join()
+            .ok()
+            .ok_or(TestError::Missing("worker thread result"))?;
+    }
+    let mut seen = fonts.failure_cursor();
+    assert!(matches!(
+        fonts.failures_since(&mut seen).as_slice(),
+        [FontSourceError::ReadSystemFace {
+            source: FontError::DecodeFaceFile { .. }
+        }]
+    ));
+    Ok(())
+}
+
+#[test]
+fn concurrent_loads_of_different_instances_from_one_file_share_one_blob() -> Result<(), TestError> {
+    let path = font_paths(VARIABLE_FONT)?
+        .into_iter()
+        .next()
+        .ok_or(TestError::Missing("variable font path"))?;
+    let at_weight = |value: f32| FaceFile {
+        settings: vec![AxisSetting {
+            axis: AxisTag::WEIGHT,
+            value,
+        }],
+        ..FaceFile::new(path.clone(), 0)
+    };
+    let source = ListedFaces {
+        families: BTreeMap::from([
+            ("light", vec![listed(vec![at_weight(300.0)])]),
+            ("regular", vec![listed(vec![at_weight(400.0)])]),
+            ("medium", vec![listed(vec![at_weight(500.0)])]),
+            ("bold", vec![listed(vec![at_weight(700.0)])]),
+        ]),
+        ..ListedFaces::default()
+    };
+    let fonts = Arc::new(FontSet::new(BTreeMap::new(), system_fonts(source)));
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let handles: Vec<_> = ["light", "regular", "medium", "bold"]
+        .into_iter()
+        .map(|family| {
+            let fonts = Arc::clone(&fonts);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let _arrived = barrier.wait();
+                let instance = fonts
+                    .family(family)
+                    .and_then(|loaded| loaded.instance(FaceStyle::default()))
+                    .ok_or(TestError::Missing("concurrent instance"))?;
+                Ok::<_, TestError>(instance)
+            })
+        })
+        .collect();
+    let mut instances = Vec::with_capacity(handles.len());
+    for handle in handles {
+        let instance = handle
+            .join()
+            .ok()
+            .ok_or(TestError::Missing("worker thread result"))??;
+        instances.push(instance);
+    }
+    let first_pointer = blob_pointer(&instances[0])?;
+    for instance in &instances[1..] {
+        assert!(std::ptr::eq(first_pointer, blob_pointer(instance)?));
+    }
+    Ok(())
 }
 
 #[cfg_attr(feature = "web-fonts", path = "tests/web_fonts.rs")]

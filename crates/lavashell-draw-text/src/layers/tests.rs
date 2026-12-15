@@ -37,7 +37,11 @@ fn alone(
     attributes: TextAttributes,
     style: &ParagraphStyle,
 ) -> Result<Paragraph, TestError> {
-    Ok(Paragraph::layout(fonts, &AttributedText::new(text, attributes), style)?.found)
+    Ok(Paragraph::layout(
+        fonts,
+        &AttributedText::new(text, attributes),
+        style,
+    )?)
 }
 
 fn one_face(fonts: &FontSet, weight: f32, style: &ParagraphStyle) -> Result<Paragraph, TestError> {
@@ -52,7 +56,7 @@ fn crossfaded_between(
     style: &ParagraphStyle,
 ) -> Result<Paragraph, TestError> {
     let text = CrossfadedText::new(text, from, to, progress);
-    Ok(Paragraph::crossfaded_layout(fonts, &text, style)?.found)
+    Ok(Paragraph::crossfaded_layout(fonts, &text, style)?)
 }
 
 fn crossfaded(

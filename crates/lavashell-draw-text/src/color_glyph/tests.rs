@@ -33,9 +33,7 @@ const EM_IN_PIXELS: f64 = 32.0;
 const ROUNDING_OF_A_LAYER_COMPOSITE: f64 = 1e-15;
 
 fn probe_font() -> Result<Font, TestError> {
-    let instance = (probe_fonts()?
-        .fallback(&[PROBE], FaceStyle::default())
-        .found)
+    let instance = (probe_fonts()?.fallback(&[PROBE], FaceStyle::default()))
         .into_iter()
         .next()
         .ok_or(TestError::Missing("probe face"))?;

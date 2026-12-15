@@ -250,7 +250,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
         } = setup;
         let renderer_setup = (renderer_choices.into_setup(system_fonts, exported_surfaces))
             .map_err(RunError::RegisterFonts)?;
-        let fonts = renderer_setup.fonts.clone();
+        let shaper = Shaper::new(&renderer_setup.fonts).map_err(RunError::CreateShaper)?;
         let actor_setup = ActorSetup {
             backend,
             renderer: renderer_setup,
@@ -272,13 +272,6 @@ impl<P: RenderedPlatform> ViewActor<P> {
         messages.wake_on_arrival(&inbox.outlet(|()| ViewInput::Messages));
         facts.wake_on_arrival(inbox.outlet(|()| ViewInput::Facts));
         hosted.wake_on_arrival(&inbox.outlet(|()| ViewInput::GuestArrival));
-        let shaper = match Shaper::new(&fonts) {
-            Ok(shaper) => shaper,
-            Err(error) => {
-                let failure = RunError::CreateShaper(error);
-                return Err(StartFailure::after_starting(failure, actors.into_started()));
-            }
-        };
         let mut actor = Self {
             platform,
             surfaces: OpenSurfaces::new(&preference_overrides, offered, hosted),

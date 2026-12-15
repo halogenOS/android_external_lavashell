@@ -2,9 +2,10 @@
 use crate::face::FaceFile;
 use crate::web_font::{WebFontFormat, write_decompression_failure};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::{error, fmt, io};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum FontError {
     DecodeFace {
         index: u32,
@@ -14,7 +15,7 @@ pub enum FontError {
     },
     ReadFaceFile {
         file: FaceFile,
-        source: io::Error,
+        source: Arc<io::Error>,
     },
     DecodeFaceFile {
         file: FaceFile,
@@ -34,7 +35,7 @@ pub enum QueryFailure {
     FaceIndexOutOfRange { path: PathBuf, index: usize },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum FontSourceError {
     ListFamilyFaces {
         family: String,
@@ -67,7 +68,7 @@ impl fmt::Display for FontError {
 impl error::Error for FontError {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
-            Self::ReadFaceFile { source, .. } => Some(source),
+            Self::ReadFaceFile { source, .. } => Some(source.as_ref()),
             Self::DecodeFaceFile { source, .. } => Some(source.as_ref()),
             Self::DecodeFace { .. } | Self::DecompressWebFont { .. } => None,
         }

@@ -9,6 +9,10 @@ fn text_in_the_default_family_resolves_to_a_face_through_the_registered_provider
         BTreeMap::new(),
         SystemFonts::registered_in(&registered_store()),
     );
+    let mut seen = fonts.failure_cursor();
     let fallback = fonts.fallback(&[], FaceStyle::default());
-    assert_eq!((fallback.found.len(), fallback.failures.len()), (1, 0));
+    assert_eq!(
+        (fallback.len(), fonts.failures_since(&mut seen).len()),
+        (1, 0)
+    );
 }

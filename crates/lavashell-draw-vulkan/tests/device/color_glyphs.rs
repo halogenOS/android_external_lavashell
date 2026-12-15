@@ -44,7 +44,7 @@ fn glyphs_of(face: FontFace, text: &str, size: f64) -> Result<ParagraphGlyphs, V
     let families = BTreeMap::from([(COLOR_GLYPH_FAMILY.to_owned(), vec![face])]);
     let fonts = FontSet::new(families, SystemFonts::default());
     let paragraph = Paragraph::layout(&fonts, &AttributedText::new(text, attributes), &style)?;
-    let TextLayers::Single(layer) = paragraph.found.layers() else {
+    let TextLayers::Single(layer) = paragraph.layers() else {
         return Err(VulkanTestFailure::CrossfadedLayout);
     };
     Ok(layer.glyphs(

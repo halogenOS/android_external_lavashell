@@ -52,7 +52,8 @@ impl Shaper {
     }
 
     pub fn opening(&mut self) -> SurfaceText<'_> {
-        self.opening = TextCache::default();
+        let previous = std::mem::take(&mut self.opening);
+        self.drop_and_sweep(Some(previous));
         SurfaceText {
             fonts: &self.fonts,
             failures: &self.failures,
@@ -61,18 +62,49 @@ impl Shaper {
     }
 
     pub fn opened(&mut self, surface: SurfaceId) {
-        let _no_frame_before_opening =
-            (self.surfaces).insert(surface, std::mem::take(&mut self.opening));
+        let replaced = self
+            .surfaces
+            .insert(surface, std::mem::take(&mut self.opening));
+        self.drop_and_sweep(replaced);
     }
 
     pub fn start_frame(&mut self, surface: SurfaceId) {
-        if let Some(paragraphs) = self.surfaces.get_mut(&surface) {
-            paragraphs.start_frame();
+        if self
+            .surfaces
+            .get_mut(&surface)
+            .is_some_and(TextCache::start_frame)
+        {
+            self.fonts.paragraphs().sweep();
         }
     }
 
     pub fn forget_surface(&mut self, surface: SurfaceId) {
-        let _closed = self.surfaces.remove(&surface);
+        let removed = self.surfaces.remove(&surface);
+        self.drop_and_sweep(removed);
+    }
+
+    fn drop_and_sweep(&self, cache: Option<TextCache>) {
+        let Some(cache) = cache else {
+            return;
+        };
+        let had_paragraphs = !cache.is_empty();
+        drop(cache);
+        if had_paragraphs {
+            self.fonts.paragraphs().sweep();
+        }
+    }
+}
+
+impl Drop for Shaper {
+    fn drop(&mut self) {
+        let surfaces = std::mem::take(&mut self.surfaces);
+        let opening = std::mem::take(&mut self.opening);
+        let had_paragraphs =
+            !opening.is_empty() || surfaces.values().any(|cache| !cache.is_empty());
+        drop((surfaces, opening));
+        if had_paragraphs {
+            self.fonts.paragraphs().sweep();
+        }
     }
 }
 
@@ -89,7 +121,7 @@ impl SurfaceText<'_> {
             paragraphs,
         } = self;
         paragraphs.paragraph(text, style, width, || {
-            layout::lay_out(fonts, failures, text, style, width)
+            layout::lay_out_cached(fonts, failures, text, style, width)
         })
     }
 
@@ -99,7 +131,7 @@ impl SurfaceText<'_> {
         style: &TextStyle<Dp>,
         width: Dp,
     ) -> Option<Paragraph> {
-        layout::lay_out(self.fonts, self.failures, text, style, width)
+        layout::lay_out_uncached(self.fonts, self.failures, text, style, width)
     }
 }
 

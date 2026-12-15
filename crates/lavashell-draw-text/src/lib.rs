@@ -4,6 +4,7 @@
 mod attributes;
 mod bitmap_glyph;
 mod breaking;
+mod cache;
 mod color_glyph;
 mod error;
 mod faces;
@@ -16,6 +17,7 @@ mod shaping;
 mod style;
 
 pub use attributes::{AttributedText, FeatureSetting, FeatureTag, TextAttributes};
+pub use cache::ParagraphCache;
 pub use color_glyph::ColorGlyphDrawing;
 pub use error::{
     BitmapGlyphError, ColorGlyphError, GlyphMaskError, MisplacedSpan, SpanFault, TextError,

@@ -17,7 +17,7 @@ pub use face::{FaceBytes, FaceData, FaceFile, FaceId, FontFace, FontInstance};
 pub use family::FontFamily;
 pub use generic::{GenericFamily, UnknownGenericFamily};
 pub use matching::{FaceStyle, FaceWeight, Slope};
-pub use set::{FontSet, Lookup};
+pub use set::{FailureCursor, FontSet};
 pub use source::{
     BindingPlace, BindingStrength, FamilyBinding, FamilyFaces, FontSource, SystemFonts, add_source,
 };

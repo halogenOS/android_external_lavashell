@@ -11,7 +11,6 @@ fn probe_instance(weight: FaceWeight) -> Result<FontInstance, TestError> {
     };
     let fallback = probe_fonts()?.fallback(&[PROBE], style);
     fallback
-        .found
         .into_iter()
         .next()
         .ok_or(TestError::Missing("probe face"))

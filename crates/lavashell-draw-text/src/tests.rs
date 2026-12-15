@@ -69,7 +69,7 @@ pub(crate) fn baseline_from_line_metrics(
     attributes: &TextAttributes,
 ) -> Result<f64, TestError> {
     let families: Vec<&str> = attributes.families.iter().map(String::as_str).collect();
-    let instance = (fonts.fallback(&families, attributes.style).found)
+    let instance = (fonts.fallback(&families, attributes.style))
         .into_iter()
         .next()
         .ok_or(TestError::Missing("face of the attributes"))?;
@@ -103,7 +103,7 @@ fn layout(
     text: &AttributedText<'_>,
     style: &ParagraphStyle,
 ) -> Result<Paragraph, TestError> {
-    Ok(Paragraph::layout(fonts, text, style)?.found)
+    Ok(Paragraph::layout(fonts, text, style)?)
 }
 
 pub(crate) fn plain(

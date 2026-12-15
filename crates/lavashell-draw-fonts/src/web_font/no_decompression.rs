@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::WebFontFormat;
-use skrifa::font::Blob;
+use crate::face::SharedBytes;
 use std::fmt;
 
-pub(crate) fn decompress_to_sfnt(data: Blob) -> Result<Blob, WebFontFormat> {
-    WebFontFormat::of(&data).map_or(Ok(data), Err)
+pub(crate) fn decompress_to_sfnt(data: SharedBytes) -> Result<SharedBytes, WebFontFormat> {
+    WebFontFormat::of((*data).as_ref()).map_or(Ok(data), Err)
 }
 
 pub(crate) fn write_decompression_failure(

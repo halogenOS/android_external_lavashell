@@ -17,19 +17,35 @@ use lavashell_draw_text::{
 };
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::Arc;
 
-pub(super) fn lay_out(
+pub(super) fn lay_out_cached(
+    fonts: &LoadedFonts,
+    failures: &Failures,
+    text: &str,
+    style: &TextStyle<Dp>,
+    width: Dp,
+) -> Option<Arc<Paragraph>> {
+    let (weighted, paragraph_style) = prepare_layout(fonts, failures, text, style, width)?;
+    let laid_out = match &weighted {
+        WeightedText::OneFace(attributed) => {
+            fonts.paragraphs().layout(attributed, &paragraph_style)
+        }
+        WeightedText::Crossfade(crossfaded) => fonts
+            .paragraphs()
+            .crossfaded_layout(crossfaded, &paragraph_style),
+    };
+    finish_layout(fonts, failures, laid_out)
+}
+
+pub(super) fn lay_out_uncached(
     fonts: &LoadedFonts,
     failures: &Failures,
     text: &str,
     style: &TextStyle<Dp>,
     width: Dp,
 ) -> Option<Paragraph> {
-    let inputs = weighted_text(fonts, failures, text, style)
-        .and_then(|weighted| Ok((weighted, paragraph_style(text, style, width)?)));
-    let (weighted, paragraph_style) = inputs
-        .inspect_err(|error| failures.record_caused(DrawFailure::of(error), error))
-        .ok()?;
+    let (weighted, paragraph_style) = prepare_layout(fonts, failures, text, style, width)?;
     let laid_out = match &weighted {
         WeightedText::OneFace(attributed) => {
             Paragraph::layout(fonts.set(), attributed, &paragraph_style)
@@ -38,11 +54,31 @@ pub(super) fn lay_out(
             Paragraph::crossfaded_layout(fonts.set(), crossfaded, &paragraph_style)
         }
     };
+    finish_layout(fonts, failures, laid_out)
+}
+
+fn prepare_layout<'t>(
+    fonts: &LoadedFonts,
+    failures: &Failures,
+    text: &'t str,
+    style: &TextStyle<Dp>,
+    width: Dp,
+) -> Option<(WeightedText<'t>, ParagraphStyle)> {
+    let inputs = weighted_text(fonts, failures, text, style)
+        .and_then(|weighted| Ok((weighted, paragraph_style(text, style, width)?)));
+    inputs
+        .inspect_err(|error| failures.record_caused(DrawFailure::of(error), error))
+        .ok()
+}
+
+fn finish_layout<T>(
+    fonts: &LoadedFonts,
+    failures: &Failures,
+    laid_out: Result<T, TextError>,
+) -> Option<T> {
+    fonts.record_system_failures();
     match laid_out {
-        Ok(laid_out) => {
-            fonts.record(&laid_out.failures);
-            Some(laid_out.found)
-        }
+        Ok(paragraph) => Some(paragraph),
         Err(error) => {
             failures.record_caused(failure_of(&error), &error);
             None

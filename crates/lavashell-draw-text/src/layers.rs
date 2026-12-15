@@ -124,10 +124,11 @@ impl<'t> CrossfadedText<'t> {
     }
 
     pub(crate) fn layers(&self) -> TextLayers<&AttributedText<'t>> {
+        let Self { from, to, progress } = self;
         TextLayers::Crossfade {
-            from: &self.from,
-            to: &self.to,
-            progress: self.progress,
+            from,
+            to,
+            progress: *progress,
         }
     }
 }

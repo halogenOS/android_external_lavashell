@@ -2,12 +2,14 @@
 use crate::failure::{DrawFailure, Failures};
 use crate::{Error, FontRegistrationError};
 use lavashell_core::scene::FontWeight;
-use lavashell_draw_fonts::{FaceWeight, FontFace, FontSet, FontSourceError, Slope, SystemFonts};
+use lavashell_draw_fonts::{FaceWeight, FailureCursor, FontFace, FontSet, Slope, SystemFonts};
+use lavashell_draw_text::ParagraphCache;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub enum FontOrigin {
@@ -48,10 +50,21 @@ enum Source {
     System(Vec<String>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Fonts {
     registered: BTreeMap<String, Source>,
     sources: SystemFonts,
+    loaded: Arc<OnceLock<Arc<SharedFonts>>>,
+}
+
+impl fmt::Debug for Fonts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fonts")
+            .field("registered", &self.registered)
+            .field("sources", &self.sources)
+            .field("loaded", &self.loaded.get().is_some())
+            .finish()
+    }
 }
 
 #[must_use]
@@ -59,6 +72,7 @@ pub fn create_unregistered_fonts(system: SystemFonts) -> Fonts {
     Fonts {
         registered: BTreeMap::new(),
         sources: system,
+        loaded: Arc::new(OnceLock::new()),
     }
 }
 
@@ -89,9 +103,15 @@ impl Fonts {
         paths: impl IntoIterator<Item = impl AsRef<Path>>,
     ) -> Result<Self, FontRegistrationError> {
         let alias = alias.into();
-        let faces: Vec<_> = (paths.into_iter())
-            .map(|path| read_font_file(path.as_ref()))
-            .collect::<Result<_, _>>()?;
+        let mut faces: Vec<Face> = Vec::new();
+        for path in paths {
+            let path = path.as_ref();
+            let face = self
+                .registered_file(path)
+                .or_else(|| find_file(&faces, path))
+                .map_or_else(|| read_font_file(path), Ok)?;
+            faces.push(face);
+        }
         if faces.is_empty() {
             return Err(FontRegistrationError::NoFontFiles { alias });
         }
@@ -107,15 +127,38 @@ impl Fonts {
         self.registered(alias.into(), Source::System(families))
     }
 
+    fn registered_file(&self, path: &Path) -> Option<Face> {
+        self.registered.values().find_map(|source| match source {
+            Source::Embedded(faces) => find_file(faces, path),
+            Source::System(_) => None,
+        })
+    }
+
     fn registered(mut self, alias: String, source: Source) -> Result<Self, FontRegistrationError> {
         if self.registered.contains_key(&alias) {
             return Err(FontRegistrationError::DuplicateFontAlias(alias));
         }
         self.registered.extend([(alias, source)]);
+        self.loaded = Arc::new(OnceLock::new());
         Ok(self)
     }
 
     pub(crate) fn load(&self, failures: Failures) -> Result<LoadedFonts, Error> {
+        let shared = if let Some(shared) = self.loaded.get() {
+            Arc::clone(shared)
+        } else {
+            let built = Arc::new(self.build_shared()?);
+            Arc::clone(self.loaded.get_or_init(|| built))
+        };
+        let seen_failures = Cell::new(shared.paragraphs.fonts().failure_cursor());
+        Ok(LoadedFonts {
+            shared,
+            failures,
+            seen_failures,
+        })
+    }
+
+    fn build_shared(&self) -> Result<SharedFonts, Error> {
         let mut families = BTreeMap::new();
         for (alias, source) in &self.registered {
             let Source::Embedded(faces) = source else {
@@ -132,7 +175,7 @@ impl Fonts {
                     })
                 })
                 .collect::<Result<_, _>>()?;
-            let _no_family_was_registered_under_the_alias = families.insert(alias.clone(), faces);
+            families.extend([(alias.clone(), faces)]);
         }
         let aliases = (self.registered.iter())
             .filter_map(|(alias, source)| match source {
@@ -142,36 +185,44 @@ impl Fonts {
                 _ => None,
             })
             .collect();
-        Ok(LoadedFonts {
+        Ok(SharedFonts {
             aliases,
-            set: FontSet::new(families, self.sources.clone()),
-            failures,
+            paragraphs: ParagraphCache::new(FontSet::new(families, self.sources.clone())),
         })
     }
 }
 
-pub(crate) struct LoadedFonts {
+struct SharedFonts {
     aliases: BTreeMap<String, Vec<String>>,
-    set: FontSet,
+    paragraphs: ParagraphCache,
+}
+
+pub(crate) struct LoadedFonts {
+    shared: Arc<SharedFonts>,
     failures: Failures,
+    seen_failures: Cell<FailureCursor>,
 }
 
 impl LoadedFonts {
     pub fn set(&self) -> &FontSet {
-        &self.set
+        self.shared.paragraphs.fonts()
+    }
+
+    pub fn paragraphs(&self) -> &ParagraphCache {
+        &self.shared.paragraphs
     }
 
     pub fn families(&self, alias: &str) -> Vec<String> {
-        (alias_families(&self.aliases, alias).into_iter())
+        (alias_families(&self.shared.aliases, alias).into_iter())
             .map(str::to_owned)
             .collect()
     }
 
     pub fn face_weights(&self, alias: &str) -> Vec<RangeInclusive<FontWeight>> {
-        for name in alias_families(&self.aliases, alias) {
-            let family = self.set.family(name);
-            self.record(&family.failures);
-            if let Some(family) = family.found {
+        for name in alias_families(&self.shared.aliases, alias) {
+            let family = self.set().family(name);
+            self.record_system_failures();
+            if let Some(family) = family {
                 return (family.face_weights(Slope::Upright).into_iter())
                     .filter_map(font_weights)
                     .collect();
@@ -180,12 +231,22 @@ impl LoadedFonts {
         Vec::new()
     }
 
-    pub fn record(&self, failures: &[FontSourceError]) {
-        for failure in failures {
+    pub fn record_system_failures(&self) {
+        let mut seen = self.seen_failures.get();
+        let unseen = self.set().failures_since(&mut seen);
+        self.seen_failures.set(seen);
+        for failure in &unseen {
             self.failures
                 .record_caused(DrawFailure::SystemFonts, failure);
         }
     }
+}
+
+fn find_file(faces: &[Face], path: &Path) -> Option<Face> {
+    faces
+        .iter()
+        .find(|face| matches!(&face.origin, FontOrigin::File(existing) if existing == path))
+        .cloned()
 }
 
 fn read_font_file(path: &Path) -> Result<Face, FontRegistrationError> {
@@ -263,10 +324,42 @@ mod tests {
         let fonts = no_system_fonts().system("mono", ["Iosevka", "monospace"])?;
         let loaded = fonts.load(Failures::default())?;
         assert_eq!(
-            alias_families(&loaded.aliases, "mono"),
+            alias_families(&loaded.shared.aliases, "mono"),
             ["Iosevka", "monospace"]
         );
-        assert_eq!(alias_families(&loaded.aliases, "app"), ["app"]);
+        assert_eq!(alias_families(&loaded.shared.aliases, "app"), ["app"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cloned_fonts_share_one_font_set_and_mutated_clones_stay_independent() -> Result<(), TestError>
+    {
+        let fonts = no_system_fonts().system("mono", ["monospace"])?;
+        let cloned = fonts.clone();
+        let first = fonts.load(Failures::default())?;
+        let second = cloned.load(Failures::default())?;
+        assert!(std::ptr::eq(first.set(), second.set()));
+        assert!(std::ptr::eq(first.paragraphs(), second.paragraphs()));
+
+        let extended = cloned.system("serif", ["serif"])?;
+        let third = extended.load(Failures::default())?;
+        assert!(!std::ptr::eq(first.set(), third.set()));
+        Ok(())
+    }
+
+    #[test]
+    fn registering_the_same_font_file_twice_shares_its_bytes() -> Result<(), TestError> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let fonts = no_system_fonts()
+            .file("first", &manifest)?
+            .file("second", &manifest)?;
+        let (Some(Source::Embedded(first)), Some(Source::Embedded(second))) = (
+            fonts.registered.get("first"),
+            fonts.registered.get("second"),
+        ) else {
+            return Err(TestError::Missing("registered font files"));
+        };
+        assert!(Arc::ptr_eq(&first[0].bytes, &second[0].bytes));
         Ok(())
     }
 }

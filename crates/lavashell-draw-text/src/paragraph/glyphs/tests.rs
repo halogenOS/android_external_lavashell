@@ -37,7 +37,6 @@ fn pen_positions(run: &GlyphRun) -> Vec<f64> {
 fn glyph_of(fonts: &FontSet, character: char) -> Result<u32, TestError> {
     let instance = (fonts
         .fallback(&[PROBE], FaceStyle::default())
-        .found
         .into_iter()
         .next())
     .ok_or(TestError::Missing("probe face"))?;
@@ -191,7 +190,7 @@ fn a_feature_of_a_span_reaches_only_the_text_inside_the_span() -> Result<(), Tes
     )?)?;
     let mut text = AttributedText::new("000", with_features(Vec::new())?);
     text.add_span(1..2, with_features(vec![SLASHED_ZERO])?)?;
-    let paragraph = Paragraph::layout(&fonts, &text, &style)?.found;
+    let paragraph = Paragraph::layout(&fonts, &text, &style)?;
     assert_eq!(
         drawn_glyphs(&paragraph)?,
         [vec![zero], slashed, vec![zero]].concat()

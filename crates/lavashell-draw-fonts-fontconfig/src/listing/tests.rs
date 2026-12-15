@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use lavashell_draw_fonts::{
-    AxisTag, FaceId, FaceStyle, FaceWeight, FontError, FontFace, FontInstance, FontSet, Lookup,
-    Slope, SystemFonts,
+    AxisTag, FaceId, FaceStyle, FaceWeight, FontError, FontFace, FontInstance, FontSet, Slope,
+    SystemFonts,
 };
 use lavashell_store::Store;
 use lavashell_test_fixtures::child_test::{self, ChildTestError};
@@ -132,14 +132,16 @@ fn registered_font_set() -> FontSet {
 }
 
 fn first_drawn_face(fonts: &FontSet, families: &[&str]) -> Option<FaceId> {
-    let Lookup { found, failures } = fonts.fallback(families, FaceStyle::default());
-    assert_eq!(failures.len(), 0);
+    let mut seen = fonts.failure_cursor();
+    let found = fonts.fallback(families, FaceStyle::default());
+    assert_eq!(fonts.failures_since(&mut seen).len(), 0);
     found.first().map(FontInstance::id)
 }
 
 fn face_drawing(fonts: &FontSet, character: char, families: &[&str]) -> Option<FaceId> {
-    let Lookup { found, failures } = fonts.face_for(character, families, FaceStyle::default());
-    assert_eq!(failures.len(), 0);
+    let mut seen = fonts.failure_cursor();
+    let found = fonts.face_for(character, families, FaceStyle::default());
+    assert_eq!(fonts.failures_since(&mut seen).len(), 0);
     found.as_ref().map(FontInstance::id)
 }
 
@@ -358,10 +360,7 @@ fn a_variable_font_listed_with_its_named_instances_draws_every_weight_its_axis_c
         assert!(files.iter().any(|file| file.named_instance.is_none()));
         assert!(files.iter().any(|file| file.named_instance.is_some()));
         let fonts = registered_font_set();
-        let family = fonts
-            .family(FAMILY)
-            .found
-            .ok_or(TestError::Unlisted(FAMILY))?;
+        let family = fonts.family(FAMILY).ok_or(TestError::Unlisted(FAMILY))?;
         assert!(
             (family.face_weights(Slope::Upright).iter())
                 .any(|weights| weights.start() < weights.end())

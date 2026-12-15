@@ -3,14 +3,14 @@ use lavashell_draw::{NonNegativeScalar, PositiveScalar};
 use std::num::NonZeroUsize;
 use unicode_bidi::Level;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HorizontalAlignment {
     Left,
     Center,
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Direction {
     #[default]
     LeftToRight,

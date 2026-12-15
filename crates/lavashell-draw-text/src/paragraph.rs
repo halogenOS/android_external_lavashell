@@ -11,7 +11,7 @@ use crate::style::{Direction, ParagraphStyle};
 use glyphs::LayerGlyphs;
 pub use glyphs::{GlyphLayer, ParagraphGlyphs};
 use lavashell_draw::{DrawError, FiniteScalar, NonNegativeScalar, PositiveScalar, UnitInterval};
-use lavashell_draw_fonts::{FontSet, FontSourceError, Lookup};
+use lavashell_draw_fonts::FontSet;
 use std::ops::Range;
 use unicode_bidi::{BidiInfo, Level};
 
@@ -77,7 +77,7 @@ impl Paragraph {
         fonts: &FontSet,
         text: &AttributedText<'_>,
         style: &ParagraphStyle,
-    ) -> Result<Lookup<Self>, TextError> {
+    ) -> Result<Self, TextError> {
         Self::lay_out(fonts, TextLayers::Single(text), style)
     }
 
@@ -85,26 +85,24 @@ impl Paragraph {
         fonts: &FontSet,
         text: &CrossfadedText<'_>,
         style: &ParagraphStyle,
-    ) -> Result<Lookup<Self>, TextError> {
+    ) -> Result<Self, TextError> {
         Self::lay_out(fonts, text.layers(), style)
     }
 
-    fn lay_out(
+    pub(crate) fn lay_out(
         fonts: &FontSet,
         texts: TextLayers<&AttributedText<'_>>,
         style: &ParagraphStyle,
-    ) -> Result<Lookup<Self>, TextError> {
+    ) -> Result<Self, TextError> {
         let source = texts.first().text();
         if u32::try_from(source.len()).is_err() {
             return Err(TextError::TextTooLong {
                 length: source.len(),
             });
         }
-        let mut failures = Vec::new();
         let base = style.direction.level();
         let bidi = BidiInfo::new(source, Some(base));
-        let mut layers =
-            texts.try_map(|text| ShapedLayer::shape(fonts, text, &bidi, &mut failures))?;
+        let mut layers = texts.try_map(|text| ShapedLayer::shape(fonts, text, &bidi))?;
         if let TextLayers::Crossfade { from, to, progress } = &mut layers {
             share_advances(from, to, *progress);
         }
@@ -116,9 +114,9 @@ impl Paragraph {
         }
         let ellipses = match (lines.last_mut(), &style.ellipsis) {
             (Some(last), Some(ellipsis)) if !last.elided.is_empty() => {
-                let shaped = layers.as_mut().try_map(|layer| {
-                    layer.shape_ellipsis(fonts, last.shown.end, ellipsis, base, &mut failures)
-                })?;
+                let shaped = layers
+                    .as_mut()
+                    .try_map(|layer| layer.shape_ellipsis(fonts, last.shown.end, ellipsis, base))?;
                 let room = width.map(|width| width - shaped.blended(|ellipsis| ellipsis.width));
                 breaking::make_room(last, &layers.first().graphemes, room);
                 Some(shaped)
@@ -172,19 +170,16 @@ impl Paragraph {
             carets,
             height,
         } = geometry;
-        Ok(Lookup {
-            found: Self {
-                lines,
-                clusters,
-                carets,
-                words: segments::word_boundaries(source),
-                length: source.len(),
-                min_intrinsic_width: laid_out(wrapping.min_intrinsic_width)?,
-                max_intrinsic_width: laid_out(wrapping.max_intrinsic_width)?,
-                height,
-                layers: glyphs.map(LayerGlyphs::into_layer),
-            },
-            failures,
+        Ok(Self {
+            lines,
+            clusters,
+            carets,
+            words: segments::word_boundaries(source),
+            length: source.len(),
+            min_intrinsic_width: laid_out(wrapping.min_intrinsic_width)?,
+            max_intrinsic_width: laid_out(wrapping.max_intrinsic_width)?,
+            height,
+            layers: glyphs.map(LayerGlyphs::into_layer),
         })
     }
 
@@ -306,7 +301,6 @@ fn graphemes(
     text: &AttributedText<'_>,
     bidi: &BidiInfo<'_>,
     styles: &mut StyleTable<'_>,
-    failures: &mut Vec<FontSourceError>,
 ) -> Result<Vec<Grapheme>, TextError> {
     let source = text.text();
     let ranges = segments::grapheme_ranges(source);
@@ -316,7 +310,7 @@ fn graphemes(
             let characters = &source[range.clone()];
             let base = characters.chars().find(|character| !character.is_control());
             Ok(Grapheme {
-                face: styles.face_mapping(fonts, styles.style_at(range.start), base, failures)?,
+                face: styles.face_mapping(fonts, styles.style_at(range.start), base)?,
                 level: bidi.levels[range.start],
                 script,
                 hard_break: characters
@@ -338,10 +332,9 @@ impl<'a> ShapedLayer<'a> {
         fonts: &FontSet,
         text: &'a AttributedText<'a>,
         bidi: &BidiInfo<'_>,
-        failures: &mut Vec<FontSourceError>,
     ) -> Result<Self, TextError> {
-        let mut styles = StyleTable::new(fonts, text, failures);
-        let mut graphemes = graphemes(fonts, text, bidi, &mut styles, failures)?;
+        let mut styles = StyleTable::new(fonts, text);
+        let mut graphemes = graphemes(fonts, text, bidi, &mut styles)?;
         shaping::measure_graphemes(text.text(), &styles, &mut graphemes)?;
         Ok(Self { styles, graphemes })
     }
@@ -352,12 +345,11 @@ impl<'a> ShapedLayer<'a> {
         cut: usize,
         ellipsis: &str,
         level: Level,
-        failures: &mut Vec<FontSourceError>,
     ) -> Result<ShapedEllipsis, TextError> {
         let style = (self.graphemes.get(..cut))
             .and_then(<[Grapheme]>::last)
             .map_or(StyleTable::BASE, |grapheme| grapheme.face.style());
-        let key = (self.styles).face_mapping(fonts, style, ellipsis.chars().next(), failures)?;
+        let key = (self.styles).face_mapping(fonts, style, ellipsis.chars().next())?;
         let faces = self.styles.style(style);
         let face = self.styles.face(key);
         let input = ShapingInput {

@@ -5,6 +5,7 @@ use crate::family::{AcceptedFace, FontFamily};
 use crate::generic::GenericFamily;
 use crate::matching::FaceStyle;
 use crate::source::{FamilyBinding, FamilyFaces, SystemFonts};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -14,12 +15,6 @@ pub struct FontSet {
     registered: BTreeMap<String, Arc<FontFamily>>,
     sources: SystemFonts,
     lookups: Mutex<Lookups>,
-}
-
-#[derive(Debug)]
-pub struct Lookup<T> {
-    pub found: T,
-    pub failures: Vec<FontSourceError>,
 }
 
 #[derive(Clone)]
@@ -39,6 +34,13 @@ struct Lookups {
     listed_families: BTreeMap<String, Vec<Arc<ListedFamily>>>,
     faces_by_character: BTreeMap<char, Option<AcceptedFace>>,
     face_ids: BTreeMap<FaceFile, FaceId>,
+    failed_faces: BTreeSet<FaceFile>,
+    failures: Vec<FontSourceError>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FailureCursor {
+    seen: usize,
 }
 
 impl FontSet {
@@ -64,89 +66,75 @@ impl FontSet {
         }
     }
 
-    pub fn family(&self, name: &str) -> Lookup<Option<Arc<FontFamily>>> {
-        let Lookup {
-            found,
-            mut failures,
-        } = self.chained_families(name);
-        let found = (found.iter()).find_map(|chained| self.load(chained, &mut failures));
-        Lookup { found, failures }
+    #[must_use]
+    pub fn family(&self, name: &str) -> Option<Arc<FontFamily>> {
+        (self.chained_families(name).iter()).find_map(|chained| self.load(chained))
     }
 
-    pub fn fallback(&self, families: &[&str], style: FaceStyle) -> Lookup<Vec<FontInstance>> {
-        let Lookup {
-            found,
-            mut failures,
-        } = self.fallback_chain(families);
-        let found = (found.iter())
-            .find_map(|chained| self.load(chained, &mut failures)?.instance(style))
+    #[must_use]
+    pub fn fallback(&self, families: &[&str], style: FaceStyle) -> Vec<FontInstance> {
+        (self.fallback_chain(families).iter())
+            .find_map(|chained| self.load(chained)?.instance(style))
             .into_iter()
-            .collect();
-        Lookup { found, failures }
+            .collect()
     }
 
+    #[must_use]
     pub fn face_for(
         &self,
         character: char,
         families: &[&str],
         style: FaceStyle,
-    ) -> Lookup<Option<FontInstance>> {
-        let Lookup {
-            found,
-            mut failures,
-        } = self.fallback_chain(families);
-        let listed = (found.iter()).find_map(|chained| {
-            (self.load(chained, &mut failures)?.instance(style))
-                .filter(|instance| instance.maps(character))
+    ) -> Option<FontInstance> {
+        let listed = (self.fallback_chain(families).iter()).find_map(|chained| {
+            (self.load(chained)?.instance(style)).filter(|instance| instance.maps(character))
         });
         if listed.is_some() {
-            return Lookup {
-                found: listed,
-                failures,
-            };
+            return listed;
         }
-        let covering = self.face_covering(character);
-        failures.extend(covering.failures);
-        Lookup {
-            found: covering.found.map(|accepted| accepted.instance(style)),
-            failures,
-        }
+        self.face_covering(character)
+            .map(|accepted| accepted.instance(style))
     }
 
-    pub(crate) fn fallback_chain(&self, families: &[&str]) -> Lookup<Vec<ChainedFamily>> {
-        let mut failures = Vec::new();
-        let mut families_of = |name| {
-            let Lookup {
-                found,
-                failures: failed,
-            } = self.chained_families(name);
-            failures.extend(failed);
-            found
-        };
+    #[must_use]
+    pub const fn failure_cursor(&self) -> FailureCursor {
+        FailureCursor { seen: 0 }
+    }
+
+    pub fn failures_since(&self, cursor: &mut FailureCursor) -> Vec<FontSourceError> {
+        self.with_lookups(|lookups| {
+            let Some(unseen) = lookups.failures.get(cursor.seen..) else {
+                return Vec::new();
+            };
+            cursor.seen = lookups.failures.len();
+            unseen.to_vec()
+        })
+    }
+
+    pub(crate) fn fallback_chain(&self, families: &[&str]) -> Vec<ChainedFamily> {
         let mut requested: Vec<_> = (requested_once(families).into_iter())
-            .flat_map(&mut families_of)
+            .flat_map(|name| self.chained_families(name))
             .collect();
         requested.sort_by_key(|chained| chained.binding().fallback_rank());
         let appended_default = if families.contains(&DEFAULT_FAMILY.name()) {
             Vec::new()
         } else {
-            families_of(DEFAULT_FAMILY.name())
+            self.chained_families(DEFAULT_FAMILY.name())
         };
         let mut listed = BTreeSet::new();
-        let found = (requested.into_iter().chain(appended_default))
+        (requested.into_iter().chain(appended_default))
             .filter(|chained| match chained {
                 ChainedFamily::Registered(_) => true,
                 ChainedFamily::Listed(listed_family) => {
                     listed.insert(listed_family.faces.files.clone())
                 }
             })
-            .collect();
-        Lookup { found, failures }
+            .collect()
     }
 
-    fn chained_families(&self, name: &str) -> Lookup<Vec<ChainedFamily>> {
+    fn chained_families(&self, name: &str) -> Vec<ChainedFamily> {
         if let Some(family) = self.registered.get(name) {
-            return Lookup::found(vec![ChainedFamily::Registered(Arc::clone(family))]);
+            return vec![ChainedFamily::Registered(Arc::clone(family))];
         }
         let chained = |listed: Vec<Arc<ListedFamily>>| {
             listed.into_iter().map(ChainedFamily::Listed).collect()
@@ -154,21 +142,23 @@ impl FontSet {
         if let Some(listed) =
             self.with_lookups(|lookups| lookups.listed_families.get(name).cloned())
         {
-            return Lookup::found(chained(listed));
+            return chained(listed);
         }
-        let Lookup { found, failures } = self.list_system_families(name);
-        let found = self.with_lookups(|lookups| {
-            (lookups.listed_families.entry(name.to_owned()))
-                .or_insert(found)
-                .clone()
-        });
-        Lookup {
-            found: chained(found),
-            failures,
-        }
+        let (found, failures) = self.list_system_families(name);
+        let found =
+            self.with_lookups(
+                |lookups| match lookups.listed_families.entry(name.to_owned()) {
+                    Entry::Occupied(occupied) => occupied.get().clone(),
+                    Entry::Vacant(vacant) => {
+                        lookups.failures.extend(failures);
+                        vacant.insert(found).clone()
+                    }
+                },
+            );
+        chained(found)
     }
 
-    fn list_system_families(&self, name: &str) -> Lookup<Vec<Arc<ListedFamily>>> {
+    fn list_system_families(&self, name: &str) -> (Vec<Arc<ListedFamily>>, Vec<FontSourceError>) {
         let mut failures = Vec::new();
         for source in self.sources.sources() {
             match source.family_faces(name) {
@@ -182,68 +172,55 @@ impl FontSet {
                             })
                         })
                         .collect();
-                    return Lookup { found, failures };
+                    return (found, failures);
                 }
                 Ok(_) => {}
                 Err(cause) => failures.push(unlisted(name, cause)),
             }
         }
-        Lookup {
-            found: Vec::new(),
-            failures,
-        }
+        (Vec::new(), failures)
     }
 
-    fn load(
-        &self,
-        chained: &ChainedFamily,
-        failures: &mut Vec<FontSourceError>,
-    ) -> Option<Arc<FontFamily>> {
+    fn load(&self, chained: &ChainedFamily) -> Option<Arc<FontFamily>> {
         match chained {
             ChainedFamily::Registered(family) => Some(Arc::clone(family)),
-            ChainedFamily::Listed(listed) => (listed.loaded)
-                .get_or_init(|| self.accept_family(listed, failures))
+            ChainedFamily::Listed(listed) => listed
+                .loaded
+                .get_or_init(|| self.accept_family(listed))
                 .clone(),
         }
     }
 
-    fn accept_family(
-        &self,
-        listed: &ListedFamily,
-        failures: &mut Vec<FontSourceError>,
-    ) -> Option<Arc<FontFamily>> {
+    fn accept_family(&self, listed: &ListedFamily) -> Option<Arc<FontFamily>> {
         let ListedFamily { name, faces, .. } = listed;
-        failures.extend((faces.unusable.iter().cloned()).map(|cause| unlisted(name, cause)));
-        let mut accepted = Vec::new();
-        for read in faces.files.iter().filter_map(|file| self.accept(file)) {
-            match read {
-                Ok(face) => accepted.push(face),
-                Err(failure) => failures.push(failure),
-            }
+        if !faces.unusable.is_empty() {
+            let unusable = (faces.unusable.iter().cloned()).map(|cause| unlisted(name, cause));
+            self.with_lookups(|lookups| lookups.failures.extend(unusable));
         }
+        let accepted: Vec<_> = faces
+            .files
+            .iter()
+            .filter_map(|file| self.accept(file))
+            .collect();
         (!accepted.is_empty())
             .then(|| Arc::new(FontFamily::new(accepted, faces.weight, faces.binding)))
     }
 
-    fn face_covering(&self, character: char) -> Lookup<Option<AcceptedFace>> {
+    fn face_covering(&self, character: char) -> Option<AcceptedFace> {
         if let Some(cached) =
             self.with_lookups(|lookups| lookups.faces_by_character.get(&character).cloned())
         {
-            return Lookup::found(cached);
+            return cached;
         }
         let mut failures = Vec::new();
         let mut covering = None;
         for source in self.sources.sources() {
             match source.fallback_faces(character, None) {
                 Ok(files) => {
-                    for read in files.iter().filter_map(|file| self.accept(file)) {
-                        match read {
-                            Ok(face) if face.face.maps(character) => {
-                                covering = Some(face);
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(failure) => failures.push(failure),
+                    for face in files.iter().filter_map(|file| self.accept(file)) {
+                        if face.face.maps(character) {
+                            covering = Some(face);
+                            break;
                         }
                     }
                 }
@@ -255,24 +232,37 @@ impl FontSet {
                 break;
             }
         }
-        let found = self.with_lookups(|lookups| {
-            (lookups.faces_by_character.entry(character))
-                .or_insert(covering)
-                .clone()
-        });
-        Lookup { found, failures }
+        self.with_lookups(
+            |lookups| match lookups.faces_by_character.entry(character) {
+                Entry::Occupied(occupied) => occupied.get().clone(),
+                Entry::Vacant(vacant) => {
+                    lookups.failures.extend(failures);
+                    vacant.insert(covering).clone()
+                }
+            },
+        )
     }
 
-    fn accept(&self, file: &FaceFile) -> Option<Result<AcceptedFace, FontSourceError>> {
-        let face = match self.sources.face(file) {
-            Ok(face) => face?,
-            Err(source) => return Some(Err(FontSourceError::ReadSystemFace { source })),
-        };
-        let id = self.with_lookups(|lookups| {
-            let system = FaceId::system(lookups.face_ids.len());
-            *lookups.face_ids.entry(file.clone()).or_insert(system)
-        });
-        Some(Ok(AcceptedFace { id, face }))
+    fn accept(&self, file: &FaceFile) -> Option<AcceptedFace> {
+        match self.sources.face(file) {
+            Ok(face) => {
+                let id = self.with_lookups(|lookups| {
+                    let system = FaceId::system(lookups.face_ids.len());
+                    *lookups.face_ids.entry(file.clone()).or_insert(system)
+                });
+                Some(AcceptedFace { id, face })
+            }
+            Err(source) => {
+                self.with_lookups(|lookups| {
+                    if lookups.failed_faces.insert(file.clone()) {
+                        lookups
+                            .failures
+                            .push(FontSourceError::ReadSystemFace { source });
+                    }
+                });
+                None
+            }
+        }
     }
 
     fn with_lookups<R>(&self, look_up: impl FnOnce(&mut Lookups) -> R) -> R {
@@ -285,15 +275,6 @@ impl ChainedFamily {
         match self {
             Self::Registered(family) => family.binding(),
             Self::Listed(listed) => listed.faces.binding,
-        }
-    }
-}
-
-impl<T> Lookup<T> {
-    fn found(found: T) -> Self {
-        Self {
-            found,
-            failures: Vec::new(),
         }
     }
 }

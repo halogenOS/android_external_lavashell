@@ -5,16 +5,19 @@ use lavashell_draw_text::Paragraph;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub(crate) struct TextCache {
-    paragraphs: HashMap<ParagraphKey, CachedParagraph, FastHashBuilder>,
+    paragraphs: HashMap<ParagraphKey, CachedEntry, FastHashBuilder>,
 }
 
-struct CachedParagraph {
-    paragraph: Option<Arc<Paragraph>>,
-    used: bool,
+enum CachedEntry {
+    Active {
+        paragraph: Option<Arc<Paragraph>>,
+        used: bool,
+    },
+    Retained(Weak<Paragraph>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,14 +87,30 @@ impl Hash for dyn ParagraphLookup + '_ {
 }
 
 impl TextCache {
-    pub fn start_frame(&mut self) {
-        self.paragraphs.retain(|_, cached| {
-            let used = std::mem::take(&mut cached.used);
-            used || cached
-                .paragraph
-                .as_ref()
-                .is_some_and(|paragraph| Arc::strong_count(paragraph) > 1)
+    pub fn start_frame(&mut self) -> bool {
+        let before = self.paragraphs.len();
+        self.paragraphs.retain(|_, cached| match cached {
+            CachedEntry::Active { paragraph, used } => {
+                if std::mem::take(used) {
+                    return true;
+                }
+                let Some(weak) = paragraph.take().map(|paragraph| Arc::downgrade(&paragraph))
+                else {
+                    return false;
+                };
+                let alive = weak.strong_count() > 0;
+                if alive {
+                    *cached = CachedEntry::Retained(weak);
+                }
+                alive
+            }
+            CachedEntry::Retained(weak) => weak.strong_count() > 0,
         });
+        self.paragraphs.len() < before
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paragraphs.is_empty()
     }
 
     pub fn paragraph(
@@ -99,16 +118,30 @@ impl TextCache {
         text: &str,
         style: &TextStyle<Dp>,
         width: Dp,
-        lay_out: impl FnOnce() -> Option<Paragraph>,
+        lay_out: impl FnOnce() -> Option<Arc<Paragraph>>,
     ) -> Option<Arc<Paragraph>> {
         let parts = ParagraphKeyRef::new(text, style, width);
         let lookup: &dyn ParagraphLookup = &parts;
         if let Some(cached) = self.paragraphs.get_mut(lookup) {
-            cached.used = true;
-            return cached.paragraph.clone();
+            match cached {
+                CachedEntry::Active { paragraph, used } => {
+                    *used = true;
+                    return paragraph.clone();
+                }
+                CachedEntry::Retained(weak) => {
+                    if let Some(paragraph) = weak.upgrade() {
+                        *cached = CachedEntry::Active {
+                            paragraph: Some(Arc::clone(&paragraph)),
+                            used: true,
+                        };
+                        return Some(paragraph);
+                    }
+                    drop(self.paragraphs.remove(lookup));
+                }
+            }
         }
-        let paragraph = lay_out().map(Arc::new);
-        let inserted = CachedParagraph {
+        let paragraph = lay_out();
+        let inserted = CachedEntry::Active {
             paragraph: paragraph.clone(),
             used: true,
         };

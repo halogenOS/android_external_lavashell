@@ -3,7 +3,7 @@ use crate::test_error::TestError;
 use lavashell_core::prelude::*;
 use std::ffi::OsString;
 
-const TEST_FONT: &str = "LAVASHELL_TEST_FONT";
+pub const TEST_FONT: &str = "LAVASHELL_TEST_FONT";
 const STATIC_TEST_FONTS: &str = "LAVASHELL_TEST_STATIC_FONTS";
 pub const PROBE_FAMILY: &str = "probe";
 const PROBE_SIZE: Sp = Sp::new(13.0);

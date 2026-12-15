@@ -26,6 +26,8 @@ pub enum FaceData {
     Memory(FaceBytes),
 }
 
+pub(crate) type SharedBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct FaceBytes(Arc<[u8]>);
 
@@ -97,9 +99,8 @@ impl FaceBytes {
         Self(bytes.into())
     }
 
-    fn blob(&self) -> Blob {
-        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Arc::clone(&self.0));
-        Blob::from(shared)
+    pub(crate) fn shared(&self) -> SharedBytes {
+        Arc::new(Arc::clone(&self.0))
     }
 }
 
@@ -135,20 +136,23 @@ impl fmt::Debug for FaceBytes {
 
 impl FontFace {
     pub fn new(data: impl Into<Arc<[u8]>>, index: u32) -> Result<Self, FontError> {
-        Self::decode(FaceBytes::new(data).blob(), index, None, &[], None)
+        let sfnt = decompress_to_sfnt(Arc::new(data.into()))
+            .map_err(|format| FontError::DecompressWebFont { format })?;
+        Self::decode_sfnt(Blob::from(sfnt), index, None, &[], None)
     }
 
-    pub(crate) fn read(file: &FaceFile) -> Result<Self, FontError> {
-        let data = match &file.data {
-            FaceData::File(path) => {
-                (std::fs::read(path).map(Blob::from)).map_err(|source| FontError::ReadFaceFile {
-                    file: file.clone(),
-                    source,
-                })?
-            }
-            FaceData::Memory(bytes) => bytes.blob(),
-        };
-        Self::decode(
+    pub(crate) fn decompress_file(
+        file: &FaceFile,
+        data: SharedBytes,
+    ) -> Result<SharedBytes, FontError> {
+        decompress_to_sfnt(data).map_err(|format| FontError::DecodeFaceFile {
+            file: file.clone(),
+            source: Box::new(FontError::DecompressWebFont { format }),
+        })
+    }
+
+    pub(crate) fn decode_sfnt_file(file: &FaceFile, data: Blob) -> Result<Self, FontError> {
+        Self::decode_sfnt(
             data,
             file.index,
             file.named_instance,
@@ -161,15 +165,13 @@ impl FontFace {
         })
     }
 
-    fn decode(
+    fn decode_sfnt(
         data: Blob,
         index: u32,
         named_instance: Option<u32>,
         file_settings: &[AxisSetting],
         file_slope: Option<Slope>,
     ) -> Result<Self, FontError> {
-        let data =
-            decompress_to_sfnt(data).map_err(|format| FontError::DecompressWebFont { format })?;
         let font = Font::new(data, index).ok_or(FontError::DecodeFace { index })?;
         let named = (named_instance.and_then(|instance| font.named_instances().get(instance)))
             .map(|instance| instance.variations().map(setting_of).collect::<Vec<_>>());
@@ -253,6 +255,18 @@ impl FontInstance {
     pub fn maps(&self, character: char) -> bool {
         self.face.maps(character)
     }
+}
+
+pub(crate) fn read_file_bytes(file: &FaceFile, path: &Path) -> Result<SharedBytes, FontError> {
+    std::fs::read(path)
+        .map(|bytes| {
+            let shared: SharedBytes = Arc::new(bytes);
+            shared
+        })
+        .map_err(|source| FontError::ReadFaceFile {
+            file: file.clone(),
+            source: Arc::new(source),
+        })
 }
 
 fn traits_of(font: &Font, settings: &[AxisSetting], file_slope: Option<Slope>) -> FaceTraits {

@@ -4,7 +4,7 @@ use crate::error::TextError;
 use crate::shaping::features_of;
 use harfrust::Feature;
 use lavashell_draw::{DrawError, PixelRect};
-use lavashell_draw_fonts::{FontInstance, FontSet, FontSourceError};
+use lavashell_draw_fonts::{FontInstance, FontSet};
 use skrifa::Font;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -76,17 +76,12 @@ impl ChosenFace {
 }
 
 impl<'a> StyleFaces<'a> {
-    fn new(
-        fonts: &FontSet,
-        attributes: &'a TextAttributes,
-        failures: &mut Vec<FontSourceError>,
-    ) -> Self {
+    fn new(fonts: &FontSet, attributes: &'a TextAttributes) -> Self {
         let fallback = fonts.fallback(&families(attributes), attributes.style);
-        failures.extend(fallback.failures);
         Self {
             attributes,
             features: features_of(attributes),
-            faces: fallback.found.into_iter().map(ChosenFace::new).collect(),
+            faces: fallback.into_iter().map(ChosenFace::new).collect(),
         }
     }
 
@@ -94,7 +89,6 @@ impl<'a> StyleFaces<'a> {
         &mut self,
         fonts: &FontSet,
         character: Option<char>,
-        failures: &mut Vec<FontSourceError>,
     ) -> Result<usize, TextError> {
         let Some(character) = character else {
             return self.first_face();
@@ -102,9 +96,7 @@ impl<'a> StyleFaces<'a> {
         if let Some(mapping) = (self.faces.iter()).position(|face| face.instance.maps(character)) {
             return Ok(mapping);
         }
-        let covering = fonts.face_for(character, &families(self.attributes), self.attributes.style);
-        failures.extend(covering.failures);
-        match covering.found {
+        match fonts.face_for(character, &families(self.attributes), self.attributes.style) {
             Some(instance) => {
                 self.faces.push(ChosenFace::new(instance));
                 Ok(self.faces.len() - 1)
@@ -158,15 +150,11 @@ pub(crate) struct StyleTable<'a> {
 impl<'a> StyleTable<'a> {
     pub const BASE: StyleIndex = StyleIndex(0);
 
-    pub fn new(
-        fonts: &FontSet,
-        text: &'a AttributedText<'a>,
-        failures: &mut Vec<FontSourceError>,
-    ) -> Self {
+    pub fn new(fonts: &FontSet, text: &'a AttributedText<'a>) -> Self {
         Self {
             text,
             styles: (text.styles())
-                .map(|attributes| StyleFaces::new(fonts, attributes, failures))
+                .map(|attributes| StyleFaces::new(fonts, attributes))
                 .collect(),
         }
     }
@@ -188,10 +176,9 @@ impl<'a> StyleTable<'a> {
         fonts: &FontSet,
         style: StyleIndex,
         character: Option<char>,
-        failures: &mut Vec<FontSourceError>,
     ) -> Result<FaceKey, TextError> {
         let StyleIndex(index) = style;
-        let face = self.styles[index].face_mapping(fonts, character, failures)?;
+        let face = self.styles[index].face_mapping(fonts, character)?;
         Ok(FaceKey { style, face })
     }
 
