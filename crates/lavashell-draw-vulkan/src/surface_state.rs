@@ -3,6 +3,7 @@ use crate::error::{BackendStep, VulkanDrawError};
 use crate::frame_slots::FrameSlots;
 use crate::glyph_pages::SurfaceGlyphs;
 use crate::instance_buffer::{DeviceInstanceSpace, device_instance_space};
+use crate::output_encode::sampled_working;
 use crate::pipelines::{Pipelines, RenderPasses, TargetFormat};
 use crate::sampled_state::SAMPLED;
 use crate::steps::Step;
@@ -10,8 +11,8 @@ use crate::uploaded_images::UploadedImage;
 use ash::vk;
 use lavashell_draw_gpu::{HeldImages, PathTileCache, WorkingTargetSource, WorkingTargets};
 use lavashell_vulkan::{
-    ColorFormat, Device, DeviceQueue, Framebuffer, Image, ImageDescription, ImageView, Recording,
-    RenderPass, ResidentImage,
+    ColorFormat, DescriptorSet, Device, DeviceQueue, Framebuffer, Image, ImageDescription,
+    ImageView, Recording, RenderPass, ResidentImage,
 };
 use std::sync::Arc;
 
@@ -21,6 +22,22 @@ pub(crate) enum ResidentRootSpace {
     Empty,
     Rec2020,
     DirectTarget(TargetFormat),
+}
+
+pub(crate) struct WorkingRoot {
+    target: ResidentTarget,
+    encode_set: Arc<DescriptorSet>,
+}
+
+pub(crate) enum ResidentRoot {
+    Empty,
+    Rec2020(WorkingRoot),
+    DirectTarget(TargetFormat),
+}
+
+pub(crate) enum RootCommit {
+    KeepRec2020,
+    Replace(ResidentRoot),
 }
 
 pub(crate) struct TargetImage {
@@ -34,10 +51,14 @@ pub(crate) struct ScratchTarget {
     framebuffer: Arc<Framebuffer>,
 }
 
+struct ActiveWorking {
+    format: TargetFormat,
+    targets: WorkingTargets<ResidentTarget, ScratchTarget>,
+}
+
 pub(crate) struct SurfaceImages {
     extent: vk::Extent2D,
-    working: WorkingTargets<ResidentTarget, ScratchTarget>,
-    srgb_working: Option<(TargetFormat, WorkingTargets<ResidentTarget, ScratchTarget>)>,
+    working: Option<ActiveWorking>,
     glyphs: SurfaceGlyphs,
     held: HeldImages<UploadedImage>,
 }
@@ -55,8 +76,7 @@ struct SurfaceTargetSource<'surface> {
 }
 
 pub(crate) struct SurfaceState {
-    pub(crate) root: ResidentTarget,
-    pub(crate) resident: ResidentRootSpace,
+    pub(crate) root: ResidentRoot,
     pub(crate) images: SurfaceImages,
     pub(crate) slots: FrameSlots,
     pub(crate) space: DeviceInstanceSpace,
@@ -136,6 +156,19 @@ impl TargetImage {
 }
 
 impl ResidentTarget {
+    fn working(
+        device: &Arc<Device>,
+        pipelines: &Pipelines,
+        extent: vk::Extent2D,
+    ) -> Result<Self, VulkanDrawError> {
+        Self::new(
+            device,
+            &pipelines.shapes().working,
+            TargetFormat::Rgba16F.color_format(),
+            extent,
+        )
+    }
+
     pub(crate) fn new(
         device: &Arc<Device>,
         passes: &RenderPasses,
@@ -179,20 +212,51 @@ impl ResidentTarget {
     }
 }
 
-impl SurfaceState {
+impl WorkingRoot {
     pub(crate) fn new(
         device: &Arc<Device>,
         pipelines: &Pipelines,
         extent: vk::Extent2D,
     ) -> Result<Self, VulkanDrawError> {
+        let target = ResidentTarget::working(device, pipelines, extent)?;
+        let encode_set = sampled_working(pipelines, target.target())?;
+        Ok(Self { target, encode_set })
+    }
+
+    pub(crate) const fn resident(&self) -> &ResidentImage {
+        self.target.resident()
+    }
+
+    pub(crate) const fn target(&self) -> &TargetImage {
+        self.target.target()
+    }
+
+    pub(crate) const fn encode_set(&self) -> &Arc<DescriptorSet> {
+        &self.encode_set
+    }
+}
+
+impl ResidentRoot {
+    pub(crate) const fn space(&self) -> ResidentRootSpace {
+        match self {
+            Self::Empty => ResidentRootSpace::Empty,
+            Self::Rec2020(_) => ResidentRootSpace::Rec2020,
+            Self::DirectTarget(format) => ResidentRootSpace::DirectTarget(*format),
+        }
+    }
+
+    pub(crate) fn apply(&mut self, commit: RootCommit) {
+        match commit {
+            RootCommit::KeepRec2020 => {}
+            RootCommit::Replace(next) => *self = next,
+        }
+    }
+}
+
+impl SurfaceState {
+    pub(crate) fn new(device: &Arc<Device>, extent: vk::Extent2D) -> Result<Self, VulkanDrawError> {
         Ok(Self {
-            root: ResidentTarget::new(
-                device,
-                &pipelines.shapes().working,
-                TargetFormat::Rgba16F.color_format(),
-                extent,
-            )?,
-            resident: ResidentRootSpace::Empty,
+            root: ResidentRoot::Empty,
             images: SurfaceImages::new(device, extent)?,
             slots: FrameSlots::default(),
             space: device_instance_space(),
@@ -271,11 +335,14 @@ impl SurfaceImages {
     pub(crate) fn new(device: &Arc<Device>, extent: vk::Extent2D) -> Result<Self, VulkanDrawError> {
         Ok(Self {
             extent,
-            working: WorkingTargets::new([extent.width, extent.height]),
-            srgb_working: None,
+            working: None,
             glyphs: SurfaceGlyphs::new(device)?,
             held: HeldImages::default(),
         })
+    }
+
+    pub(crate) const fn extent(&self) -> vk::Extent2D {
+        self.extent
     }
 
     pub(crate) fn prepare(
@@ -292,19 +359,16 @@ impl SurfaceImages {
             extent: self.extent,
             format,
         };
-        let working = match format {
-            TargetFormat::Rgba16F => &mut self.working,
-            TargetFormat::Rgba8Srgb | TargetFormat::Bgra8Srgb => match &mut self.srgb_working {
-                Some((held, working)) if *held == format => working,
-                slot => {
-                    &mut slot
-                        .insert((
-                            format,
-                            WorkingTargets::new([self.extent.width, self.extent.height]),
-                        ))
-                        .1
-                }
-            },
+        let working = match &mut self.working {
+            Some(active) if active.format == format => &mut active.targets,
+            slot => {
+                &mut slot
+                    .insert(ActiveWorking {
+                        format,
+                        targets: WorkingTargets::new([self.extent.width, self.extent.height]),
+                    })
+                    .targets
+            }
         };
         working.prepare(&source, offscreen_targets, steps)
     }
@@ -314,23 +378,18 @@ impl SurfaceImages {
         recording: &mut Recording,
         queue: &DeviceQueue,
     ) -> Result<(), VulkanDrawError> {
-        let mut track_working =
-            |working: &WorkingTargets<ResidentTarget, ScratchTarget>| -> Result<(), VulkanDrawError> {
-                let targets = (working.offscreen().iter())
-                    .chain(working.fade_views())
-                    .chain(working.copy())
-                    .map(ResidentTarget::resident);
-                let scratch =
-                    (working.scratch().into_iter().flatten()).map(|target| &target.resident);
-                for resident in targets.chain(scratch) {
-                    (recording.track_resident(queue, resident))
-                        .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
-                }
-                Ok(())
-            };
-        track_working(&self.working)?;
-        if let Some((_, srgb)) = &self.srgb_working {
-            track_working(srgb)?;
+        let Some(active) = &self.working else {
+            return Ok(());
+        };
+        let working = &active.targets;
+        let targets = (working.offscreen().iter())
+            .chain(working.fade_views())
+            .chain(working.copy())
+            .map(ResidentTarget::resident);
+        let scratch = (working.scratch().into_iter().flatten()).map(|target| &target.resident);
+        for resident in targets.chain(scratch) {
+            (recording.track_resident(queue, resident))
+                .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
         }
         Ok(())
     }
@@ -339,14 +398,10 @@ impl SurfaceImages {
         &self,
         format: TargetFormat,
     ) -> Option<&WorkingTargets<ResidentTarget, ScratchTarget>> {
-        match format {
-            TargetFormat::Rgba16F => Some(&self.working),
-            TargetFormat::Rgba8Srgb | TargetFormat::Bgra8Srgb => self
-                .srgb_working
-                .as_ref()
-                .filter(|(held, _)| *held == format)
-                .map(|(_, working)| working),
-        }
+        self.working
+            .as_ref()
+            .filter(|active| active.format == format)
+            .map(|active| &active.targets)
     }
 
     pub(crate) fn offscreen_for(&self, format: TargetFormat) -> impl Iterator<Item = &TargetImage> {
@@ -389,3 +444,6 @@ impl SurfaceImages {
         &mut self.held
     }
 }
+
+#[cfg(test)]
+mod tests;

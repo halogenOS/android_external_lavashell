@@ -3,8 +3,8 @@ use crate::BACKEND_NAME;
 use crate::blank_texture::BlankTexture;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::frame_path::{
-    FramePath, RootPromotion, fall_back_unbuilt_specialized, frame_pipelines, prepare_frame_path,
-    record_root_start,
+    ActivePath, FramePath, RootPromotion, fall_back_unbuilt_specialized, frame_pipelines,
+    prepare_frame_path, record_root_start,
 };
 use crate::frame_root::FrameRoot;
 use crate::frame_slots::{
@@ -21,7 +21,7 @@ use crate::shader_routing::{ShaderRouting, SubmittedFrame};
 use crate::shadow_masks::{frame_atlas_pages, record_shadow_masks, shadow_mask_pipelines};
 use crate::staged_uploads::{SpaceWrites, StagedUploads};
 use crate::steps::FrameData;
-use crate::surface_state::{ResidentRootSpace, ResidentTarget, SurfaceImages};
+use crate::surface_state::{ResidentRoot, RootCommit, SurfaceImages, WorkingRoot};
 use crate::uploaded_images::{FrameImages, UploadedImages};
 use lavashell_actor::Outlet;
 use lavashell_draw::{
@@ -59,8 +59,7 @@ pub(crate) struct DrawResources {
 }
 
 pub(crate) struct SurfaceFrame<'surface> {
-    pub(crate) root: &'surface ResidentTarget,
-    pub(crate) resident: &'surface mut ResidentRootSpace,
+    pub(crate) root: &'surface mut ResidentRoot,
     pub(crate) images: &'surface mut SurfaceImages,
     pub(crate) slots: &'surface mut FrameSlots,
     pub(crate) space: &'surface mut DeviceInstanceSpace,
@@ -76,7 +75,7 @@ struct RecordingInputs<'frame> {
     timer: Option<FrameTimer>,
     staged: &'frame StagedUploads,
     images: &'frame FrameImages,
-    path: FramePath,
+    path: &'frame ActivePath<'frame>,
     promotion: RootPromotion,
 }
 
@@ -114,6 +113,18 @@ impl SurfaceFrame<'_> {
             space: self.space,
             path_tiles: self.path_tiles,
         })
+    }
+
+    fn commit_frame(
+        &mut self,
+        root_commit: RootCommit,
+        images: &FrameImages,
+        progress: FramesInFlight,
+    ) {
+        self.root.apply(root_commit);
+        self.images.glyphs_mut().commit_frame();
+        (self.images.held_mut()).commit_frame(images.images(), progress);
+        self.space.commit_frame();
     }
 }
 
@@ -214,36 +225,16 @@ impl DrawResources {
             return Err(DrawError::TargetBusy);
         }
         let progress = surface.slots.progress()?;
-        let resident = *surface.resident;
-        let packed_surface = surface.start_packing(&self.device, progress)?;
-        let inputs = root.inputs();
-        let (path, promotion) = prepare_frame_path(
-            &mut self.frame,
-            plan,
-            &root,
-            resident,
-            &self.pipelines,
-            packed_surface.atlas,
-        )?;
-        let target_format = path.target_format();
-        let shading = FrameShading {
-            dual_source: self.pipelines.shapes().dual_source,
-            programs: &self.pipelines,
-            routing: self.routing.pieces(target_format),
-        };
-        (self.frame)
-            .pack_in_space(
-                plan,
-                shading,
-                inputs,
-                packed_surface,
-                progress,
-                path.working_space(),
-            )
-            .map_err(VulkanDrawError::from)?;
+        let (path, promotion) = self.pack_frame(plan, surface, &root, progress)?;
         let externals = bound_externals(root.external.bindings(), &self.frame.external_uses)?;
         let mut submission =
             self.prepare_submission(plan, surface, &root, queue, (path, promotion), depth)?;
+        let active_path = path.activate(
+            surface.root,
+            &self.device,
+            &self.pipelines,
+            surface.images.extent(),
+        )?;
         let uploaded_bytes = self.frame.uploaded_bytes() + submission.images.level_staged_bytes();
         let drawn =
             FrameId::numbered((self.frame_ids.next_id()).map_err(VulkanDrawError::NumberFrame)?);
@@ -263,20 +254,18 @@ impl DrawResources {
             timer,
             staged: &submission.staged,
             images: &submission.images,
-            path,
+            path: &active_path,
             promotion,
         };
-        let frame = self.record(plan, surface, &mut root, queue, inputs)?;
+        let frame = self.record(plan, surface.images, &mut root, queue, inputs)?;
+        let root_commit = active_path.into_commit(root.target.keeps_its_pixels());
         let submitting = Instant::now();
         let submitted = root.submit(queue, frame.recorded)?;
         let submission_id = submitted.id();
         let frame_interval = (self.last_submitted.replace(submitting))
             .map(|prev| submitting.saturating_duration_since(prev));
-        *surface.resident = path.next_resident(root.target.keeps_its_pixels());
-        surface.images.glyphs_mut().commit_frame();
         self.images.publish(&submission.images);
-        (surface.images.held_mut()).commit_frame(submission.images.images(), progress);
-        surface.space.commit_frame();
+        surface.commit_frame(root_commit, &submission.images, progress);
         let submitted_at = ThreadCpuStamp::now();
         surface.slots.submitted(submitted, submission.slot);
         self.note_submitted_frame(
@@ -308,6 +297,42 @@ impl DrawResources {
 
     pub(crate) const fn has_timestamps(&self) -> bool {
         self.pass_clock.is_ok()
+    }
+
+    fn pack_frame(
+        &mut self,
+        plan: &ExecutionPlan,
+        surface: &mut SurfaceFrame<'_>,
+        root: &FrameRoot<'_>,
+        progress: FramesInFlight,
+    ) -> Result<(FramePath, RootPromotion), DrawError> {
+        let resident = surface.root.space();
+        let packed_surface = surface.start_packing(&self.device, progress)?;
+        let inputs = root.inputs();
+        let (path, promotion) = prepare_frame_path(
+            &mut self.frame,
+            plan,
+            root,
+            resident,
+            &self.pipelines,
+            packed_surface.atlas,
+        )?;
+        let shading = FrameShading {
+            dual_source: self.pipelines.shapes().dual_source,
+            programs: &self.pipelines,
+            routing: self.routing.pieces(path.target_format()),
+        };
+        (self.frame)
+            .pack_in_space(
+                plan,
+                shading,
+                inputs,
+                packed_surface,
+                progress,
+                path.working_space(),
+            )
+            .map_err(VulkanDrawError::from)?;
+        Ok((path, promotion))
     }
 
     fn frame_timer(
@@ -429,7 +454,7 @@ impl DrawResources {
     fn record(
         &self,
         plan: &ExecutionPlan,
-        surface: &mut SurfaceFrame<'_>,
+        surface_images: &mut SurfaceImages,
         root: &mut FrameRoot<'_>,
         queue: &DeviceQueue,
         inputs: RecordingInputs<'_>,
@@ -446,7 +471,14 @@ impl DrawResources {
         } = inputs;
         let record = VulkanDrawError::at(BackendStep::RecordFrame);
         let mut recording = commands.record().map_err(&record)?;
-        self.track_resources(&mut recording, queue, surface, root, externals, images)?;
+        self.track_resources(
+            &mut recording,
+            queue,
+            (surface_images, path.working_root()),
+            root,
+            externals,
+            images,
+        )?;
         staged.record(&mut recording)?;
         if let Some(frame_timer) = &timer {
             (recording.reset_timer(&frame_timer.timer))
@@ -460,7 +492,7 @@ impl DrawResources {
         let (mask_passes, mask_draws) = record_shadow_masks(
             &mut recording,
             &self.pipelines,
-            surface.images.glyphs_mut(),
+            surface_images.glyphs_mut(),
             &self.frame.shadow_mask_renders,
         )?;
         let (extra_passes, extra_draws) = record_root_start(
@@ -468,16 +500,16 @@ impl DrawResources {
             &mut recording,
             &self.pipelines,
             root,
-            surface,
-            (promotion, &extent.pixel_range()),
+            surface_images,
+            (path, promotion, &extent.pixel_range()),
         )?;
         let target_format = path.target_format();
-        let working = path.working_images(&self.pipelines, root, surface)?;
+        let working = path.working_images(&self.pipelines, root, surface_images)?;
         let recorder = Recorder {
             recording: &mut recording,
             pipelines: &self.pipelines,
             bindings,
-            images: &*surface.images,
+            images: &*surface_images,
             uploaded: images,
             externals,
             target_format,
@@ -508,7 +540,7 @@ impl DrawResources {
         let recorder = walker.recorder();
         let (step_passes, step_draws) = (recorder.passes, recorder.draws);
         let (end_passes, end_draws) =
-            path.finish_output(&mut recording, &self.pipelines, root, surface, plan)?;
+            path.finish_output(&mut recording, &self.pipelines, root, plan)?;
         if let Some(frame_timer) = &timer
             && let Some(span) = frame_timer.whole_frame_span
         {
@@ -528,16 +560,18 @@ impl DrawResources {
         &self,
         recording: &mut Recording,
         queue: &DeviceQueue,
-        surface: &SurfaceFrame<'_>,
+        (surface_images, working_root): (&SurfaceImages, Option<&WorkingRoot>),
         root: &FrameRoot<'_>,
         externals: &FrameExternals,
         images: &FrameImages,
     ) -> Result<(), DrawError> {
         let record = VulkanDrawError::at(BackendStep::RecordFrame);
-        (recording.track_resident(queue, surface.root.resident())).map_err(&record)?;
+        if let Some(working_root) = working_root {
+            (recording.track_resident(queue, working_root.resident())).map_err(&record)?;
+        }
         root.track(recording).map_err(&record)?;
-        surface.images.track(recording, queue)?;
-        (surface.images.glyphs()).track_pages(recording, queue, frame_atlas_pages(&self.frame))?;
+        surface_images.track(recording, queue)?;
+        (surface_images.glyphs()).track_pages(recording, queue, frame_atlas_pages(&self.frame))?;
         images.track(recording, queue)?;
         for bound in externals.values() {
             (recording.track_resident(queue, bound.image()))

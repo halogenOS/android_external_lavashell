@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::draw::SurfaceFrame;
 use crate::error::VulkanDrawError;
 use crate::frame_root::FrameRoot;
 use crate::output_encode::OutputImage;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
 use crate::recorder::{DirectRenderTarget, DrawTarget};
 use crate::steps::{DrawRun, FrameData, Shading, Step};
-use crate::surface_state::ResidentRootSpace;
+use crate::surface_state::{
+    ResidentRoot, ResidentRootSpace, RootCommit, SurfaceImages, WorkingRoot,
+};
 use ash::vk;
 use lavashell_draw::{
     DrawError, ExecutionPlan, GlyphAtlas, GlyphMaskKind, PassKind, PixelRange, PrimitiveOp,
@@ -14,13 +15,33 @@ use lavashell_draw::{
 };
 use lavashell_draw_gpu::{BlurJob, PassClear, RootStart, WorkingImages, WorkingSpace};
 use lavashell_draw_shaders::{Coverage, DualSource, MenuGroup, ShaderGroup};
-use lavashell_vulkan::{Recording, RenderTarget};
+use lavashell_vulkan::{Device, Recording, RenderTarget};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FramePath {
     DirectSrgb(TargetFormat),
     WorkingRec2020,
+}
+
+pub(crate) enum ActiveRoot<'root> {
+    Existing(&'root WorkingRoot),
+    Created(WorkingRoot),
+}
+
+impl ActiveRoot<'_> {
+    const fn root(&self) -> &WorkingRoot {
+        match self {
+            Self::Existing(root) => root,
+            Self::Created(root) => root,
+        }
+    }
+}
+
+pub(crate) enum ActivePath<'root> {
+    DirectSrgb(TargetFormat),
+    WorkingRec2020(ActiveRoot<'root>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,64 +69,104 @@ impl FramePath {
         matches!(self, Self::WorkingRec2020)
     }
 
-    pub(crate) const fn next_resident(self, keeps_target_pixels: bool) -> ResidentRootSpace {
+    pub(crate) fn activate<'root>(
+        self,
+        resident: &'root ResidentRoot,
+        device: &Arc<Device>,
+        pipelines: &Pipelines,
+        extent: vk::Extent2D,
+    ) -> Result<ActivePath<'root>, VulkanDrawError> {
         match self {
-            Self::DirectSrgb(format) => {
-                if keeps_target_pixels {
-                    ResidentRootSpace::DirectTarget(format)
-                } else {
-                    ResidentRootSpace::Empty
-                }
+            Self::DirectSrgb(format) => Ok(ActivePath::DirectSrgb(format)),
+            Self::WorkingRec2020 => {
+                let working_root = match resident {
+                    ResidentRoot::Rec2020(existing) => ActiveRoot::Existing(existing),
+                    ResidentRoot::Empty | ResidentRoot::DirectTarget(_) => {
+                        ActiveRoot::Created(WorkingRoot::new(device, pipelines, extent)?)
+                    }
+                };
+                Ok(ActivePath::WorkingRec2020(working_root))
             }
-            Self::WorkingRec2020 => ResidentRootSpace::Rec2020,
+        }
+    }
+}
+
+impl ActivePath<'_> {
+    pub(crate) const fn frame_path(&self) -> FramePath {
+        match self {
+            Self::DirectSrgb(format) => FramePath::DirectSrgb(*format),
+            Self::WorkingRec2020(_) => FramePath::WorkingRec2020,
+        }
+    }
+
+    pub(crate) const fn target_format(&self) -> TargetFormat {
+        self.frame_path().target_format()
+    }
+
+    pub(crate) const fn working_root(&self) -> Option<&WorkingRoot> {
+        match self {
+            Self::DirectSrgb(_) => None,
+            Self::WorkingRec2020(active) => Some(active.root()),
+        }
+    }
+
+    pub(crate) fn into_commit(self, keeps_target_pixels: bool) -> RootCommit {
+        match self {
+            Self::DirectSrgb(format) => RootCommit::Replace(if keeps_target_pixels {
+                ResidentRoot::DirectTarget(format)
+            } else {
+                ResidentRoot::Empty
+            }),
+            Self::WorkingRec2020(ActiveRoot::Existing(_)) => RootCommit::KeepRec2020,
+            Self::WorkingRec2020(ActiveRoot::Created(root)) => {
+                RootCommit::Replace(ResidentRoot::Rec2020(root))
+            }
         }
     }
 
     pub(crate) fn working_images<'frame>(
-        self,
+        &'frame self,
         pipelines: &Pipelines,
         root: &'frame mut FrameRoot<'_>,
-        surface: &'frame SurfaceFrame<'_>,
+        images: &'frame SurfaceImages,
     ) -> Result<WorkingImages<DrawTarget<'frame>>, VulkanDrawError> {
         let format = self.target_format();
         let root_target = match self {
             Self::DirectSrgb(format) => {
                 let framebuffers =
                     root.encoded
-                        .direct_framebuffers(pipelines, root.target, format)?;
+                        .direct_framebuffers(pipelines, root.target, *format)?;
                 DrawTarget::Direct(DirectRenderTarget {
                     target: root.target,
                     framebuffers,
                 })
             }
-            Self::WorkingRec2020 => DrawTarget::Image(surface.root.target()),
+            Self::WorkingRec2020(active) => DrawTarget::Image(active.root().target()),
         };
         let targets = std::iter::once(root_target)
-            .chain(surface.images.offscreen_for(format).map(DrawTarget::Image))
+            .chain(images.offscreen_for(format).map(DrawTarget::Image))
             .collect();
         Ok(WorkingImages {
             targets,
-            fade_views: surface
-                .images
+            fade_views: images
                 .fade_views_for(format)
                 .map(DrawTarget::Image)
                 .collect(),
-            destination_copy: surface.images.copy_for(format).map(DrawTarget::Image),
+            destination_copy: images.copy_for(format).map(DrawTarget::Image),
         })
     }
 
     pub(crate) fn finish_output(
-        self,
+        &self,
         recording: &mut Recording,
         pipelines: &Pipelines,
         root: &mut FrameRoot<'_>,
-        surface: &SurfaceFrame<'_>,
         plan: &ExecutionPlan,
     ) -> Result<(usize, usize), DrawError> {
         match self {
             Self::DirectSrgb(_) => Ok((0, 0)),
-            Self::WorkingRec2020 => {
-                let encoded = root.encode(recording, pipelines, surface.root, plan)?;
+            Self::WorkingRec2020(active) => {
+                let encoded = root.encode(recording, pipelines, active.root(), plan)?;
                 Ok(if encoded.is_some() { (1, 1) } else { (0, 0) })
             }
         }
@@ -150,17 +211,19 @@ pub(crate) fn record_root_start(
     recording: &mut Recording,
     pipelines: &Pipelines,
     root: &mut FrameRoot<'_>,
-    surface: &SurfaceFrame<'_>,
-    (promotion, whole_range): (RootPromotion, &PixelRange),
+    images: &SurfaceImages,
+    (active_path, promotion, whole_range): (&ActivePath<'_>, RootPromotion, &PixelRange),
 ) -> Result<(usize, usize), DrawError> {
+    let Some(working_root) = active_path.working_root() else {
+        return Ok((0, 0));
+    };
     let (mut extra_passes, mut extra_draws) =
-        promotion.record(recording, pipelines, root, surface, whole_range)?;
+        promotion.record(recording, pipelines, root, working_root, whole_range)?;
     if let Some((target_slot, clear)) = frame.clear_over_host_pixels() {
         let decode_target = if target_slot == 0 {
-            surface.root.target()
+            working_root.target()
         } else {
-            surface
-                .images
+            images
                 .offscreen_for(TargetFormat::Rgba16F)
                 .nth(target_slot - 1)
                 .ok_or(VulkanDrawError::MissingOffscreenTarget { slot: target_slot })?
@@ -182,7 +245,7 @@ impl RootPromotion {
         recording: &mut Recording,
         pipelines: &Pipelines,
         root: &mut FrameRoot<'_>,
-        surface: &SurfaceFrame<'_>,
+        working_root: &WorkingRoot,
         whole_range: &PixelRange,
     ) -> Result<(usize, usize), DrawError> {
         match self {
@@ -192,7 +255,7 @@ impl RootPromotion {
                     color: [0.0; 4],
                     range: whole_range.clone(),
                 };
-                root.decode(recording, pipelines, surface.root.target(), &clear)
+                root.decode(recording, pipelines, working_root.target(), &clear)
             }
         }
     }

@@ -8,7 +8,6 @@ use crate::glyph_pages::mask_staging;
 use crate::output_encode::{SurfaceOutput, surface_encoding};
 use crate::pipelines::WORKING_FORMAT;
 use crate::steps::FrameData;
-use crate::surface_state::ResidentTarget;
 use crate::test_device::{DeviceTestFailure, create_hosted_target, open_test_device_and_queue};
 use ash::vk;
 use lavashell_draw::{
@@ -146,13 +145,7 @@ fn with_pipelines_and_root(
     f: impl FnOnce(&Pipelines, &mut FrameData, &mut FrameRoot<'_>) -> Result<(), DeviceTestFailure>,
 ) -> Result<(), DeviceTestFailure> {
     let pipelines = Pipelines::new(PipelineCache::new(device, None)?, &ProgramLayer::default())?;
-    let root_resident = ResidentTarget::new(
-        device,
-        &pipelines.shapes().working,
-        WORKING_FORMAT,
-        vk_extent(),
-    )?;
-    let mut encoded = SurfaceOutput::new(&pipelines, &root_resident)?;
+    let mut encoded = SurfaceOutput::default();
     let output = OutputImage::of(target, device)?;
     let externals = ExternalBindings::default();
     let mut frame = FrameData::new(mask_staging(device.buffer_offset_alignment())?);
@@ -362,20 +355,26 @@ fn kept_srgb_targets_enforce_sampling_resident_root_and_promotion_invariants()
                 RootPromotion::DirectTargetToRec2020
             )
         );
+        let mut resident = ResidentRoot::Empty;
+        let direct_path = FramePath::DirectSrgb(TargetFormat::Rgba8Srgb);
+        let active_direct = direct_path.activate(&resident, &device, pipelines, vk_extent())?;
+        assert_eq!(active_direct.target_format(), direct_path.target_format());
+        let commit = active_direct.into_commit(true);
+        resident.apply(commit);
+        assert_eq!(resident.space(), same);
+
+        let active_direct = direct_path.activate(&resident, &device, pipelines, vk_extent())?;
+        let commit = active_direct.into_commit(false);
+        resident.apply(commit);
+        assert_eq!(resident.space(), empty);
+
+        let rec2020_path = FramePath::WorkingRec2020;
+        let active_rec2020 = rec2020_path.activate(&resident, &device, pipelines, vk_extent())?;
+        assert_eq!(active_rec2020.target_format(), rec2020_path.target_format());
+        let commit = active_rec2020.into_commit(false);
+        resident.apply(commit);
+        assert_eq!(resident.space(), ResidentRootSpace::Rec2020);
         Ok(())
     })?;
-
-    assert_eq!(
-        FramePath::DirectSrgb(TargetFormat::Rgba8Srgb).next_resident(true),
-        ResidentRootSpace::DirectTarget(TargetFormat::Rgba8Srgb)
-    );
-    assert_eq!(
-        FramePath::DirectSrgb(TargetFormat::Rgba8Srgb).next_resident(false),
-        ResidentRootSpace::Empty
-    );
-    assert_eq!(
-        FramePath::WorkingRec2020.next_resident(false),
-        ResidentRootSpace::Rec2020
-    );
     Ok(())
 }

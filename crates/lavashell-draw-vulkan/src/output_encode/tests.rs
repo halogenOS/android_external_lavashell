@@ -4,6 +4,8 @@ use crate::test_device::{
     DeviceTestFailure, create_hosted_target, create_render_target, open_test_device_and_queue,
     with_presenting_target,
 };
+use lavashell_draw::ProgramLayer;
+use lavashell_vulkan::{Commands, PipelineCache};
 
 fn encode_load(
     device: &Arc<Device>,
@@ -65,5 +67,63 @@ fn targets_of_one_format_that_keep_and_replace_their_pixels_share_one_encode_pip
     let (kept_pass, hosted_pass) = (passes.pass(&device, &kept)?, passes.pass(&device, &hosted)?);
     assert!(!Arc::ptr_eq(&kept_pass, &hosted_pass));
     assert!(Arc::ptr_eq(&passes.pass(&device, &hosted)?, &hosted_pass));
+    Ok(())
+}
+
+#[test]
+fn working_root_owns_its_encode_descriptor_and_releases_it_on_drop() -> Result<(), DeviceTestFailure>
+{
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let target = create_render_target(&device, &mut queue, extent())?;
+    let output_image = OutputImage::of(&target, &device)?;
+    pipelines.prepare([output_image.encoding()])?;
+    let region = PixelRange {
+        columns: 0..4,
+        rows: 0..4,
+    };
+    let mut surface_output = SurfaceOutput::default();
+
+    let first = WorkingRoot::new(&device, &pipelines, extent())?;
+    let first_image = Arc::downgrade(first.resident().image());
+    let first_descriptor = Arc::downgrade(first.encode_set());
+    let mut recording = Commands::new(&device)?.record()?;
+    recording.track_resident(&queue, first.resident())?;
+    recording.track_render_target(&target)?;
+    recording.transition(first.resident().image(), SAMPLED)?;
+    surface_output.record(
+        &mut recording,
+        &pipelines,
+        &first,
+        &target,
+        &output_image,
+        &region,
+    )?;
+    surface_output.record(
+        &mut recording,
+        &pipelines,
+        &first,
+        &target,
+        &output_image,
+        &region,
+    )?;
+    drop((first, recording));
+    assert!(first_image.upgrade().is_none());
+    assert!(first_descriptor.upgrade().is_none());
+
+    let second = WorkingRoot::new(&device, &pipelines, extent())?;
+    let mut recording = Commands::new(&device)?.record()?;
+    recording.track_resident(&queue, second.resident())?;
+    recording.track_render_target(&target)?;
+    recording.transition(second.resident().image(), SAMPLED)?;
+    surface_output.record(
+        &mut recording,
+        &pipelines,
+        &second,
+        &target,
+        &output_image,
+        &region,
+    )?;
     Ok(())
 }

@@ -3,7 +3,7 @@ use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::{PipelineKey, Pipelines, SINGLE_IMAGE_BINDING, TargetFormat, render_pass};
 use crate::recorder::written_area;
 use crate::sampled_state::SAMPLED;
-use crate::surface_state::{ResidentTarget, TargetImage, created};
+use crate::surface_state::{TargetImage, WorkingRoot, created};
 use ash::vk;
 use lavashell_draw::{DrawError, OutputColorSpace, OutputHeadroom, PixelRange};
 use lavashell_draw_gpu::{PassClear, decode_constants, encode_constants};
@@ -225,8 +225,8 @@ pub(crate) struct DirectTargetFramebuffers {
     pub(crate) discarding: RenderTargetFramebuffer,
 }
 
+#[derive(Default)]
 pub(crate) struct SurfaceOutput {
-    working: Arc<DescriptorSet>,
     passes: EncodePasses,
     targets: Vec<EncodedTarget>,
     direct_targets: Vec<(TargetFormat, DirectTargetFramebuffers)>,
@@ -257,28 +257,6 @@ struct EncodedTarget {
 }
 
 impl SurfaceOutput {
-    pub(crate) fn new(
-        pipelines: &Pipelines,
-        root: &ResidentTarget,
-    ) -> Result<Self, VulkanDrawError> {
-        let layout = &pipelines.shapes().sets.single_image;
-        let mut working = created(
-            DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|mut pool| pool.allocate()),
-        )?;
-        let view = root.target().view();
-        created(working.write_sampled_image(
-            SINGLE_IMAGE_BINDING,
-            view,
-            SampledLayout::ShaderReadOnly,
-        ))?;
-        Ok(Self {
-            working: Arc::new(working),
-            passes: EncodePasses::default(),
-            targets: Vec::new(),
-            direct_targets: Vec::new(),
-        })
-    }
-
     pub(crate) fn direct_framebuffers(
         &mut self,
         pipelines: &Pipelines,
@@ -312,6 +290,7 @@ impl SurfaceOutput {
         &mut self,
         recording: &mut Recording,
         pipelines: &Pipelines,
+        root: &WorkingRoot,
         target: &RenderTarget,
         output: &OutputImage,
         region: &PixelRange,
@@ -320,7 +299,6 @@ impl SurfaceOutput {
         let Some(area) = written_area(region)? else {
             return Ok(());
         };
-        let working = Arc::clone(&self.working);
         let pipeline = pipelines.pipeline(output.encoding())?;
         let framebuffer = &self
             .target_of(pipelines.device(), target, output)?
@@ -330,7 +308,7 @@ impl SurfaceOutput {
         (recording.record_render_target_pass_over(framebuffer, tiles, |pass| {
             pass.set_scissor(area)?;
             pass.bind_pipeline(pipeline)?;
-            pass.bind_descriptor_sets(&[&working])?;
+            pass.bind_descriptor_sets(&[root.encode_set()])?;
             pass.push_constants(ShaderStage::Fragment, bytemuck::bytes_of(&constants))?;
             pass.draw(COVER_TRIANGLE_VERTICES, 1, 0)
         }))
@@ -396,13 +374,29 @@ impl SurfaceOutput {
     }
 }
 
+fn allocate_single_image_set(pipelines: &Pipelines) -> Result<DescriptorSet, VulkanDrawError> {
+    let layout = &pipelines.shapes().sets.single_image;
+    created(DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|mut pool| pool.allocate()))
+}
+
+pub(crate) fn sampled_working(
+    pipelines: &Pipelines,
+    target: &TargetImage,
+) -> Result<Arc<DescriptorSet>, VulkanDrawError> {
+    let mut set = allocate_single_image_set(pipelines)?;
+    created(set.write_sampled_image(
+        SINGLE_IMAGE_BINDING,
+        target.view(),
+        SampledLayout::ShaderReadOnly,
+    ))?;
+    Ok(Arc::new(set))
+}
+
 fn sampled_target(
     pipelines: &Pipelines,
     target: &RenderTarget,
 ) -> Result<Arc<DescriptorSet>, VulkanDrawError> {
-    let layout = &pipelines.shapes().sets.single_image;
-    let mut set =
-        created(DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|mut pool| pool.allocate()))?;
+    let mut set = allocate_single_image_set(pipelines)?;
     created(set.write_render_target(SINGLE_IMAGE_BINDING, target, SampledLayout::ShaderReadOnly))?;
     Ok(Arc::new(set))
 }

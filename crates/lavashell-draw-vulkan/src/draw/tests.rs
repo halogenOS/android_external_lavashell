@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 mod frame_packing;
 mod glyph_page_runs;
+mod lazy_root;
 mod level_releases;
 
 const SIDE: u32 = 64;

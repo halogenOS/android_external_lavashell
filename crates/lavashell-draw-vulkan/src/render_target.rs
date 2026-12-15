@@ -27,7 +27,7 @@ impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue> for Vul
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
         match self.renders.get(surface) {
-            Some(rendered) if rendered.state.resident != ResidentRootSpace::Empty => {
+            Some(rendered) if rendered.state.root.space() != ResidentRootSpace::Empty => {
                 SurfaceHistory::Preserved
             }
             Some(_) | None => SurfaceHistory::Empty,
@@ -88,9 +88,9 @@ impl VulkanDrawBackend {
         let surface = match self.renders.entry(target.key().clone()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(missing) => {
-                let state = SurfaceState::new(&resources.device, &resources.pipelines, extent)?;
+                let state = SurfaceState::new(&resources.device, extent)?;
                 missing.insert(RenderSurface {
-                    output: SurfaceOutput::new(&resources.pipelines, &state.root)?,
+                    output: SurfaceOutput::default(),
                     state,
                 })
             }
@@ -100,8 +100,7 @@ impl VulkanDrawBackend {
             output: encoded,
         } = surface;
         let mut frame = SurfaceFrame {
-            root: &state.root,
-            resident: &mut state.resident,
+            root: &mut state.root,
             images: &mut state.images,
             slots: &mut state.slots,
             space: &mut state.space,

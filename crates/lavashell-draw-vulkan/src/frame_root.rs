@@ -4,7 +4,7 @@ use crate::external_sampling::SampledBindings;
 use crate::output_encode::{OutputImage, SurfaceOutput, TargetPixels};
 use crate::pipelines::{PipelineKey, Pipelines};
 use crate::sampled_state::SAMPLED;
-use crate::surface_state::{ResidentTarget, TargetImage};
+use crate::surface_state::{TargetImage, WorkingRoot};
 use lavashell_draw::{DrawError, ExecutionPlan, PixelRange};
 use lavashell_draw_gpu::{PassClear, RootInputs, RootStart};
 use lavashell_vulkan::{
@@ -70,7 +70,7 @@ impl FrameRoot<'_> {
         &mut self,
         recording: &mut Recording,
         pipelines: &Pipelines,
-        root: &ResidentTarget,
+        root: &WorkingRoot,
         plan: &ExecutionPlan,
     ) -> Result<Option<PixelRange>, DrawError> {
         let Some(region) = self.encoded_region(plan) else {
@@ -78,7 +78,14 @@ impl FrameRoot<'_> {
         };
         (recording.transition(root.resident().image(), SAMPLED))
             .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
-        (self.encoded).record(recording, pipelines, self.target, &self.output, &region)?;
+        (self.encoded).record(
+            recording,
+            pipelines,
+            root,
+            self.target,
+            &self.output,
+            &region,
+        )?;
         Ok(Some(region))
     }
 
