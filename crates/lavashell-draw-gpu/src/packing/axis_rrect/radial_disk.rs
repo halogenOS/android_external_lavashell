@@ -14,8 +14,9 @@ use crate::packing::needs::PieceNeeds;
 use crate::packing::outlines::{PackedClip, rect_shape_words_for};
 use clearance::{CutEdges, shape_disk_clearance};
 use lavashell_draw::{
-    BlendMode, Brush, DrawError, GradientExtend, GradientKind, GradientSpec, GradientStop, Paint,
-    PixelRect, PrimitiveOp, PrimitivePaint, RAMP_SAMPLES, UnitInterval, WorkingColor,
+    BlendMode, Brush, DrawError, GradientExtend, GradientKind, GradientSpec, GradientStop,
+    GradientStops, Paint, PixelRect, PrimitiveOp, PrimitivePaint, RAMP_SAMPLES, UnitInterval,
+    WorkingColor,
 };
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
@@ -73,12 +74,20 @@ impl LocalRadialDisk {
     }
 }
 
-fn alpha_at(stops: &[GradientStop], t: f64) -> f64 {
-    let passed = stops.partition_point(|stop| stop.position().get() <= t);
-    match (
-        passed.checked_sub(1).and_then(|i| stops.get(i)),
-        stops.get(passed),
-    ) {
+fn stops_around(stops: &GradientStops, t: f64) -> (Option<GradientStop>, Option<GradientStop>) {
+    let mut before = None;
+    for stop in stops.iter() {
+        if stop.position().get() <= t {
+            before = Some(stop);
+        } else {
+            return (before, Some(stop));
+        }
+    }
+    (before, None)
+}
+
+fn alpha_at(stops: &GradientStops, t: f64) -> f64 {
+    match stops_around(stops, t) {
         (Some(before), Some(after)) => {
             let span = after.position().get() - before.position().get();
             if span <= 0.0 {
@@ -117,8 +126,8 @@ fn boundary_error_invisible(
     f32_margin: f64,
     working_space: WorkingSpace,
 ) -> bool {
-    let stops: Vec<GradientStop> = spec.stops().iter().collect();
-    let Some(&last) = stops.last() else {
+    let stops = spec.stops();
+    let Some(last) = stops.iter().last() else {
         return false;
     };
     if spec.extend() == GradientExtend::Clamp && last.color().alpha() != UnitInterval::ZERO {
@@ -132,7 +141,7 @@ fn boundary_error_invisible(
     }
     let t_edge = ((r_inscribed - FRAC_1_SQRT_2) / r_grad).max(0.0);
     let t_penultimate = f64::from(RAMP_SAMPLES - 2) / f64::from(RAMP_SAMPLES - 1);
-    let ramp_tail_alpha = alpha_at(&stops, t_penultimate);
+    let ramp_tail_alpha = alpha_at(stops, t_penultimate);
     let ramp_tail_slope = ramp_tail_alpha * f64::from(RAMP_SAMPLES - 1);
 
     let has_interior_nonzero_stop = stops.iter().any(|stop| {
@@ -150,12 +159,10 @@ fn boundary_error_invisible(
             .iter()
             .filter(|stop| stop.position().get() >= t_edge)
             .map(|stop| stop.color().alpha().get())
-            .fold(alpha_at(&stops, t_edge), f64::max);
+            .fold(alpha_at(stops, t_edge), f64::max);
         max_alpha * group_opacity * max_channel * 0.5
     } else {
-        let passed = stops.partition_point(|stop| stop.position().get() <= t_edge);
-        let prev = passed.checked_sub(1).and_then(|i| stops.get(i));
-        let next = stops.get(passed);
+        let (prev, next) = stops_around(stops, t_edge);
         let (analytic_slope, segment_channel) = match (prev, next) {
             (Some(before), Some(after)) if before.color().alpha() != UnitInterval::ZERO => {
                 let span = after.position().get() - before.position().get();

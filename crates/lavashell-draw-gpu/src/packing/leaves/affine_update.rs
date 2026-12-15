@@ -37,8 +37,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         {
             return Ok(None);
         }
-        let old_header = &packed.range.header;
-        if old_header.len() > HEADER_RECORDS || packed.range.placement_count() != old_header.len() {
+        let old_header = packed.range.header.as_slice();
+        if packed.range.placement_count() != old_header.len() {
             return Ok(None);
         }
         let mut mapped = [None; HEADER_RECORDS];
@@ -66,13 +66,11 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some(mut range) = packed.range.clone_without_geometry_tables() else {
             return Ok(None);
         };
-        range.replace_header_placements(header.as_slice());
+        range.replace_header_placements(header);
         let mut pieces = packed.pieces.clone();
         for update in updates {
             if matches!(
-                range
-                    .words
-                    .write_record_at(update.record_at, &update.record),
+                range.write_record_at(update.record_at, &update.record),
                 RecordWrite::OutOfBounds
             ) {
                 return Ok(None);
@@ -140,7 +138,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(None);
         }
         let record_at = instance.shape[1];
-        let Some(tile) = packed.range.words.read_word_at(record_at) else {
+        let Some(tile) = packed.range.read_word_at(record_at) else {
             return Ok(None);
         };
         let Some(quad) = new_op.visible_local_bounds().map(PixelRect::covered_pixels) else {
@@ -188,7 +186,7 @@ fn map_unique_header(
         }
         placements[slot] = placement;
     }
-    Some(LeafHeader::from_parts(placements, len))
+    LeafHeader::try_from_parts(placements, len)
 }
 
 #[cfg(test)]

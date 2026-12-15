@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod packed;
+
 use super::axis_rrect::PackedAxisRrect;
 use super::outlines::{ClipLists, PackedOutline};
 use crate::error::{CountedValue, GpuDrawError};
-use crate::instance_space::LeafHeaderRecords;
 use crate::staged_bytes::{SpaceWrite, StagedBytes, WordChunk};
 use crate::word_space::{WordSpace, word_index};
 use lavashell_draw::{ClipStack, FastHashBuilder, Placement, ShapeId};
 use lavashell_draw_shaders::records::{
     BLOCK_WORDS, InstanceRecord, PlacementRecord, Words, words_of,
 };
+pub(super) use packed::{LeafHeader, PackedLeafRange};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -24,9 +26,8 @@ pub(crate) struct RangePack {
     pub(super) filtered_clips_at: HashMap<Vec<u32>, u32, FastHashBuilder>,
     pub(super) empty_outlines_at: Option<u32>,
     pub(super) placement_at: HashMap<Placement, u32, FastHashBuilder>,
-    pub(super) header: Vec<Placement>,
+    pub(super) header: LeafHeader,
     header_records: usize,
-    placement_count: usize,
     has_geometry_tables: bool,
     reused_geometry_record: bool,
 }
@@ -45,9 +46,8 @@ impl Default for RangePack {
             filtered_clips_at: HashMap::with_hasher(hasher),
             empty_outlines_at: None,
             placement_at: HashMap::with_hasher(hasher),
-            header: Vec::new(),
+            header: LeafHeader::EMPTY,
             header_records: 0,
-            placement_count: 0,
             has_geometry_tables: false,
             reused_geometry_record: false,
         }
@@ -70,7 +70,6 @@ impl RangePack {
         self.placement_at.clear();
         self.header.clear();
         self.header_records = 0;
-        self.placement_count = 0;
         self.has_geometry_tables = false;
         self.reused_geometry_record = false;
     }
@@ -117,12 +116,8 @@ impl RangePack {
             return Ok(None);
         }
         let at = self.words.at() + self.header.len() * words_of::<PlacementRecord>();
-        self.header.push(placement);
+        self.header.push(placement)?;
         Ok(Some(word_index(at)?))
-    }
-
-    pub(super) const fn placement_count(&self) -> usize {
-        self.placement_count
     }
 
     pub(super) fn has_geometry_tables(&self) -> bool {
@@ -169,7 +164,7 @@ impl RangePack {
         let base = self.words.at();
         for (slot, &placement) in placements.iter().enumerate() {
             let at = word_index(base + slot * words_of::<PlacementRecord>())?;
-            self.header.push(placement);
+            self.header.push(placement)?;
             self.placement_at.extend([(placement, at)]);
         }
         Ok(())
@@ -181,97 +176,26 @@ impl RangePack {
         placement: Placement,
     ) -> Result<(), GpuDrawError> {
         let at = word_index(self.words.at() + slot * words_of::<PlacementRecord>())?;
-        self.header.push(placement);
+        self.header.push(placement)?;
         self.placement_at.extend([(placement, at)]);
         Ok(())
     }
 
-    pub(super) fn take_packed_leaf(&mut self) -> Self {
-        let placement_count = self.placement_at.len();
-        let has_geometry_tables = self.has_geometry_tables();
-        self.outline_at.clear();
-        self.axis_rrect_at.clear();
-        self.clips.clear();
-        self.clips_at.clear();
-        self.last_clip = None;
-        self.filtered_clips_at.clear();
-        self.empty_outlines_at = None;
-        self.placement_at.clear();
-        self.placement_count = 0;
-        self.has_geometry_tables = false;
-        self.reused_geometry_record = false;
-        let hasher = *self.placement_at.hasher();
-        Self {
-            words: std::mem::take(&mut self.words),
-            instances: std::mem::take(&mut self.instances),
-            outline_at: HashMap::with_hasher(hasher),
-            axis_rrect_at: HashMap::with_hasher(hasher),
-            clips: Vec::new(),
-            clips_at: HashMap::with_hasher(hasher),
-            last_clip: None,
-            filtered_clips_at: HashMap::with_hasher(hasher),
-            empty_outlines_at: None,
-            placement_at: HashMap::with_hasher(hasher),
-            header: std::mem::take(&mut self.header),
-            header_records: self.header_records,
-            placement_count,
-            has_geometry_tables,
-            reused_geometry_record: false,
-        }
-    }
-
-    pub(super) fn replace_header_placements(&mut self, header: &[Placement]) {
-        self.header.clear();
-        self.header.extend_from_slice(header);
-        self.placement_count = header.len();
-    }
-
-    pub(super) fn clone_without_geometry_tables(&self) -> Option<Self> {
-        if self.has_geometry_tables {
-            return None;
-        }
-        let hasher = *self.placement_at.hasher();
-        Some(Self {
-            words: self.words.clone(),
-            instances: self.instances.clone(),
-            outline_at: HashMap::with_hasher(hasher),
-            axis_rrect_at: HashMap::with_hasher(hasher),
-            clips: Vec::new(),
-            clips_at: HashMap::with_hasher(hasher),
-            last_clip: None,
-            filtered_clips_at: HashMap::with_hasher(hasher),
-            empty_outlines_at: None,
-            placement_at: HashMap::with_hasher(hasher),
-            header: self.header.clone(),
-            header_records: self.header_records,
-            placement_count: self.placement_count,
-            has_geometry_tables: false,
-            reused_geometry_record: false,
-        })
+    pub(super) fn snapshot_packed_leaf(&mut self) -> PackedLeafRange {
+        let packed = PackedLeafRange::from_parts(
+            self.words.at(),
+            self.words.as_slice(),
+            &self.instances,
+            self.header,
+            self.placement_at.len(),
+            self.has_geometry_tables(),
+        );
+        self.restart(0);
+        packed
     }
 
     fn padding(&self) -> usize {
         self.instances_block() * BLOCK_WORDS - self.words.end()
-    }
-
-    pub(super) fn body(&self) -> impl Iterator<Item = Words> {
-        self.image().skip(BLOCK_WORDS)
-    }
-
-    pub(super) fn body_eq(&self, other: &Self) -> bool {
-        let self_words = self.words.as_slice();
-        let other_words = other.words.as_slice();
-        if self_words.len() == other_words.len()
-            && self_words.len() >= BLOCK_WORDS
-            && self.padding() == other.padding()
-            && self.instances.len() == other.instances.len()
-        {
-            let self_instances: &[Words] = bytemuck::cast_slice(&self.instances);
-            let other_instances: &[Words] = bytemuck::cast_slice(&other.instances);
-            return self_words[BLOCK_WORDS..] == other_words[BLOCK_WORDS..]
-                && self_instances == other_instances;
-        }
-        self.body().eq(other.body())
     }
 
     fn instances_block(&self) -> usize {
@@ -287,12 +211,6 @@ impl RangePack {
         self.instances_block() + self.instances.len()
     }
 
-    pub(super) fn image(&self) -> impl Iterator<Item = Words> {
-        (self.words.as_slice().iter().copied())
-            .chain(std::iter::repeat_n([0; 4], self.padding()))
-            .chain(bytemuck::cast_slice(&self.instances).iter().copied())
-    }
-
     pub(super) fn stage(
         &self,
         staged: &mut StagedBytes,
@@ -304,45 +222,6 @@ impl RangePack {
             WordChunk::Words(bytemuck::cast_slice(&self.instances)),
         ])?;
         push_space_write(writes, self.words.at(), bytes)
-    }
-
-    pub(super) fn stage_with_header(
-        &self,
-        staged: &mut StagedBytes,
-        writes: &mut Vec<SpaceWrite>,
-        at: usize,
-        header: &LeafHeaderRecords,
-    ) -> Result<(), GpuDrawError> {
-        let header_words: &[Words] = bytemuck::cast_slice(header.as_slice());
-        let header_padding =
-            BLOCK_WORDS
-                .checked_sub(header_words.len())
-                .ok_or(GpuDrawError::TooLarge {
-                    value: CountedValue::RecordEntries,
-                })?;
-        let words = self.words.as_slice();
-        let instances: &[Words] = bytemuck::cast_slice(&self.instances);
-        let (body_words, body_padding, body_instances) =
-            if let Some(rest) = words.get(BLOCK_WORDS..) {
-                (rest, self.padding(), instances)
-            } else {
-                let skip_padding = BLOCK_WORDS.saturating_sub(words.len());
-                let padding = self.padding();
-                if let Some(remaining_padding) = padding.checked_sub(skip_padding) {
-                    (&[][..], remaining_padding, instances)
-                } else {
-                    let skip_instances = skip_padding.saturating_sub(padding);
-                    (&[][..], 0, instances.get(skip_instances..).unwrap_or(&[]))
-                }
-            };
-        let bytes = staged.append_word_chunks(&[
-            WordChunk::Words(header_words),
-            WordChunk::Zeros(header_padding),
-            WordChunk::Words(body_words),
-            WordChunk::Zeros(body_padding),
-            WordChunk::Words(body_instances),
-        ])?;
-        push_space_write(writes, at, bytes)
     }
 }
 

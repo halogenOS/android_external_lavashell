@@ -4,14 +4,18 @@ use crate::error::GpuDrawError;
 use crate::steps::RootStart;
 use crate::word_space::narrow_to_f32;
 use lavashell_draw::{
-    BackdropBlurPass, BatchOpSegment, BlendMode, Brush, ExecutionPlan, FrameCache, GeometryPass,
-    GlyphAtlas, GlyphMaskKind, GradientSpec, GradientStops, InterpolationSpace, LoweredLeafOps,
-    MaskPrecision, OutputColorSpace, OutputHeadroom, Paint, PassKind, PositiveScalar, PrimitiveOp,
-    PrimitivePaint, PrimitiveShape, RampEncoding, RampMaskKey, RampMaskSpec, TargetStart,
-    UnitInterval, WorkingColor, WorkingTargetId,
+    AtlasMaskKey, BackdropBlurPass, BatchOpSegment, BlendMode, Brush, ExecutionPlan, FrameCache,
+    GeometryPass, GlyphAtlas, GlyphMaskKind, GradientSpec, GradientStops, InterpolationSpace,
+    LoweredLeafOps, MaskPrecision, OutputColorSpace, OutputHeadroom, Paint, PassKind,
+    PositiveScalar, PrimitiveOp, PrimitivePaint, PrimitiveShape, RampEncoding, RampMaskKey,
+    RampMaskSpec, TargetStart, UnitInterval, ValidatedSrgbStops, WorkingColor, WorkingTargetId,
 };
 pub(super) use prepared_ramps::PreparedSrgbRamps;
-use prepared_ramps::{CachedRamp, CachedRampOutcome, LeafSrgbSupport};
+use prepared_ramps::{
+    CachedLeafRamp, CachedLeafRampState, CachedLeafResolution, CachedRamp, CachedRampOutcome,
+    LeafSrgbSupport,
+};
+use std::ops::Range;
 use std::sync::Arc;
 
 mod prepared_ramps;
@@ -72,7 +76,7 @@ pub(super) fn ramp_encoding_for(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SrgbSupport {
     Eligible,
     RequiresRec2020,
@@ -112,11 +116,26 @@ fn classify_op_srgb(op: &PrimitiveOp) -> OpSrgbClass<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RampPreparation {
+    Prepare,
+    ClassifyOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GradientCheck {
+    NoRamp,
+    Key(AtlasMaskKey),
+    Rejected(RampMaskKey),
+    RequiresRec2020,
+}
+
 struct SrgbEligibility<'frame> {
     plan: &'frame ExecutionPlan,
     atlas: &'frame GlyphAtlas,
     rejected_ramps: &'frame mut FrameCache<RampMaskKey, ()>,
     prepared_ramps: &'frame mut PreparedSrgbRamps,
+    evicted_ops: Vec<usize>,
 }
 
 pub(super) fn premultiplied_in(
@@ -155,6 +174,7 @@ pub(super) fn prepare_srgb_working_space(
         atlas,
         rejected_ramps: rejected_srgb_ramps,
         prepared_ramps,
+        evicted_ops: Vec::new(),
     };
 
     for pass in plan.passes() {
@@ -203,34 +223,27 @@ impl SrgbEligibility<'_> {
                 return Ok(SrgbSupport::RequiresRec2020);
             }
             for segment in self.plan.batch_segments(batch) {
-                if let Some(leaf) = segment.shared_leaf() {
-                    match self.leaf_srgb_support(leaf) {
-                        LeafSrgbSupport::Eligible => continue,
-                        LeafSrgbSupport::RequiresRec2020
-                            if matches!(segment, BatchOpSegment::SharedLeaf { .. }) =>
+                match segment {
+                    BatchOpSegment::SharedLeaf { leaf, .. } => {
+                        if self.check_shared_leaf(leaf)? == SrgbSupport::RequiresRec2020 {
+                            return Ok(SrgbSupport::RequiresRec2020);
+                        }
+                    }
+                    BatchOpSegment::SharedSlice {
+                        leaf, slice_start, ..
+                    } => {
+                        if self.check_shared_slice(leaf, slice_start, segment.ops())?
+                            == SrgbSupport::RequiresRec2020
                         {
                             return Ok(SrgbSupport::RequiresRec2020);
                         }
-                        LeafSrgbSupport::NeedsGradientCheck => {
-                            for op in segment.ops() {
-                                if let PrimitivePaint::Brushed(Paint {
-                                    brush: Brush::Gradient(spec),
-                                    ..
-                                }) = op.paint()
-                                    && self.check_gradient(spec, op)?
-                                        == SrgbSupport::RequiresRec2020
-                                {
-                                    return Ok(SrgbSupport::RequiresRec2020);
-                                }
-                            }
-                            continue;
-                        }
-                        LeafSrgbSupport::RequiresRec2020 => {}
                     }
-                }
-                for op in segment.ops() {
-                    if self.check_op(op)? == SrgbSupport::RequiresRec2020 {
-                        return Ok(SrgbSupport::RequiresRec2020);
+                    BatchOpSegment::Direct { ops, .. } => {
+                        for op in ops {
+                            if self.check_op(op)? == SrgbSupport::RequiresRec2020 {
+                                return Ok(SrgbSupport::RequiresRec2020);
+                            }
+                        }
                     }
                 }
             }
@@ -238,31 +251,149 @@ impl SrgbEligibility<'_> {
         Ok(SrgbSupport::Eligible)
     }
 
-    fn leaf_srgb_support(&mut self, leaf: &LoweredLeafOps) -> LeafSrgbSupport {
-        if let Some(cached) = self.prepared_ramps.cached_leaf_srgb(leaf.lowering()) {
-            return cached;
+    fn recheck_evicted_ops(&mut self, leaf: &LoweredLeafOps) -> Result<SrgbSupport, GpuDrawError> {
+        let evicted = std::mem::take(&mut self.evicted_ops);
+        let ops = leaf.ops();
+        let mut support = SrgbSupport::Eligible;
+        for &op_index in &evicted {
+            if let Some(op) = ops.get(op_index)
+                && let PrimitivePaint::Brushed(Paint {
+                    brush: Brush::Gradient(spec),
+                    ..
+                }) = op.paint()
+                && self.check_gradient(spec, op, RampPreparation::Prepare)?
+                    == GradientCheck::RequiresRec2020
+            {
+                support = SrgbSupport::RequiresRec2020;
+                break;
+            }
         }
-        let mut support = LeafSrgbSupport::Eligible;
+        self.evicted_ops = evicted;
+        Ok(support)
+    }
+
+    fn populate_leaf_srgb_cache(
+        &mut self,
+        leaf: &LoweredLeafOps,
+        prepare_range: Option<&Range<usize>>,
+    ) -> Result<SrgbSupport, GpuDrawError> {
+        let mut has_gradient = false;
         for op in leaf.ops() {
             match classify_op_srgb(op) {
                 OpSrgbClass::Eligible => {}
-                OpSrgbClass::Gradient(_) => support = LeafSrgbSupport::NeedsGradientCheck,
+                OpSrgbClass::Gradient(_) => has_gradient = true,
                 OpSrgbClass::RequiresRec2020 => {
-                    support = LeafSrgbSupport::RequiresRec2020;
-                    break;
+                    self.prepared_ramps
+                        .cache_leaf_srgb(leaf.lowering().clone(), LeafSrgbSupport::RequiresRec2020);
+                    return Ok(SrgbSupport::RequiresRec2020);
                 }
             }
         }
-        self.prepared_ramps
-            .cache_leaf_srgb(leaf.lowering().clone(), support);
-        support
+        if !has_gradient {
+            self.prepared_ramps
+                .cache_leaf_srgb(leaf.lowering().clone(), LeafSrgbSupport::Eligible);
+            return Ok(SrgbSupport::Eligible);
+        }
+        let mut ramps = Vec::new();
+        for (op_index, op) in leaf.ops().iter().enumerate() {
+            if let PrimitivePaint::Brushed(Paint {
+                brush: Brush::Gradient(spec),
+                ..
+            }) = op.paint()
+            {
+                let preparation = if prepare_range.is_none_or(|range| range.contains(&op_index)) {
+                    RampPreparation::Prepare
+                } else {
+                    RampPreparation::ClassifyOnly
+                };
+                match self.check_gradient(spec, op, preparation)? {
+                    GradientCheck::RequiresRec2020 => {
+                        self.prepared_ramps.cache_leaf_srgb(
+                            leaf.lowering().clone(),
+                            LeafSrgbSupport::RequiresRec2020,
+                        );
+                        return Ok(SrgbSupport::RequiresRec2020);
+                    }
+                    GradientCheck::NoRamp => {}
+                    GradientCheck::Key(atlas_key) => ramps.push(CachedLeafRamp {
+                        op_index,
+                        state: CachedLeafRampState::Key(atlas_key),
+                    }),
+                    GradientCheck::Rejected(ramp_key) => ramps.push(CachedLeafRamp {
+                        op_index,
+                        state: CachedLeafRampState::Rejected(ramp_key),
+                    }),
+                }
+            }
+        }
+        self.prepared_ramps.cache_leaf_srgb(
+            leaf.lowering().clone(),
+            LeafSrgbSupport::EligibleWithRamps {
+                largest_page_side: self.atlas.largest_page_side(),
+                ramps: ramps.into_boxed_slice(),
+            },
+        );
+        Ok(SrgbSupport::Eligible)
+    }
+
+    fn check_shared_leaf(&mut self, leaf: &LoweredLeafOps) -> Result<SrgbSupport, GpuDrawError> {
+        match self.prepared_ramps.resolve_cached_leaf(
+            leaf.lowering(),
+            None,
+            self.atlas,
+            self.rejected_ramps,
+            &mut self.evicted_ops,
+        ) {
+            CachedLeafResolution::Eligible => Ok(SrgbSupport::Eligible),
+            CachedLeafResolution::RequiresRec2020 => Ok(SrgbSupport::RequiresRec2020),
+            CachedLeafResolution::EvictedRamps => self.recheck_evicted_ops(leaf),
+            CachedLeafResolution::Uncached => self.populate_leaf_srgb_cache(leaf, None),
+        }
+    }
+
+    fn check_shared_slice(
+        &mut self,
+        leaf: &LoweredLeafOps,
+        slice_start: usize,
+        slice_ops: &[PrimitiveOp],
+    ) -> Result<SrgbSupport, GpuDrawError> {
+        let op_range = slice_start..slice_start + slice_ops.len();
+        match self.prepared_ramps.resolve_cached_leaf(
+            leaf.lowering(),
+            Some(&op_range),
+            self.atlas,
+            self.rejected_ramps,
+            &mut self.evicted_ops,
+        ) {
+            CachedLeafResolution::Eligible => return Ok(SrgbSupport::Eligible),
+            CachedLeafResolution::EvictedRamps => return self.recheck_evicted_ops(leaf),
+            CachedLeafResolution::RequiresRec2020 => {}
+            CachedLeafResolution::Uncached => {
+                if self.populate_leaf_srgb_cache(leaf, Some(&op_range))? == SrgbSupport::Eligible {
+                    return Ok(SrgbSupport::Eligible);
+                }
+            }
+        }
+        for op in slice_ops {
+            if self.check_op(op)? == SrgbSupport::RequiresRec2020 {
+                return Ok(SrgbSupport::RequiresRec2020);
+            }
+        }
+        Ok(SrgbSupport::Eligible)
     }
 
     fn check_op(&mut self, op: &PrimitiveOp) -> Result<SrgbSupport, GpuDrawError> {
         match classify_op_srgb(op) {
             OpSrgbClass::Eligible => Ok(SrgbSupport::Eligible),
             OpSrgbClass::RequiresRec2020 => Ok(SrgbSupport::RequiresRec2020),
-            OpSrgbClass::Gradient(spec) => self.check_gradient(spec, op),
+            OpSrgbClass::Gradient(spec) => Ok(
+                match self.check_gradient(spec, op, RampPreparation::Prepare)? {
+                    GradientCheck::RequiresRec2020 => SrgbSupport::RequiresRec2020,
+                    GradientCheck::NoRamp | GradientCheck::Key(_) | GradientCheck::Rejected(_) => {
+                        SrgbSupport::Eligible
+                    }
+                },
+            ),
         }
     }
 
@@ -270,9 +401,10 @@ impl SrgbEligibility<'_> {
         &mut self,
         spec: &Arc<GradientSpec>,
         op: &PrimitiveOp,
-    ) -> Result<SrgbSupport, GpuDrawError> {
+        preparation: RampPreparation,
+    ) -> Result<GradientCheck, GpuDrawError> {
         let Some(srgb_stops) = spec.stops().validate_srgb() else {
-            return Ok(SrgbSupport::RequiresRec2020);
+            return Ok(GradientCheck::RequiresRec2020);
         };
         let interpolation = spec.interpolation();
         let opaque_overwrite = is_opaque_overwrite(op, srgb_stops.stops());
@@ -281,89 +413,87 @@ impl SrgbEligibility<'_> {
                 .prepared_ramps
                 .stays_in_srgb_gamut(srgb_stops, interpolation)
         {
-            return Ok(SrgbSupport::RequiresRec2020);
+            return Ok(GradientCheck::RequiresRec2020);
         }
         let clamped = srgb_ramp_clamped(op, spec);
         if !has_eligible_ramp_geometry(spec, op.paint_from_local(), self.atlas.largest_page_side())
         {
-            return Ok(SrgbSupport::Eligible);
+            return Ok(GradientCheck::NoRamp);
         }
         if let Some(cached) = self
             .prepared_ramps
             .cached_ramp(spec.stops(), interpolation, clamped)
         {
             match cached {
-                CachedRamp::Ineligible | CachedRamp::AlreadyPrepared => {
-                    return Ok(SrgbSupport::Eligible);
+                CachedRamp::Ineligible => return Ok(GradientCheck::NoRamp),
+                CachedRamp::AlreadyPrepared(atlas_key) => {
+                    return Ok(GradientCheck::Key(atlas_key.clone()));
                 }
                 CachedRamp::Rejected(ramp_key) => {
                     if self.rejected_ramps.get(ramp_key).is_none() {
                         self.rejected_ramps.insert(ramp_key.clone(), ());
                     }
-                    return Ok(SrgbSupport::Eligible);
+                    return Ok(GradientCheck::Rejected(ramp_key.clone()));
                 }
                 CachedRamp::Key(atlas_key) => {
                     if self.atlas.contains_mask(atlas_key) {
                         let atlas_key = atlas_key.clone();
-                        self.prepared_ramps.note_existing(atlas_key);
-                        return Ok(SrgbSupport::Eligible);
+                        if preparation == RampPreparation::Prepare {
+                            self.prepared_ramps.note_existing(atlas_key.clone());
+                        }
+                        return Ok(GradientCheck::Key(atlas_key));
+                    }
+                    if preparation == RampPreparation::ClassifyOnly {
+                        return Ok(GradientCheck::Key(atlas_key.clone()));
                     }
                 }
             }
         }
+        let outcome =
+            self.resolve_uncached_ramp(srgb_stops, interpolation, clamped, preparation)?;
+        let check = match &outcome {
+            CachedRampOutcome::Ineligible => GradientCheck::NoRamp,
+            CachedRampOutcome::Key(atlas_key) => GradientCheck::Key(atlas_key.clone()),
+            CachedRampOutcome::Rejected(ramp_key) => GradientCheck::Rejected(ramp_key.clone()),
+        };
+        self.prepared_ramps
+            .cache_ramp(spec.stops(), interpolation, clamped, outcome);
+        Ok(check)
+    }
+
+    fn resolve_uncached_ramp(
+        &mut self,
+        srgb_stops: ValidatedSrgbStops<'_>,
+        interpolation: InterpolationSpace,
+        clamped: bool,
+        preparation: RampPreparation,
+    ) -> Result<CachedRampOutcome, GpuDrawError> {
         let Some(ramp) = RampMaskSpec::of_validated_srgb(srgb_stops, interpolation, clamped) else {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Ineligible,
-            );
-            return Ok(SrgbSupport::Eligible);
+            return Ok(CachedRampOutcome::Ineligible);
         };
         if self.rejected_ramps.get(ramp.ramp_key()).is_some() {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Rejected(ramp.ramp_key().clone()),
-            );
-            return Ok(SrgbSupport::Eligible);
+            return Ok(CachedRampOutcome::Rejected(ramp.ramp_key().clone()));
         }
         let atlas_key = ramp.key();
         if self.atlas.contains_mask(&atlas_key) {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Key(atlas_key.clone()),
-            );
-            self.prepared_ramps.note_existing(atlas_key);
-        } else if self.prepared_ramps.has_missing(ramp.ramp_key()) {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Key(atlas_key),
-            );
-        } else if let Some(mask) = ramp.rasterize()? {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Key(atlas_key),
-            );
-            self.prepared_ramps
-                .note_missing(ramp.ramp_key().clone(), mask);
-        } else {
-            self.prepared_ramps.cache_ramp(
-                spec.stops(),
-                interpolation,
-                clamped,
-                CachedRampOutcome::Rejected(ramp.ramp_key().clone()),
-            );
-            self.rejected_ramps.insert(ramp.ramp_key().clone(), ());
+            if preparation == RampPreparation::Prepare {
+                self.prepared_ramps.note_existing(atlas_key.clone());
+            }
+            return Ok(CachedRampOutcome::Key(atlas_key));
         }
-        Ok(SrgbSupport::Eligible)
+        if self.prepared_ramps.has_missing(ramp.ramp_key()) {
+            return Ok(CachedRampOutcome::Key(atlas_key));
+        }
+        if let Some(mask) = ramp.rasterize()? {
+            if preparation == RampPreparation::Prepare {
+                self.prepared_ramps
+                    .note_missing(ramp.ramp_key().clone(), mask);
+            }
+            return Ok(CachedRampOutcome::Key(atlas_key));
+        }
+        let ramp_key = ramp.ramp_key().clone();
+        self.rejected_ramps.insert(ramp_key.clone(), ());
+        Ok(CachedRampOutcome::Rejected(ramp_key))
     }
 }
 

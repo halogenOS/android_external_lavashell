@@ -40,7 +40,7 @@ use lavashell_draw_shaders::DualSource;
 use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use leaf_inputs::LeafInput;
 pub(crate) use leaves::PackedLeaf;
-use leaves::PlacedLeaf;
+use leaves::{LeafOpPiecesScratch, PlacedLeaf};
 pub use path_tile_cache::PathTileCache;
 pub(crate) use range::HEADER_RECORDS;
 use range::RangePack;
@@ -72,6 +72,7 @@ struct OrderEntry {
 pub struct FrameData<Sampling> {
     range: RangePack,
     leaf_range: RangePack,
+    leaf_pieces_scratch: LeafOpPiecesScratch<Sampling>,
     leaves: Vec<PlacedLeaf<Sampling>>,
     leaf_headers_scratch: Vec<LeafHeaderRecords>,
     order: Vec<OrderEntry>,
@@ -134,6 +135,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
         Self {
             range: RangePack::default(),
             leaf_range: RangePack::default(),
+            leaf_pieces_scratch: LeafOpPiecesScratch::default(),
             leaves: Vec::new(),
             leaf_headers_scratch: Vec::new(),
             order: Vec::new(),
@@ -300,7 +302,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             let first = match cached {
                 Some((range, first)) if range == entry.range => first,
                 _ => {
-                    let first = self.range_of(leaves, entry.range).first_instance()?;
+                    let first = self.first_instance_of(leaves, entry.range)?;
                     cached = Some((entry.range, first));
                     first
                 }
@@ -328,10 +330,14 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
         }
     }
 
-    fn range_of<'a>(&'a self, leaves: &'a [PlacedLeaf<Sampling>], range: RangeId) -> &'a RangePack {
+    fn first_instance_of(
+        &self,
+        leaves: &[PlacedLeaf<Sampling>],
+        range: RangeId,
+    ) -> Result<u32, GpuDrawError> {
         match range {
-            RangeId::Frame => &self.range,
-            RangeId::Leaf(index) => leaves[index].range(),
+            RangeId::Frame => self.range.first_instance(),
+            RangeId::Leaf(index) => leaves[index].range().first_instance(),
         }
     }
 

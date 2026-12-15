@@ -41,6 +41,7 @@ struct CornerContext<'ctx> {
     clip_holes: &'ctx [PixelRect],
     outer_narrowed: &'ctx AxisRrectGeometry,
     inner_geometry: &'ctx AxisRrectGeometry,
+    inner_narrowed: &'ctx AxisRrectGeometry,
 }
 
 #[derive(Clone, Copy)]
@@ -193,7 +194,10 @@ fn push_corner(
     };
     for quad in instance_quads(visible, ctx.inner_hole, ctx.clip_holes) {
         if !is_strictly_outside(ctx.outer_narrowed, quad)
-            && ctx.inner_geometry.contains_rect(quad)? != Containment::Enclosed
+            && ctx
+                .inner_geometry
+                .contains_rect_with_narrowed(ctx.inner_narrowed, quad)?
+                != Containment::Enclosed
         {
             corners.push(quad);
         }
@@ -252,12 +256,14 @@ pub(super) fn split_axis_band(
         f64::from(outer[3]).ceil(),
     ];
     let outer_narrowed = AxisRrectGeometry::from_record(outer_record);
+    let inner_narrowed = AxisRrectGeometry::from_record(inner_record);
     let corner_ctx = CornerContext {
         domain_quad,
         inner_hole,
         clip_holes,
         outer_narrowed: &outer_narrowed,
         inner_geometry,
+        inner_narrowed: &inner_narrowed,
     };
     let mut strips = Vec::with_capacity(4);
     let mut corners = Vec::with_capacity(4);

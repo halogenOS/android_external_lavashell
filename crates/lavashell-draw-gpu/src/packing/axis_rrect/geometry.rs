@@ -41,6 +41,62 @@ pub(in crate::packing) enum Containment {
     Protruding,
 }
 
+enum RectContainmentSubject {
+    NonEmpty(AxisRrectGeometry),
+    Degenerate(AxisRrectGeometry),
+}
+
+impl RectContainmentSubject {
+    fn of(rect: PixelRect) -> Self {
+        match AxisRrectGeometry::sharp_rect(rect) {
+            Some(inner) => Self::NonEmpty(inner),
+            None => Self::Degenerate(AxisRrectGeometry {
+                bounds: rect_edges(rect),
+                corners: [[0.0; 2]; 4],
+            }),
+        }
+    }
+
+    const fn geometry(&self) -> &AxisRrectGeometry {
+        match self {
+            Self::NonEmpty(geometry) | Self::Degenerate(geometry) => geometry,
+        }
+    }
+
+    fn narrowed_containment(
+        narrowed: &AxisRrectGeometry,
+        narrowed_bounds: [f32; 4],
+    ) -> Containment {
+        let narrowed_inner = AxisRrectGeometry {
+            bounds: narrowed_bounds.map(f64::from),
+            corners: [[0.0; 2]; 4],
+        };
+        if narrowed.contains(&narrowed_inner) {
+            Containment::Enclosed
+        } else {
+            Containment::Protruding
+        }
+    }
+
+    fn contains_in_narrowed(&self, narrowed: &AxisRrectGeometry) -> Result<Containment, DrawError> {
+        match *self {
+            Self::NonEmpty(geometry) => {
+                let narrowed_bounds = narrow_to_f32(geometry.bounds)?;
+                if !(narrowed_bounds[2] - narrowed_bounds[0] > 0.0
+                    && narrowed_bounds[3] - narrowed_bounds[1] > 0.0)
+                {
+                    return Ok(Containment::Protruding);
+                }
+                Ok(Self::narrowed_containment(narrowed, narrowed_bounds))
+            }
+            Self::Degenerate(geometry) => Ok(Self::narrowed_containment(
+                narrowed,
+                narrow_to_f32(geometry.bounds)?,
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AxisRrectGeometry {
     pub(super) bounds: [f64; 4],
@@ -178,23 +234,30 @@ impl AxisRrectGeometry {
         })
     }
 
+    pub(super) fn contains_rect_with_narrowed(
+        &self,
+        narrowed: &Self,
+        rect: PixelRect,
+    ) -> Result<Containment, DrawError> {
+        let subject = RectContainmentSubject::of(rect);
+        if !self.contains(subject.geometry()) {
+            return Ok(Containment::Protruding);
+        }
+        subject.contains_in_narrowed(narrowed)
+    }
+
     pub(in crate::packing) fn contains_rect(
         &self,
         rect: PixelRect,
     ) -> Result<Containment, DrawError> {
-        if let Some(inner) = Self::sharp_rect(rect) {
-            return self.contains_strict(&inner);
+        let subject = RectContainmentSubject::of(rect);
+        if !self.contains(subject.geometry()) {
+            return Ok(Containment::Protruding);
         }
-        let exact = Self {
-            bounds: rect_edges(rect),
-            corners: [[0.0; 2]; 4],
+        let Some(outer) = self.record()? else {
+            return Ok(Containment::Protruding);
         };
-        self.contains_narrowed(&exact, || {
-            Ok(Some(Self {
-                bounds: narrow_to_f32(exact.bounds)?.map(f64::from),
-                corners: [[0.0; 2]; 4],
-            }))
-        })
+        subject.contains_in_narrowed(&Self::from_record(outer.0))
     }
 
     pub(crate) fn record(&self) -> Result<Option<(AxisRrectRecord, bool)>, DrawError> {

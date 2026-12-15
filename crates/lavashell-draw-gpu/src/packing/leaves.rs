@@ -4,9 +4,9 @@ use super::axis_rrect::AxisPlacementDependence;
 use super::leaf_inputs::LeafInput;
 use super::outlines::{ClipRegion, PlacementClipShape};
 use super::path_mask::PathMaskClipSupport;
-use super::range::{HEADER_RECORDS, RangePack};
+use super::range::{HEADER_RECORDS, LeafHeader, PackedLeafRange};
 use super::{Packing, RangeId};
-use crate::error::{CountedValue, GpuDrawError};
+use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::instance_space::{InstanceSpace, LeafKey};
 use lavashell_draw::{
@@ -22,7 +22,8 @@ mod staging;
 mod stored;
 
 pub(super) use pieces::{
-    LeafClipInterior, LeafOpPieces, LeafPiecesCursor, OpPieceSink, OpPieces, leaf_clip_interior,
+    LeafClipInterior, LeafOpPieces, LeafOpPiecesScratch, LeafPiecesCursor, OpPieceSink, OpPieces,
+    leaf_clip_interior,
 };
 use prefix_reuse::{HeldLeaf, OpPackEnd, PackedLeafOps};
 use stored::{CachedLeafRunPiece, PlanLeafView, StoredLeafOps, build_cached_run_pieces};
@@ -31,36 +32,6 @@ use stored::{CachedLeafRunPiece, PlanLeafView, StoredLeafOps, build_cached_run_p
 enum PlacementCompatibility {
     Compatible,
     Repack,
-}
-
-#[derive(Clone, Copy)]
-struct LeafHeader {
-    placements: [Placement; HEADER_RECORDS],
-    len: usize,
-}
-
-impl LeafHeader {
-    const fn from_parts(placements: [Placement; HEADER_RECORDS], len: usize) -> Self {
-        Self { placements, len }
-    }
-
-    fn try_from_slice(slice: &[Placement]) -> Result<Self, GpuDrawError> {
-        if slice.len() > HEADER_RECORDS {
-            return Err(GpuDrawError::TooLarge {
-                value: CountedValue::RecordEntries,
-            });
-        }
-        let mut placements = [Placement::ROOT; HEADER_RECORDS];
-        placements[..slice.len()].copy_from_slice(slice);
-        Ok(Self {
-            placements,
-            len: slice.len(),
-        })
-    }
-
-    fn as_slice(&self) -> &[Placement] {
-        &self.placements[..self.len]
-    }
 }
 
 pub(super) struct PlacedLeaf<Sampling> {
@@ -81,23 +52,23 @@ pub(crate) struct PackedLeaf<Sampling> {
     pub(super) all_drawn_non_empty: bool,
     uniform_placement: Option<Placement>,
     ops: StoredLeafOps,
-    path_mask_support: Vec<PathMaskClipSupport>,
+    path_mask_support: Box<[PathMaskClipSupport]>,
     inputs: Box<[LeafInput<Sampling>]>,
     pub(super) pieces: LeafOpPieces<Sampling>,
     pub(super) cached_run_pieces: Box<[CachedLeafRunPiece<Sampling>]>,
-    op_ends: Vec<OpPackEnd>,
-    range: RangePack,
+    op_ends: Box<[OpPackEnd]>,
+    range: PackedLeafRange,
 }
 
 struct PackedLeafParts<Sampling> {
     working_space: WorkingSpace,
     lowering: Option<LoweringIdentity>,
     ops: StoredLeafOps,
-    path_mask_support: Vec<PathMaskClipSupport>,
+    path_mask_support: Box<[PathMaskClipSupport]>,
     inputs: Box<[LeafInput<Sampling>]>,
     pieces: LeafOpPieces<Sampling>,
-    op_ends: Vec<OpPackEnd>,
-    range: RangePack,
+    op_ends: Box<[OpPackEnd]>,
+    range: PackedLeafRange,
 }
 
 impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
@@ -178,7 +149,7 @@ impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
 }
 
 impl<Sampling: ExternalSamplingKey> PlacedLeaf<Sampling> {
-    pub(super) fn range(&self) -> &RangePack {
+    pub(super) fn range(&self) -> &PackedLeafRange {
         &self.packed.range
     }
 }
@@ -254,10 +225,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         {
             return Ok(None);
         }
-        let old_header = &packed.range.header;
-        if old_header.len() > HEADER_RECORDS {
-            return Ok(None);
-        }
+        let old_header = packed.range.header.as_slice();
         let same_lowering =
             packed.lowering.is_some() && packed.lowering.as_ref() == leaf.lowering();
         if same_lowering
@@ -273,9 +241,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             if !self.reads_the_same(&packed.inputs) {
                 return Ok(None);
             }
-            let mut placements = [Placement::ROOT; HEADER_RECORDS];
-            placements[0] = leaf.placement();
-            return Ok(Some(LeafHeader::from_parts(placements, 1)));
+            return Ok(Some(LeafHeader::single(leaf.placement())));
         }
         let leaf_view = PlanLeafView::of(plan, leaf);
         let ops = leaf_view.ops();
@@ -324,10 +290,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             };
             placements[slot] = placement;
         }
-        Ok(Some(LeafHeader {
-            placements,
-            len: old_header.len(),
-        }))
+        Ok(LeafHeader::try_from_parts(placements, old_header.len()))
     }
 
     fn placement_allows_box_only_reuse(
@@ -412,18 +375,37 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         Ok(PlacementCompatibility::Compatible)
     }
 
+    fn with_leaf_pieces_scratch(
+        &mut self,
+        index: usize,
+        fill: impl FnOnce(
+            &mut Self,
+            &mut LeafOpPiecesScratch<Sampling>,
+        ) -> Result<PackedLeafOps, GpuDrawError>,
+    ) -> Result<PackedLeafOps, GpuDrawError> {
+        self.target = RangeId::Leaf(index);
+        self.data.inputs_scratch.clear();
+        let mut pieces = std::mem::take(&mut self.data.leaf_pieces_scratch);
+        pieces.clear();
+        let result = fill(self, &mut pieces);
+        if result.is_err() {
+            pieces.clear();
+        }
+        self.data.leaf_pieces_scratch = pieces;
+        self.target = RangeId::Frame;
+        result
+    }
+
     fn pack_leaf(
         &mut self,
         plan: &ExecutionPlan,
         leaf: &PlannedLeaf,
         index: usize,
         block: usize,
-    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
-        self.target = RangeId::Leaf(index);
-        self.data.inputs_scratch.clear();
-        let result = self.fill_leaf(plan, leaf, block);
-        self.target = RangeId::Frame;
-        result
+    ) -> Result<PackedLeafOps, GpuDrawError> {
+        self.with_leaf_pieces_scratch(index, |packing, pieces| {
+            packing.fill_leaf(plan, leaf, block, pieces)
+        })
     }
 
     fn fill_leaf(
@@ -431,25 +413,24 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         plan: &ExecutionPlan,
         leaf: &PlannedLeaf,
         block: usize,
-    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
+        pieces: &mut LeafOpPiecesScratch<Sampling>,
+    ) -> Result<PackedLeafOps, GpuDrawError> {
         self.range().restart_leaf(block)?;
         let leaf_view = PlanLeafView::of(plan, leaf);
         let ops = leaf_view.ops();
-        let mut pieces = LeafOpPieces::with_op_capacity(ops.len());
+        pieces.reserve_ops(ops.len());
         let mut op_ends = Vec::with_capacity(ops.len());
         let mut path_mask_support = Vec::with_capacity(ops.len());
         for (op_index, op) in ops.iter().enumerate() {
-            let op_end = leaf_view.with_packed_op(op_index, |packed_op| {
-                self.pack_leaf_op(packed_op, &mut pieces)
-            })?;
+            let op_end = leaf_view
+                .with_packed_op(op_index, |packed_op| self.pack_leaf_op(packed_op, pieces))?;
             op_ends.push(op_end);
             let placement = leaf_view.op_placement(op);
             path_mask_support.push(self.op_path_mask_support_with_placement(op, placement)?);
         }
         Ok(PackedLeafOps {
-            pieces,
-            op_ends,
-            path_mask_support,
+            op_ends: op_ends.into_boxed_slice(),
+            path_mask_support: path_mask_support.into_boxed_slice(),
             reused_input_ranges: Vec::new(),
         })
     }

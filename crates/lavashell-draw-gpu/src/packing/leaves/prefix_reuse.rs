@@ -2,8 +2,8 @@
 mod tail;
 
 use super::{
-    LeafHeader, LeafOpPieces, PackedLeaf, PackedLeafParts, PlacedLeaf, PlacementCompatibility,
-    PlanLeafView, StoredLeafOps,
+    LeafHeader, LeafOpPiecesScratch, PackedLeaf, PackedLeafParts, PlacedLeaf,
+    PlacementCompatibility, PlanLeafView, StoredLeafOps,
 };
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
@@ -94,10 +94,16 @@ pub(super) fn op_pack_start(op_ends: &[OpPackEnd], op_index: usize) -> OpPackEnd
         .map_or(OpPackEnd::START, |prev| op_ends[prev])
 }
 
-pub(super) struct PackedLeafOps<Sampling> {
-    pub(super) pieces: LeafOpPieces<Sampling>,
+pub(super) struct LeafDiffOut<'out, Sampling> {
+    pub(super) pieces: &'out mut LeafOpPiecesScratch<Sampling>,
     pub(super) op_ends: Vec<OpPackEnd>,
     pub(super) path_mask_support: Vec<PathMaskClipSupport>,
+    pub(super) reused_input_ranges: Vec<Range<usize>>,
+}
+
+pub(super) struct PackedLeafOps {
+    pub(super) op_ends: Box<[OpPackEnd]>,
+    pub(super) path_mask_support: Box<[PathMaskClipSupport]>,
     pub(super) reused_input_ranges: Vec<Range<usize>>,
 }
 
@@ -157,17 +163,18 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 self.use_inputs(&held.packed.inputs[range.clone()]);
             }
         }
-        let header = LeafHeader::try_from_slice(&self.data.leaf_range.header)?;
+        let header = self.data.leaf_range.header;
         let inputs = self.data.inputs_scratch.drain(..).collect();
+        let pieces = self.data.leaf_pieces_scratch.take_packed();
         let packed = PackedLeaf::new(PackedLeafParts {
             working_space: self.working_space,
             lowering: leaf.lowering().cloned(),
             ops: StoredLeafOps::from_plan(plan, leaf)?,
             path_mask_support: packed_ops.path_mask_support,
             inputs,
-            pieces: packed_ops.pieces,
+            pieces,
             op_ends: packed_ops.op_ends,
-            range: self.data.leaf_range.take_packed_leaf(),
+            range: self.data.leaf_range.snapshot_packed_leaf(),
         });
         Ok(PlacedLeaf {
             key,
@@ -181,7 +188,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn pack_leaf_op(
         &mut self,
         op: &PrimitiveOp,
-        pieces: &mut LeafOpPieces<Sampling>,
+        pieces: &mut LeafOpPiecesScratch<Sampling>,
     ) -> Result<OpPackEnd, GpuDrawError> {
         self.op_used_optional_fallback = false;
         self.range().clear_reused_geometry_record();
@@ -259,13 +266,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         leaf: &PlannedLeaf,
         block: usize,
     ) -> bool {
-        let old_header = &packed.range.header;
+        let old_header = packed.range.header.as_slice();
         packed.working_space == self.working_space
             && !leaf.ops().is_empty()
             && !packed.ops.ops().is_empty()
-            && packed.range.words.at() == block * BLOCK_WORDS
+            && packed.range.words_at() == block * BLOCK_WORDS
             && packed.range.placement_count() == old_header.len()
-            && old_header.len() <= HEADER_RECORDS
     }
 
     fn match_reused_prefix(
@@ -274,7 +280,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         leaf_view: PlanLeafView<'_>,
     ) -> Result<Option<ReusedPrefix>, GpuDrawError> {
         let count = packed.ops.ops().len().min(leaf_view.ops().len());
-        let old_header = &packed.range.header;
+        let old_header = packed.range.header.as_slice();
         let mut mapped = [false; HEADER_RECORDS];
         let mut placements = [Placement::ROOT; HEADER_RECORDS];
         let mut prefix_len = 0;
@@ -331,10 +337,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if prefix_len == 0 {
             return Ok(None);
         }
+        let Some(header) = LeafHeader::try_from_parts(placements, prev_header) else {
+            return Ok(None);
+        };
         Ok(Some(ReusedPrefix {
             len: prefix_len,
             end: packed.op_ends[prefix_len - 1],
-            header: LeafHeader::from_parts(placements, prev_header),
+            header,
         }))
     }
 
@@ -345,12 +354,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         leaf: &PlannedLeaf,
         index: usize,
         block: usize,
-    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
-        self.target = RangeId::Leaf(index);
-        self.data.inputs_scratch.clear();
-        let result = self.fill_leaf_with_diff(packed, plan, leaf, index, block);
-        self.target = RangeId::Frame;
-        result
+    ) -> Result<PackedLeafOps, GpuDrawError> {
+        self.with_leaf_pieces_scratch(index, |packing, pieces| {
+            packing.fill_leaf_with_diff(packed, plan, leaf, index, block, pieces)
+        })
     }
 
     fn fill_leaf_with_diff(
@@ -360,13 +367,15 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         leaf: &PlannedLeaf,
         index: usize,
         block: usize,
-    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
+        pieces: &mut LeafOpPiecesScratch<Sampling>,
+    ) -> Result<PackedLeafOps, GpuDrawError> {
         let leaf_view = PlanLeafView::of(plan, leaf);
         let ops = leaf_view.ops();
         let prefix = self.match_reused_prefix(packed, leaf_view)?;
         self.range().restart_leaf(block)?;
-        let mut out = PackedLeafOps {
-            pieces: LeafOpPieces::with_op_capacity(ops.len()),
+        pieces.reserve_ops(ops.len());
+        let mut out = LeafDiffOut {
+            pieces,
             op_ends: Vec::with_capacity(ops.len()),
             path_mask_support: Vec::with_capacity(ops.len()),
             reused_input_ranges: Vec::new(),
@@ -376,7 +385,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 self.range().mark_geometry_tables();
             }
             self.range().words.extend_record_body(
-                packed.range.words.as_slice()[BLOCK_WORDS..prefix.end.words]
+                packed.range.words_slice()[BLOCK_WORDS..prefix.end.words]
                     .iter()
                     .copied(),
             );
@@ -406,13 +415,17 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 continue;
             }
             let op_end = leaf_view.with_packed_op(op_index, |packed_op| {
-                self.pack_leaf_op(packed_op, &mut out.pieces)
+                self.pack_leaf_op(packed_op, out.pieces)
             })?;
             out.op_ends.push(op_end);
             let placement = leaf_view.op_placement(op);
             out.path_mask_support
                 .push(self.op_path_mask_support_with_placement(op, placement)?);
         }
-        Ok(out)
+        Ok(PackedLeafOps {
+            op_ends: out.op_ends.into_boxed_slice(),
+            path_mask_support: out.path_mask_support.into_boxed_slice(),
+            reused_input_ranges: out.reused_input_ranges,
+        })
     }
 }

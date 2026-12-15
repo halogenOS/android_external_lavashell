@@ -64,7 +64,7 @@ impl RunCandidates {
 
 #[derive(Debug, Default)]
 pub(super) struct AxisShapeRuns {
-    by_route: HashMap<BlendRoute, RunCandidates, FastHashBuilder>,
+    by_route: Vec<(BlendRoute, RunCandidates)>,
 }
 
 pub(super) fn is_axis_coalescible(group: ShaderGroup) -> bool {
@@ -128,11 +128,22 @@ impl AxisShapeRunState {
 
 impl AxisShapeRuns {
     pub(super) fn candidates(&self, route: BlendRoute) -> Option<&[usize]> {
-        self.by_route.get(&route).map(RunCandidates::as_slice)
+        self.by_route
+            .iter()
+            .find(|(existing, _)| *existing == route)
+            .map(|(_, candidates)| candidates.as_slice())
     }
 
     pub(super) fn record(&mut self, route: BlendRoute, index: usize) {
-        RunCandidates::record_in(&mut self.by_route, route, index);
+        if let Some((_, existing)) = self
+            .by_route
+            .iter_mut()
+            .find(|(existing, _)| *existing == route)
+        {
+            existing.push(index);
+        } else {
+            self.by_route.push((route, RunCandidates::one(index)));
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -226,6 +237,41 @@ impl<Sampling: ExternalSamplingKey> RunState<Sampling> {
         match self {
             Self::AxisShape { shape, .. } => Some(*shape),
             Self::Exact(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lavashell_draw::BlendMode;
+
+    #[test]
+    fn axis_shape_runs_tracks_every_blend_route_and_clears_warm_storage() {
+        let mut runs = AxisShapeRuns::default();
+        let routes = [BlendRoute::Overwrite, BlendRoute::DestinationRead]
+            .into_iter()
+            .chain(BlendMode::ALL.into_iter().map(BlendRoute::SingleSource))
+            .chain(BlendMode::ALL.into_iter().map(BlendRoute::DualSource));
+
+        for (index, route) in routes.enumerate() {
+            runs.record(route, index);
+            runs.record(route, index + 100);
+            assert_eq!(runs.candidates(route), Some(&[index, index + 100][..]));
+        }
+        assert_eq!(runs.by_route.len(), 2 + 2 * BlendMode::ALL.len());
+
+        let capacity_before_clear = runs.by_route.capacity();
+        runs.clear();
+        assert!(runs.by_route.is_empty());
+        assert_eq!(runs.by_route.capacity(), capacity_before_clear);
+        for route in [
+            BlendRoute::Overwrite,
+            BlendRoute::DestinationRead,
+            BlendRoute::SingleSource(BlendMode::SrcOver),
+            BlendRoute::DualSource(BlendMode::Src),
+        ] {
+            assert_eq!(runs.candidates(route), None);
         }
     }
 }

@@ -97,7 +97,7 @@ fn translated_gradient_frames_reuse_cached_ramp_and_respect_geometry_eligibility
         cached
             .prepared_ramps
             .cached_ramp(spec.stops(), spec.interpolation(), false),
-        Some(CachedRamp::AlreadyPrepared)
+        Some(CachedRamp::AlreadyPrepared(..))
     ));
     assert!(cached.try_place_prepared_ramps(&mut atlas));
     atlas.commit_frame();
@@ -111,7 +111,7 @@ fn translated_gradient_frames_reuse_cached_ramp_and_respect_geometry_eligibility
         cached
             .prepared_ramps
             .cached_ramp(spec.stops(), spec.interpolation(), false),
-        Some(CachedRamp::AlreadyPrepared)
+        Some(CachedRamp::AlreadyPrepared(..))
     ));
     assert_eq!(
         prepare_srgb(&mut fresh, &scrolled_plan, &atlas)?,
@@ -172,7 +172,7 @@ fn same_frame_mixed_eligibility_prepares_ramp_in_either_order() -> Result<(), Gp
             cached
                 .prepared_ramps
                 .cached_ramp(spec.stops(), spec.interpolation(), false),
-            Some(CachedRamp::AlreadyPrepared)
+            Some(CachedRamp::AlreadyPrepared(..))
         ));
         assert!(cached.try_place_prepared_ramps(&mut atlas));
         atlas.commit_frame();
@@ -186,7 +186,7 @@ fn same_frame_mixed_eligibility_prepares_ramp_in_either_order() -> Result<(), Gp
             cached
                 .prepared_ramps
                 .cached_ramp(spec.stops(), spec.interpolation(), false),
-            Some(CachedRamp::AlreadyPrepared)
+            Some(CachedRamp::AlreadyPrepared(..))
         ));
         assert_eq!(
             prepare_srgb(&mut fresh, &plan, &atlas)?,
@@ -270,7 +270,7 @@ fn assert_animated_ramps_cached(
 ) {
     assert!(matches!(
         ramps.cached_ramp(translucent_stops, InterpolationSpace::Oklab, false),
-        Some(CachedRamp::AlreadyPrepared)
+        Some(CachedRamp::AlreadyPrepared(..))
     ));
     assert!(matches!(
         ramps.cached_ramp(hard_stops, InterpolationSpace::Oklab, true),

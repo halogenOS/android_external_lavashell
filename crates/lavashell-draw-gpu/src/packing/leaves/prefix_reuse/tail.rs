@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{OpPackEnd, OpReuseEligibility, PackedLeafOps, op_pack_start};
+use super::{LeafDiffOut, OpPackEnd, OpReuseEligibility, op_pack_start};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::geometry::OpPiece;
@@ -50,7 +50,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if !word_aligned {
             return Ok(None);
         }
-        let old_header = &packed.range.header[..old_end.header];
+        let old_header = &packed.range.header.as_slice()[..old_end.header];
         let matched = self.match_reusable_op(
             packed,
             leaf_view,
@@ -95,7 +95,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         leaf_view: PlanLeafView<'_>,
         op_index: usize,
         leaf_index: usize,
-        out: &mut PackedLeafOps<Sampling>,
+        out: &mut LeafDiffOut<'_, Sampling>,
     ) -> Result<TailOpReuse, GpuDrawError> {
         let Some(planned) = self.plan_tail_op_reuse(packed, leaf_view, op_index)? else {
             return Ok(TailOpReuse::Repack);
@@ -114,7 +114,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         if old_start.words < old_end.words {
             self.range().words.extend_record_body(
-                packed.range.words.as_slice()[old_start.words..old_end.words]
+                packed.range.words_slice()[old_start.words..old_end.words]
                     .iter()
                     .copied(),
             );

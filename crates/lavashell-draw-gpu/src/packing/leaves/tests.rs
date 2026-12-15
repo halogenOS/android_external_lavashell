@@ -288,7 +288,7 @@ fn pixel_snapped_fractional_density_scroll_reuses_packed_body_with_header_only_w
 
 fn clone_packed_with_range(
     source: &PackedLeaf<StandInSampling>,
-    range: RangePack,
+    range: PackedLeafRange,
 ) -> Arc<PackedLeaf<StandInSampling>> {
     Arc::new(PackedLeaf::new(PackedLeafParts {
         working_space: source.working_space,
@@ -328,10 +328,10 @@ fn body_placement_leaf_with_clip_repacks_instead_of_reusing_stale_body_records()
             Arc::clone(&resident.packed),
         )
     };
-    let mut range = RangePack::default();
+    let mut range = crate::packing::range::RangePack::default();
     let op_placement = initial.ops.op_placement(&initial.ops.ops()[0]);
     range.placement_at.extend([(op_placement, 0_u32)]);
-    let body_placed = clone_packed_with_range(&initial, range.take_packed_leaf());
+    let body_placed = clone_packed_with_range(&initial, range.snapshot_packed_leaf());
     packer.space.hold_leaf(
         key,
         ResidentLeaf::with_body(blocks, header, Arc::clone(&body_placed), body_written_in),
@@ -366,16 +366,19 @@ fn unmapped_header_slot_prevents_leaf_reuse() -> Result<(), LeafPackTestFailure>
             Arc::clone(&resident.packed),
         )
     };
-    let mut range = RangePack::default();
-    range.words = initial.range.words.clone();
-    range.instances = initial.range.instances.clone();
+    let mut range = crate::packing::range::RangePack::default();
+    range.words.restart(initial.range.words_at());
+    range
+        .words
+        .extend_record_body(initial.range.words_slice().iter().copied());
+    range.instances = initial.range.instances.to_vec();
     let op_placement = initial.ops.op_placement(&initial.ops.ops()[0]);
-    range.header.push(op_placement);
-    range.header.push(Placement::ROOT);
+    range.header.push(op_placement)?;
+    range.header.push(Placement::ROOT)?;
     range
         .placement_at
         .extend([(op_placement, 0_u32), (Placement::ROOT, 1_u32)]);
-    let unmapped = clone_packed_with_range(&initial, range.take_packed_leaf());
+    let unmapped = clone_packed_with_range(&initial, range.snapshot_packed_leaf());
     packer.space.hold_leaf(
         key,
         ResidentLeaf::with_body(blocks, header, Arc::clone(&unmapped), body_written_in),

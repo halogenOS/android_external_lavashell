@@ -65,26 +65,30 @@ impl<'pieces, Sampling> OpPieceSink<'pieces, Sampling> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(in crate::packing) struct LeafOpPieces<Sampling> {
+#[derive(Debug)]
+pub(in crate::packing) struct LeafOpPiecesScratch<Sampling> {
     pieces: Vec<OpPiece<Sampling>>,
     ends: Vec<usize>,
 }
 
-impl<Sampling> LeafOpPieces<Sampling> {
-    pub(super) fn with_op_capacity(ops: usize) -> Self {
+impl<Sampling> Default for LeafOpPiecesScratch<Sampling> {
+    fn default() -> Self {
         Self {
-            pieces: Vec::with_capacity(ops),
-            ends: Vec::with_capacity(ops),
+            pieces: Vec::new(),
+            ends: Vec::new(),
         }
     }
+}
 
-    pub(in crate::packing) const fn len(&self) -> usize {
-        self.ends.len()
+impl<Sampling> LeafOpPiecesScratch<Sampling> {
+    pub(super) fn clear(&mut self) {
+        self.pieces.clear();
+        self.ends.clear();
     }
 
-    pub(super) const fn total_pieces(&self) -> usize {
-        self.pieces.len()
+    pub(super) fn reserve_ops(&mut self, ops: usize) {
+        self.pieces.reserve(ops);
+        self.ends.reserve(ops);
     }
 
     pub(super) fn push_op<T, E>(
@@ -108,26 +112,6 @@ impl<Sampling> LeafOpPieces<Sampling> {
         }
     }
 
-    fn op_range(&self, op_index: usize) -> Option<Range<usize>> {
-        let &end = self.ends.get(op_index)?;
-        let start = op_index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
-        Some(start..end)
-    }
-
-    pub(in crate::packing) fn get(&self, op_index: usize) -> Option<&[OpPiece<Sampling>]> {
-        self.pieces.get(self.op_range(op_index)?)
-    }
-
-    pub(super) fn op_pieces(&self, op_index: usize) -> &[OpPiece<Sampling>] {
-        self.get(op_index).unwrap_or(&[])
-    }
-
-    pub(super) fn op_pieces_mut(&mut self, op_index: usize) -> &mut [OpPiece<Sampling>] {
-        self.op_range(op_index)
-            .and_then(|range| self.pieces.get_mut(range))
-            .unwrap_or(&mut [])
-    }
-
     pub(super) fn extend_op(&mut self, op_pieces: impl IntoIterator<Item = OpPiece<Sampling>>) {
         self.pieces.extend(op_pieces);
         self.ends.push(self.pieces.len());
@@ -135,7 +119,7 @@ impl<Sampling> LeafOpPieces<Sampling> {
 
     pub(super) fn extend_prefix_with_range(
         &mut self,
-        source: &Self,
+        source: &LeafOpPieces<Sampling>,
         op_count: usize,
         range: RangeId,
     ) where
@@ -155,6 +139,48 @@ impl<Sampling> LeafOpPieces<Sampling> {
         self.ends.reserve(op_count);
         self.ends
             .extend(source.ends[..op_count].iter().map(|&end| base + end));
+    }
+
+    pub(super) fn take_packed(&mut self) -> LeafOpPieces<Sampling> {
+        let pieces: Box<[OpPiece<Sampling>]> = self.pieces.drain(..).collect();
+        let ends: Box<[usize]> = self.ends.drain(..).collect();
+        LeafOpPieces { pieces, ends }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::packing) struct LeafOpPieces<Sampling> {
+    pieces: Box<[OpPiece<Sampling>]>,
+    ends: Box<[usize]>,
+}
+
+impl<Sampling> LeafOpPieces<Sampling> {
+    pub(in crate::packing) const fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(super) const fn total_pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn op_range(&self, op_index: usize) -> Option<Range<usize>> {
+        let &end = self.ends.get(op_index)?;
+        let start = op_index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        Some(start..end)
+    }
+
+    pub(in crate::packing) fn get(&self, op_index: usize) -> Option<&[OpPiece<Sampling>]> {
+        self.pieces.get(self.op_range(op_index)?)
+    }
+
+    pub(super) fn op_pieces(&self, op_index: usize) -> &[OpPiece<Sampling>] {
+        self.get(op_index).unwrap_or(&[])
+    }
+
+    pub(super) fn op_pieces_mut(&mut self, op_index: usize) -> &mut [OpPiece<Sampling>] {
+        self.op_range(op_index)
+            .and_then(|range| self.pieces.get_mut(range))
+            .unwrap_or(&mut [])
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &[OpPiece<Sampling>]> {
@@ -344,32 +370,41 @@ mod tests {
 
     #[test]
     fn push_op_records_boundaries_rolls_back_on_error_and_extends_prefixes() -> Result<(), ()> {
-        let mut ops = LeafOpPieces::with_op_capacity(3);
-        ops.push_op(|out| -> Result<(), ()> {
+        let mut scratch = LeafOpPiecesScratch::default();
+        scratch.reserve_ops(3);
+        scratch.push_op(|out| -> Result<(), ()> {
             assert_eq!(out.len(), 0);
             out.push(piece(RangeId::Leaf(0), 0..2));
             assert_eq!(out.len(), 1);
             Ok(())
         })?;
-        ops.push_op(|out| -> Result<(), ()> {
+        scratch.push_op(|out| -> Result<(), ()> {
             assert_eq!(out.len(), 0);
             Ok(())
         })?;
-        ops.push_op(|out| -> Result<(), ()> {
+        scratch.push_op(|out| -> Result<(), ()> {
             assert_eq!(out.len(), 0);
             out.extend([piece(RangeId::Leaf(0), 2..4), piece(RangeId::Leaf(0), 4..7)]);
             assert_eq!(out.len(), 2);
             Ok(())
         })?;
         assert!(
-            ops.push_op(|out| {
-                assert_eq!(out.len(), 0);
-                out.push(piece(RangeId::Leaf(0), 7..9));
-                assert_eq!(out.len(), 1);
-                Err::<(), ()>(())
-            })
-            .is_err()
+            scratch
+                .push_op(|out| {
+                    assert_eq!(out.len(), 0);
+                    out.push(piece(RangeId::Leaf(0), 7..9));
+                    assert_eq!(out.len(), 1);
+                    Err::<(), ()>(())
+                })
+                .is_err()
         );
+        let pieces_cap = scratch.pieces.capacity();
+        let ends_cap = scratch.ends.capacity();
+        let ops = scratch.take_packed();
+        assert!(scratch.pieces.is_empty());
+        assert_eq!(scratch.ends.as_slice(), &[]);
+        assert_eq!(scratch.pieces.capacity(), pieces_cap);
+        assert_eq!(scratch.ends.capacity(), ends_cap);
         assert_eq!(ops.len(), 3);
         assert_eq!(ops.total_pieces(), 3);
         assert_eq!(ops.get(0).map(<[_]>::len), Some(1));
@@ -385,17 +420,19 @@ mod tests {
             .collect();
         assert_eq!(iterated, vec![vec![0..2], vec![], vec![2..4, 4..7]]);
 
-        let mut from_empty = LeafOpPieces::with_op_capacity(3);
-        from_empty.extend_prefix_with_range(&ops, 0, RangeId::Leaf(5));
-        assert_eq!(from_empty.len(), 0);
-        from_empty.extend_prefix_with_range(&ops, 3, RangeId::Leaf(5));
+        scratch.clear();
+        scratch.extend_prefix_with_range(&ops, 0, RangeId::Leaf(5));
+        assert_eq!(scratch.take_packed().len(), 0);
+        scratch.extend_prefix_with_range(&ops, 3, RangeId::Leaf(5));
+        let from_empty = scratch.take_packed();
         assert_eq!(from_empty.len(), 3);
         assert_eq!(from_empty.op_pieces(0)[0].range, RangeId::Leaf(5));
         assert_eq!(from_empty.op_pieces(2)[1].range, RangeId::Leaf(5));
 
-        let mut non_empty = LeafOpPieces::with_op_capacity(4);
-        non_empty.extend_op([piece(RangeId::Leaf(9), 10..12)]);
-        non_empty.extend_prefix_with_range(&ops, 3, RangeId::Leaf(7));
+        scratch.clear();
+        scratch.extend_op([piece(RangeId::Leaf(9), 10..12)]);
+        scratch.extend_prefix_with_range(&ops, 3, RangeId::Leaf(7));
+        let non_empty = scratch.take_packed();
         assert_eq!(non_empty.len(), 4);
         assert_eq!(non_empty.total_pieces(), 4);
         assert_eq!(non_empty.op_pieces(0)[0].instances, 10..12);

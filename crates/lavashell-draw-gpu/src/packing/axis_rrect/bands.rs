@@ -63,7 +63,11 @@ impl<'shape> AxisRrectBands<'shape> {
         mut visit: impl FnMut(BandPiece) -> Result<(), DrawError>,
     ) -> Result<(), DrawError> {
         for &quad in quads {
-            if self.geometry.contains_rect(quad)? == Containment::Enclosed {
+            if self
+                .geometry
+                .contains_rect_with_narrowed(self.narrowed, quad)?
+                == Containment::Enclosed
+            {
                 visit(BandPiece::Enclosed(quad))?;
                 continue;
             }
@@ -92,7 +96,11 @@ impl<'shape> AxisRrectBands<'shape> {
         let Some(rect) = non_empty_rect(edges)? else {
             return Ok(());
         };
-        let piece = if self.geometry.contains_rect(rect)? == Containment::Enclosed {
+        let piece = if self
+            .geometry
+            .contains_rect_with_narrowed(self.narrowed, rect)?
+            == Containment::Enclosed
+        {
             BandPiece::Enclosed(rect)
         } else {
             BandPiece::BandCell(rect)

@@ -108,7 +108,10 @@ fn bulk_range_staging_matches_word_by_word_image_staging_after_odd_masks()
         let mut writes_bulk = Vec::new();
         let mut writes_iter = Vec::new();
         range.stage(&mut staged_bulk, &mut writes_bulk)?;
-        let expected_words: Vec<Words> = range.image().collect();
+        let expected_words: Vec<Words> = (range.words.as_slice().iter().copied())
+            .chain(std::iter::repeat_n([0; 4], range.padding()))
+            .chain(bytemuck::cast_slice(&range.instances).iter().copied())
+            .collect();
         stage_word_slice(
             &mut staged_iter,
             &mut writes_iter,
@@ -144,19 +147,50 @@ fn range_body_eq_ignores_header_and_detects_word_and_instance_differences()
     first.restart_leaf(1)?;
     first.words.append(WORDS)?;
     first.instances.push(sample_instance(7));
+    let first_packed = first.snapshot_packed_leaf();
 
     let mut second = RangePack::default();
     second.restart_leaf(1)?;
     second.words.append(WORDS)?;
     second.instances.push(sample_instance(7));
-    assert!(first.body_eq(&second));
+    let mut second_packed = second.snapshot_packed_leaf();
+    assert!(first_packed.body_eq(&second_packed));
 
-    second.instances[0].shape[0] = 8;
-    assert!(!first.body_eq(&second));
+    second_packed.instances[0].shape[0] = 8;
+    assert!(!first_packed.body_eq(&second_packed));
 
-    second.instances[0].shape[0] = 7;
+    second.restart_leaf(1)?;
+    second.words.append(WORDS)?;
     second.words.append([[99, 98, 97, 96]])?;
-    assert!(!first.body_eq(&second));
+    second.instances.push(sample_instance(7));
+    let third_packed = second.snapshot_packed_leaf();
+    assert!(!first_packed.body_eq(&third_packed));
+    Ok(())
+}
+
+#[test]
+fn snapshot_packed_leaf_keeps_range_scratch_warm_for_next_leaf() -> Result<(), GpuDrawError> {
+    let mut range = RangePack::default();
+    range.restart_leaf(2)?;
+    range.words.append(WORDS)?;
+    range.instances.push(sample_instance(11));
+    range.instances.push(sample_instance(22));
+    range
+        .placement_at
+        .extend([(lavashell_draw::Placement::ROOT, 0_u32)]);
+    let instances_cap = range.instances.capacity();
+    let placements_cap = range.placement_at.capacity();
+
+    let packed = range.snapshot_packed_leaf();
+    assert_eq!(packed.words_at(), 2 * BLOCK_WORDS);
+    assert_eq!(packed.words_slice().len(), BLOCK_WORDS + WORDS.len());
+    assert_eq!(packed.instances.len(), 2);
+    assert_eq!(packed.placement_count(), 1);
+    assert_eq!(range.words.as_slice(), &[[0; 4]; 0]);
+    assert_eq!(range.instances.len(), 0);
+    assert!(range.placement_at.is_empty());
+    assert!(range.instances.capacity() >= instances_cap);
+    assert!(range.placement_at.capacity() >= placements_cap);
     Ok(())
 }
 
@@ -168,6 +202,7 @@ fn bulk_leaf_header_staging_matches_word_by_word_staging_after_odd_masks()
     range.words.append(WORDS)?;
     range.instances.push(sample_instance(17));
     range.instances.push(sample_instance(23));
+    let packed = range.snapshot_packed_leaf();
     let mut header = LeafHeaderRecords::EMPTY;
     header.try_push(PlacementRecord {
         offset: [10, 20, 0, 0],
@@ -194,13 +229,13 @@ fn bulk_leaf_header_staging_matches_word_by_word_staging_after_odd_masks()
         };
         let mut writes_bulk = Vec::new();
         let mut writes_iter = Vec::new();
-        range.stage_with_header(&mut staged_bulk, &mut writes_bulk, at, &header)?;
+        packed.stage_with_header(&mut staged_bulk, &mut writes_bulk, at, &header)?;
         let header_words = bytemuck::cast_slice::<PlacementRecord, Words>(header.as_slice())
             .iter()
             .copied()
             .chain(std::iter::repeat([0; 4]))
             .take(BLOCK_WORDS);
-        let expected_words: Vec<Words> = header_words.chain(range.body()).collect();
+        let expected_words: Vec<Words> = header_words.chain(packed.body()).collect();
         stage_word_slice(&mut staged_iter, &mut writes_iter, at, &expected_words)?;
         assert_eq!(writes_bulk, writes_iter, "{mask_bytes} mask bytes");
         assert_eq!(
@@ -219,6 +254,7 @@ fn stage_with_header_handles_ranges_shorter_than_one_block_without_panicking()
     short.restart(0);
     short.words.append(WORDS)?;
     short.instances.push(sample_instance(5));
+    let packed = short.snapshot_packed_leaf();
     let mut header = LeafHeaderRecords::EMPTY;
     header.try_push(PlacementRecord {
         offset: [3, 4, 0, 0],
@@ -229,13 +265,13 @@ fn stage_with_header_handles_ranges_shorter_than_one_block_without_panicking()
     let mut staged_iter = StagedBytes::new();
     let mut writes_bulk = Vec::new();
     let mut writes_iter = Vec::new();
-    short.stage_with_header(&mut staged_bulk, &mut writes_bulk, 0, &header)?;
+    packed.stage_with_header(&mut staged_bulk, &mut writes_bulk, 0, &header)?;
     let header_words = bytemuck::cast_slice::<PlacementRecord, Words>(header.as_slice())
         .iter()
         .copied()
         .chain(std::iter::repeat([0; 4]))
         .take(BLOCK_WORDS);
-    let expected_words: Vec<Words> = header_words.chain(short.body()).collect();
+    let expected_words: Vec<Words> = header_words.chain(packed.body()).collect();
     stage_word_slice(&mut staged_iter, &mut writes_iter, 0, &expected_words)?;
     assert_eq!(writes_bulk, writes_iter);
     assert_eq!(staged_bulk.as_bytes(), staged_iter.as_bytes());

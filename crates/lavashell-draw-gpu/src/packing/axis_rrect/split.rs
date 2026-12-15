@@ -99,7 +99,11 @@ impl Splitter<'_> {
     fn classify(&self, rect: PixelRect) -> Result<QuadClass, DrawError> {
         if is_strictly_outside(self.narrowed, rect) {
             Ok(QuadClass::Outside)
-        } else if self.geometry.contains_rect(rect)? == Containment::Enclosed {
+        } else if self
+            .geometry
+            .contains_rect_with_narrowed(self.narrowed, rect)?
+            == Containment::Enclosed
+        {
             Ok(QuadClass::Inside)
         } else {
             Ok(QuadClass::Rim)
@@ -184,7 +188,11 @@ impl Splitter<'_> {
         let Some(rect) = trim_outside(self.narrowed, rect)? else {
             return Ok(());
         };
-        if self.geometry.contains_rect(rect)? == Containment::Enclosed {
+        if self
+            .geometry
+            .contains_rect_with_narrowed(self.narrowed, rect)?
+            == Containment::Enclosed
+        {
             self.out.interior.push(rect);
             return Ok(());
         }
@@ -218,7 +226,10 @@ impl Splitter<'_> {
         if let Some(flap) = non_empty_rect(flap_edges)?
             && flap.width() >= FRAGMENT_QUAD_SIDE
             && flap.height() >= FRAGMENT_QUAD_SIDE
-            && self.geometry.contains_rect(flap)? == Containment::Enclosed
+            && self
+                .geometry
+                .contains_rect_with_narrowed(self.narrowed, flap)?
+                == Containment::Enclosed
         {
             let cap = self.trim_edges(oriented_edges(
                 spec.orientation,
@@ -277,7 +288,11 @@ impl Splitter<'_> {
         let Some(center) = non_empty_rect([cx0, cy0, cx1, cy1])? else {
             return self.push_classified(quad, true);
         };
-        if self.geometry.contains_rect(center)? != Containment::Enclosed {
+        if self
+            .geometry
+            .contains_rect_with_narrowed(self.narrowed, center)?
+            != Containment::Enclosed
+        {
             return self.push_classified(quad, true);
         }
         self.out.interior.push(center);

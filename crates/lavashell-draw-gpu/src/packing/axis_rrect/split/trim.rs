@@ -65,39 +65,60 @@ enum TrimOutcome {
     Outside,
 }
 
+fn is_outside_corner_clipped(
+    narrowed: &AxisRrectGeometry,
+    clipped: [f64; 4],
+    corner: Corner,
+) -> bool {
+    let [rx, ry] = corner.radii(&narrowed.corners);
+    if rx <= 0.0 || ry <= 0.0 {
+        return false;
+    }
+    let [cx, cy] = corner.center(narrowed.bounds, [rx, ry]);
+    let (in_x, dx) = match corner.x_side() {
+        CornerEdge::Low => (clipped[2] <= cx, cx - clipped[2]),
+        CornerEdge::High => (clipped[0] >= cx, clipped[0] - cx),
+    };
+    let (in_y, dy) = match corner.y_side() {
+        CornerEdge::Low => (clipped[3] <= cy, cy - clipped[3]),
+        CornerEdge::High => (clipped[1] >= cy, clipped[1] - cy),
+    };
+    if !in_x || !in_y {
+        return false;
+    }
+    let u = dx / rx;
+    let v = dy / ry;
+    u * u + v * v >= 1.0
+}
+
+fn clipped_edges(narrowed: &AxisRrectGeometry, rect: PixelRect) -> Option<[f64; 4]> {
+    let [bx0, by0, bx1, by1] = narrowed.bounds;
+    let clipped = [
+        rect.min_x().max(bx0),
+        rect.min_y().max(by0),
+        rect.max_x().min(bx1),
+        rect.max_y().min(by1),
+    ];
+    (clipped[0] < clipped[2] && clipped[1] < clipped[3]).then_some(clipped)
+}
+
+fn is_outside_corner(narrowed: &AxisRrectGeometry, rect: PixelRect, corner: Corner) -> bool {
+    let Some(clipped) = clipped_edges(narrowed, rect) else {
+        return true;
+    };
+    is_outside_corner_clipped(narrowed, clipped, corner)
+}
+
 pub(in crate::packing::axis_rrect) fn is_strictly_outside(
     narrowed: &AxisRrectGeometry,
     rect: PixelRect,
 ) -> bool {
-    let [bx0, by0, bx1, by1] = narrowed.bounds;
-    let cx0 = rect.min_x().max(bx0);
-    let cy0 = rect.min_y().max(by0);
-    let cx1 = rect.max_x().min(bx1);
-    let cy1 = rect.max_y().min(by1);
-    if cx0 >= cx1 || cy0 >= cy1 {
+    let Some(clipped) = clipped_edges(narrowed, rect) else {
         return true;
-    }
-    Corner::ALL.into_iter().any(|corner| {
-        let [rx, ry] = corner.radii(&narrowed.corners);
-        if rx <= 0.0 || ry <= 0.0 {
-            return false;
-        }
-        let [cx, cy] = corner.center(narrowed.bounds, [rx, ry]);
-        let (in_x, dx) = match corner.x_side() {
-            CornerEdge::Low => (cx1 <= cx, cx - cx1),
-            CornerEdge::High => (cx0 >= cx, cx0 - cx),
-        };
-        let (in_y, dy) = match corner.y_side() {
-            CornerEdge::Low => (cy1 <= cy, cy - cy1),
-            CornerEdge::High => (cy0 >= cy, cy0 - cy),
-        };
-        if !in_x || !in_y {
-            return false;
-        }
-        let u = dx / rx;
-        let v = dy / ry;
-        u * u + v * v >= 1.0
-    })
+    };
+    Corner::ALL
+        .into_iter()
+        .any(|corner| is_outside_corner_clipped(narrowed, clipped, corner))
 }
 
 pub(in crate::packing::axis_rrect) fn is_outside_both(
@@ -118,6 +139,7 @@ fn arc_span(delta: f64, delta_radius: f64, span_radius: f64) -> Option<f64> {
 
 fn trim_edge(
     narrowed: &AxisRrectGeometry,
+    corner: Corner,
     edge: CornerEdge,
     candidate: f64,
     bounds: [f64; 2],
@@ -139,7 +161,7 @@ fn trim_edge(
             CornerEdge::Low => value > current,
             CornerEdge::High => value < current,
         };
-        if shrinks && strip(value)?.is_some_and(|rect| is_strictly_outside(narrowed, rect)) {
+        if shrinks && strip(value)?.is_some_and(|rect| is_outside_corner(narrowed, rect, corner)) {
             return Ok(value);
         }
     }
@@ -158,27 +180,34 @@ fn trim_corner(
     let [cx, cy] = corner.center(narrowed.bounds, [rx, ry]);
     let x_side = corner.x_side();
     let y_side = corner.y_side();
+    let reaches_x = match x_side {
+        CornerEdge::Low => edges[0] < cx,
+        CornerEdge::High => edges[2] > cx,
+    };
+    let reaches_y = match y_side {
+        CornerEdge::Low => edges[1] < cy,
+        CornerEdge::High => edges[3] > cy,
+    };
+    if !reaches_x || !reaches_y {
+        return Ok(TrimOutcome::Kept);
+    }
     let (within_vertical_band, dy) = match y_side {
         CornerEdge::Low => (edges[3] <= cy, cy - edges[3]),
         CornerEdge::High => (edges[1] >= cy, edges[1] - cy),
     };
-    let reaches_horizontal_arc = match x_side {
-        CornerEdge::Low => edges[0] < cx,
-        CornerEdge::High => edges[2] > cx,
-    };
-    if within_vertical_band && reaches_horizontal_arc {
+    if within_vertical_band {
         let Some(dx) = arc_span(dy, ry, rx) else {
             return Ok(TrimOutcome::Outside);
         };
         let [x0, y0, x1, y1] = *edges;
         match x_side {
             CornerEdge::Low => {
-                edges[0] = trim_edge(narrowed, x_side, cx - dx, [x0, x1], |cut| {
+                edges[0] = trim_edge(narrowed, corner, x_side, cx - dx, [x0, x1], |cut| {
                     non_empty_rect([x0, y0, cut, y1])
                 })?;
             }
             CornerEdge::High => {
-                edges[2] = trim_edge(narrowed, x_side, cx + dx, [x0, x1], |cut| {
+                edges[2] = trim_edge(narrowed, corner, x_side, cx + dx, [x0, x1], |cut| {
                     non_empty_rect([cut, y0, x1, y1])
                 })?;
             }
@@ -191,23 +220,19 @@ fn trim_corner(
         CornerEdge::Low => (edges[2] <= cx, cx - edges[2]),
         CornerEdge::High => (edges[0] >= cx, edges[0] - cx),
     };
-    let reaches_vertical_arc = match y_side {
-        CornerEdge::Low => edges[1] < cy,
-        CornerEdge::High => edges[3] > cy,
-    };
-    if within_horizontal_band && reaches_vertical_arc {
+    if within_horizontal_band {
         let Some(dy) = arc_span(dx, rx, ry) else {
             return Ok(TrimOutcome::Outside);
         };
         let [x0, y0, x1, y1] = *edges;
         match y_side {
             CornerEdge::Low => {
-                edges[1] = trim_edge(narrowed, y_side, cy - dy, [y0, y1], |cut| {
+                edges[1] = trim_edge(narrowed, corner, y_side, cy - dy, [y0, y1], |cut| {
                     non_empty_rect([x0, y0, x1, cut])
                 })?;
             }
             CornerEdge::High => {
-                edges[3] = trim_edge(narrowed, y_side, cy + dy, [y0, y1], |cut| {
+                edges[3] = trim_edge(narrowed, corner, y_side, cy + dy, [y0, y1], |cut| {
                     non_empty_rect([x0, cut, x1, y1])
                 })?;
             }

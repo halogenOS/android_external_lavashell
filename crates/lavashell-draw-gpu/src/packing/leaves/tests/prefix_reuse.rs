@@ -52,7 +52,7 @@ fn assert_range_matches(
     actual: &PackedLeaf<StandInSampling>,
     expected: &PackedLeaf<StandInSampling>,
 ) {
-    assert_eq!(actual.range.words.at(), expected.range.words.at());
+    assert_eq!(actual.range.words_at(), expected.range.words_at());
     assert_eq!(
         actual.range.has_geometry_tables(),
         expected.range.has_geometry_tables()
@@ -153,8 +153,8 @@ fn changed_suffix_and_shrinking_leaf_reuse_prefix_in_place_and_match_fresh_pack(
     assert_eq!(packed_2.op_ends[..2], packed_1.op_ends[..2]);
     let prefix_words = packed_1.op_ends[1].words;
     assert_eq!(
-        &packed_2.range.words.as_slice()[..prefix_words],
-        &packed_1.range.words.as_slice()[..prefix_words]
+        &packed_2.range.words_slice()[..prefix_words],
+        &packed_1.range.words_slice()[..prefix_words]
     );
     let fresh_2 = fresh_packed_at_block(&frame_2, [8.0, 10.0], None, blocks_2.start)?;
     assert_range_matches(&packed_2, &fresh_2);
@@ -162,7 +162,7 @@ fn changed_suffix_and_shrinking_leaf_reuse_prefix_in_place_and_match_fresh_pack(
     pack_leaf_at(&mut packer, &frame_3_shrunk, [8.0, 10.0], None, true)?;
     let (blocks_3, packed_3) = resident_blocks_and_packed(&packer, &frame_3_shrunk)?;
     assert_eq!(blocks_3, blocks_1);
-    assert_eq!(packed_3.op_ends, packed_1.op_ends[..2]);
+    assert_eq!(packed_3.op_ends.as_ref(), &packed_1.op_ends[..2]);
     let fresh_3 = fresh_packed_at_block(&frame_3_shrunk, [8.0, 10.0], None, blocks_3.start)?;
     assert_range_matches(&packed_3, &fresh_3);
     Ok(())

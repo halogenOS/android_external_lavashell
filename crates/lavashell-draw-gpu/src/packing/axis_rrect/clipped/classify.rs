@@ -59,7 +59,11 @@ fn subdivide_against_clips(
             if split::is_outside_both(&clip.geometry, &clip.narrowed, quad) {
                 continue;
             }
-            if clip.geometry.contains_rect(quad)? == Containment::Enclosed {
+            if clip
+                .geometry
+                .contains_rect_with_narrowed(&clip.narrowed, quad)?
+                == Containment::Enclosed
+            {
                 next.push(quad);
                 continue;
             }
@@ -133,7 +137,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             if split::is_outside_both(&shape_geo, &shape_narrowed, quad) {
                 continue;
             }
-            if shape_geo.contains_rect(quad)? == Containment::Enclosed {
+            if shape_geo.contains_rect_with_narrowed(&shape_narrowed, quad)?
+                == Containment::Enclosed
+            {
                 interior_quads.push(quad);
             } else {
                 rim_quads.push(quad);

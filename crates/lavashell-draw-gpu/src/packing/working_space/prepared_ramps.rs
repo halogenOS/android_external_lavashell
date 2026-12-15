@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use lavashell_draw::{
-    AtlasMaskKey, AtlasSlot, FastHashBuilder, FrameCache, GlyphMask, GradientStops,
+    AtlasMaskKey, AtlasSlot, FastHashBuilder, FrameCache, GlyphAtlas, GlyphMask, GradientStops,
     InterpolationSpace, LoweringIdentity, RampMaskKey, ValidatedSrgbStops,
 };
 use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 trait StopsCacheKey {
     fn stops(&self) -> &GradientStops;
@@ -92,7 +93,7 @@ pub(super) enum CachedRampOutcome {
 pub(super) enum CachedRamp<'a> {
     Ineligible,
     Rejected(&'a RampMaskKey),
-    AlreadyPrepared,
+    AlreadyPrepared(&'a AtlasMaskKey),
     Key(&'a AtlasMaskKey),
 }
 
@@ -121,51 +122,117 @@ impl CachedStopsOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CachedLeafRampState {
+    Key(AtlasMaskKey),
+    Rejected(RampMaskKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedLeafRamp {
+    pub(super) op_index: usize,
+    pub(super) state: CachedLeafRampState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum LeafSrgbSupport {
     Eligible,
-    NeedsGradientCheck,
+    EligibleWithRamps {
+        largest_page_side: u32,
+        ramps: Box<[CachedLeafRamp]>,
+    },
+    RequiresRec2020,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachedLeafResolution {
+    Uncached,
+    Eligible,
+    EvictedRamps,
     RequiresRec2020,
 }
 
 #[derive(Default)]
-pub(in super::super) struct PreparedSrgbRamps {
+struct FramePreparedRamps {
     existing: Vec<AtlasMaskKey>,
     missing: Vec<(RampMaskKey, GlyphMask)>,
     uploaded: Vec<(RampMaskKey, AtlasSlot)>,
     existing_keys: HashSet<AtlasMaskKey, FastHashBuilder>,
     missing_keys: HashSet<RampMaskKey, FastHashBuilder>,
+}
+
+impl FramePreparedRamps {
+    fn is_empty(&self) -> bool {
+        self.existing.is_empty() && self.missing.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.existing.clear();
+        self.missing.clear();
+        self.uploaded.clear();
+        self.existing_keys.clear();
+        self.missing_keys.clear();
+    }
+
+    fn is_prepared(&self, atlas_key: &AtlasMaskKey) -> bool {
+        self.existing_keys.contains(atlas_key)
+            || matches!(
+                atlas_key,
+                AtlasMaskKey::Ramp(ramp_key) if self.missing_keys.contains(ramp_key)
+            )
+    }
+
+    fn note_existing(&mut self, key: AtlasMaskKey) {
+        if self.existing_keys.insert(key.clone()) {
+            self.existing.push(key);
+        }
+    }
+
+    fn note_missing(&mut self, key: RampMaskKey, mask: GlyphMask) {
+        if self.missing_keys.insert(key.clone()) {
+            self.missing.push((key, mask));
+        }
+    }
+
+    fn take_missing(&mut self, key: &RampMaskKey) -> Option<GlyphMask> {
+        if !self.missing_keys.remove(key) {
+            return None;
+        }
+        let index = (self.missing.iter()).position(|(held, _)| held == key)?;
+        Some(self.missing.swap_remove(index).1)
+    }
+}
+
+#[derive(Default)]
+pub(in super::super) struct PreparedSrgbRamps {
+    batch: FramePreparedRamps,
     cached_stops: FrameCache<OwnedStopsKey, CachedStopsOutcome>,
     cached_leaves: FrameCache<LoweringIdentity, LeafSrgbSupport>,
 }
 
 impl PreparedSrgbRamps {
     pub(in super::super) fn is_empty(&self) -> bool {
-        self.existing.is_empty() && self.missing.is_empty()
+        self.batch.is_empty()
     }
 
     pub(in super::super) fn existing(&self) -> &[AtlasMaskKey] {
-        &self.existing
+        &self.batch.existing
     }
 
     pub(in super::super) fn missing(&self) -> &[(RampMaskKey, GlyphMask)] {
-        &self.missing
+        &self.batch.missing
     }
 
     pub(in super::super) fn set_uploaded(&mut self, uploaded: Vec<(RampMaskKey, AtlasSlot)>) {
-        self.uploaded = uploaded;
+        self.batch.uploaded = uploaded;
     }
 
     pub(in super::super) fn take_uploaded(&mut self) -> Vec<(RampMaskKey, AtlasSlot)> {
-        std::mem::take(&mut self.uploaded)
+        std::mem::take(&mut self.batch.uploaded)
     }
 
     pub(in super::super) fn clear(&mut self) {
-        self.existing.clear();
-        self.missing.clear();
-        self.uploaded.clear();
-        self.existing_keys.clear();
-        self.missing_keys.clear();
+        self.batch.clear();
     }
 
     pub(super) fn start_frame(&mut self) {
@@ -174,11 +241,57 @@ impl PreparedSrgbRamps {
         self.cached_leaves.start_frame();
     }
 
-    pub(super) fn cached_leaf_srgb(
+    pub(super) fn resolve_cached_leaf(
         &mut self,
         lowering: &LoweringIdentity,
-    ) -> Option<LeafSrgbSupport> {
-        self.cached_leaves.get(lowering).copied()
+        op_range: Option<&Range<usize>>,
+        atlas: &GlyphAtlas,
+        rejected_ramps: &mut FrameCache<RampMaskKey, ()>,
+        evicted_ops: &mut Vec<usize>,
+    ) -> CachedLeafResolution {
+        let Some(support) = self.cached_leaves.get(lowering) else {
+            return CachedLeafResolution::Uncached;
+        };
+        match support {
+            LeafSrgbSupport::Eligible => CachedLeafResolution::Eligible,
+            LeafSrgbSupport::RequiresRec2020 => CachedLeafResolution::RequiresRec2020,
+            LeafSrgbSupport::EligibleWithRamps {
+                largest_page_side,
+                ramps,
+            } => {
+                if *largest_page_side != atlas.largest_page_side() {
+                    return CachedLeafResolution::Uncached;
+                }
+                evicted_ops.clear();
+                for ramp in ramps {
+                    if op_range.is_some_and(|range| !range.contains(&ramp.op_index)) {
+                        continue;
+                    }
+                    match &ramp.state {
+                        CachedLeafRampState::Rejected(ramp_key) => {
+                            if rejected_ramps.get(ramp_key).is_none() {
+                                rejected_ramps.insert(ramp_key.clone(), ());
+                            }
+                        }
+                        CachedLeafRampState::Key(atlas_key) => {
+                            if self.batch.is_prepared(atlas_key) {
+                                continue;
+                            }
+                            if atlas.contains_mask(atlas_key) {
+                                self.batch.note_existing(atlas_key.clone());
+                            } else {
+                                evicted_ops.push(ramp.op_index);
+                            }
+                        }
+                    }
+                }
+                if evicted_ops.is_empty() {
+                    CachedLeafResolution::Eligible
+                } else {
+                    CachedLeafResolution::EvictedRamps
+                }
+            }
+        }
     }
 
     pub(super) fn cache_leaf_srgb(&mut self, lowering: LoweringIdentity, support: LeafSrgbSupport) {
@@ -186,27 +299,19 @@ impl PreparedSrgbRamps {
     }
 
     pub(in super::super) fn take_missing(&mut self, key: &RampMaskKey) -> Option<GlyphMask> {
-        if !self.missing_keys.remove(key) {
-            return None;
-        }
-        let index = (self.missing.iter()).position(|(held, _)| held == key)?;
-        Some(self.missing.swap_remove(index).1)
+        self.batch.take_missing(key)
     }
 
     pub(super) fn has_missing(&self, key: &RampMaskKey) -> bool {
-        self.missing_keys.contains(key)
+        self.batch.missing_keys.contains(key)
     }
 
     pub(super) fn note_existing(&mut self, key: AtlasMaskKey) {
-        if self.existing_keys.insert(key.clone()) {
-            self.existing.push(key);
-        }
+        self.batch.note_existing(key);
     }
 
     pub(super) fn note_missing(&mut self, key: RampMaskKey, mask: GlyphMask) {
-        if self.missing_keys.insert(key.clone()) {
-            self.missing.push((key, mask));
-        }
+        self.batch.note_missing(key, mask);
     }
 
     pub(super) fn stays_in_srgb_gamut(
@@ -265,13 +370,8 @@ impl PreparedSrgbRamps {
             CachedRampOutcome::Ineligible => CachedRamp::Ineligible,
             CachedRampOutcome::Rejected(ramp_key) => CachedRamp::Rejected(ramp_key),
             CachedRampOutcome::Key(atlas_key) => {
-                if self.existing_keys.contains(atlas_key)
-                    || matches!(
-                        atlas_key,
-                        AtlasMaskKey::Ramp(ramp_key) if self.missing_keys.contains(ramp_key)
-                    )
-                {
-                    CachedRamp::AlreadyPrepared
+                if self.batch.is_prepared(atlas_key) {
+                    CachedRamp::AlreadyPrepared(atlas_key)
                 } else {
                     CachedRamp::Key(atlas_key)
                 }

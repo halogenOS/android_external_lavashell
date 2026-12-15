@@ -3,6 +3,7 @@ use super::super::test_support::{
     GridTestFailure, UNBOUNDED, cell_side, linear_last_run_over, pixel_box, rect_at, square,
 };
 use super::*;
+use crate::CountedValue;
 use lavashell_draw::PixelRect;
 
 fn query_many(
@@ -32,6 +33,7 @@ fn query(
 fn assert_grid_cleared(grid: &CellGrid) {
     assert!(grid.links.is_empty());
     assert_eq!(grid.added, 0);
+    assert_eq!(grid.occupied_levels, 0);
     assert!(grid.levels.iter().all(|level| level.max_run.is_none()));
     assert!(grid.levels.iter().all(|level| level.bounds.is_none()));
     assert!(
@@ -248,7 +250,7 @@ fn grid_reuses_levels_across_coarser_and_finer_cell_sides_on_the_same_extent()
     grid.sync_from(&[(pixel_box(square(200, 200, 40)?, extent)?, 12)])?;
     assert_eq!(query(&grid, square(210, 210, 8)?, extent)?, Some(12));
     assert_eq!(grid.levels[0].occupied.as_ptr(), side_64_ptr);
-    assert_eq!(grid.start_level, grid.levels.len() - 1);
+    assert_eq!(widen_u32_to_usize(grid.start_level), grid.levels.len() - 1);
 
     grid.clear();
     grid.ensure_finest(cell_side(16)?)?;
@@ -490,3 +492,5 @@ fn run_stamp_overflow_reports_drawn_runs() {
         })
     ));
 }
+
+mod interior_and_multibox;
