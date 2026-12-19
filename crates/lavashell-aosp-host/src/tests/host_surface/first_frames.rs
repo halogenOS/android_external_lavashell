@@ -34,13 +34,16 @@ use std::convert::Infallible;
 use std::panic;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BACKGROUND: Color = Color::WHITE;
 
 struct DrawnInto {
     control: NativeWindow,
     viewport: ScaledViewport,
+    presentation_time: Option<Duration>,
+    frame_presentation: Duration,
+    drawn_at: Instant,
 }
 
 struct DrawingBackend(mpsc::Sender<DrawnInto>);
@@ -165,6 +168,9 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
         let drawn = DrawnInto {
             control: attached.window.clone(),
             viewport: frame.scaled_viewport,
+            presentation_time: attached.window.presentation_time(&frame.time),
+            frame_presentation: frame.time.presentation,
+            drawn_at: Instant::now(),
         };
         let _test_reads_no_more_frames = self.drawn_into.send(drawn);
         Ok(Drawn::unmeasured(FrameOutcome::Shown))
@@ -204,13 +210,13 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
 
 struct DrawnAosp {
     link: HostLink,
-    display_frames: DisplayFrameRequests,
+    display_frames: Option<DisplayFrameRequests>,
 }
 
 struct DrawnSetup {
     link: HostLink,
     drawn_into: mpsc::Sender<DrawnInto>,
-    display_frames: DisplayFrameRequests,
+    display_frames: Option<DisplayFrameRequests>,
 }
 
 impl Platform for DrawnAosp {
@@ -264,10 +270,7 @@ impl Platform for DrawnAosp {
             streams,
             clock,
         };
-        (self.link).serve(
-            PlatformLinks { reports, requests },
-            Some(self.display_frames),
-        )
+        (self.link).serve(PlatformLinks { reports, requests }, self.display_frames)
     }
 }
 
@@ -428,7 +431,7 @@ fn run_phone(
         let setup = DrawnSetup {
             link,
             drawn_into,
-            display_frames,
+            display_frames: Some(display_frames),
         };
         let ran =
             lavashell_runtime::run::<DrawnAosp>(app, Store::default(), |_no_painter_reads_it| {
@@ -634,6 +637,25 @@ fn finger_down(time: Duration, x: f64, y: f64) -> crate::input::MotionEvent {
     )
 }
 
+fn finger_up(time: Duration, x: f64, y: f64) -> crate::input::MotionEvent {
+    use crate::input::{MotionEvent, TouchAction, TouchPointer};
+    use lavashell_core::prelude::{PointerKind, Px};
+    use lavashell_core::view::InputTime;
+
+    MotionEvent::touch(
+        0,
+        TouchAction::Up {
+            time: InputTime(time),
+            pointer: TouchPointer {
+                id: 0,
+                kind: PointerKind::Finger,
+                x: Px::new(x),
+                y: Px::new(y),
+            },
+        },
+    )
+}
+
 fn finger_move(time: Duration, x: f64, y: f64) -> crate::input::MotionEvent {
     use crate::input::{MotionEvent, TouchAction, TouchPointer, TouchPositions};
     use lavashell_core::prelude::{PointerKind, Px};
@@ -726,7 +748,7 @@ fn an_app_timed_on_change_surface_fires_a_motion_timer_while_touch_is_held_witho
         let setup = DrawnSetup {
             link,
             drawn_into,
-            display_frames,
+            display_frames: Some(display_frames),
         };
         let ran =
             lavashell_runtime::run::<DrawnAosp>(app, Store::default(), |_no_painter_reads_it| {
@@ -739,6 +761,153 @@ fn an_app_timed_on_change_surface_fires_a_motion_timer_while_touch_is_held_witho
         .unwrap_or_else(|panicked| panic::resume_unwind(panicked))?;
     ran?;
     drop(requested);
+    assert_eq!(remaining_events, Vec::<HoldEvent>::new());
+    Ok(())
+}
+
+fn press_timer_app(events: mpsc::Sender<HoldEvent>) -> Result<App, SetupError> {
+    use lavashell_core::prelude::PointerPhase;
+
+    const HOLD_DELAY: Duration = Duration::from_secs(10);
+
+    let pressed = State::new(false);
+    let mut app = App::new();
+    let app_window = Window::new("app frames", "test.app_frames").size(SIDE.dp(), SIDE.dp());
+    app.window(app_window, move |ui| {
+        let motion = ui.motion().clone();
+        let timer = ui
+            .state("press-timer", || {
+                let events = events.clone();
+                motion.timer(move || {
+                    assert_eq!(events.send(HoldEvent::Fired), Ok(()));
+                })
+            })
+            .peek();
+        let fill = if pressed.get() {
+            Color::WHITE.with_alpha(0.5)
+        } else {
+            BACKGROUND
+        };
+        let pressed = pressed.clone();
+        let events = events.clone();
+        ui.spacer(
+            SIDE.dp(),
+            SIDE.dp(),
+            Modifier::new()
+                .background(fill)
+                .on_pointer(move |input| match input.phase {
+                    PointerPhase::Pressed => {
+                        timer.start(HOLD_DELAY);
+                        pressed.set(true);
+                        assert_eq!(events.send(HoldEvent::Armed), Ok(()));
+                    }
+                    PointerPhase::Released => {
+                        timer.cancel();
+                        pressed.set(false);
+                        assert_eq!(events.send(HoldEvent::Cancelled), Ok(()));
+                    }
+                    PointerPhase::Moved | PointerPhase::Cancelled => {}
+                }),
+        );
+    })?;
+    Ok(app)
+}
+
+#[test]
+fn an_app_timed_surface_on_an_app_frames_host_draws_at_frame_time_and_becomes_idle()
+-> Result<(), FirstFrameError> {
+    use lavashell_core::frame::{FrameDemand, FrameDueTimes};
+
+    const INTERVAL: Duration = Duration::from_nanos(16_666_667);
+    let due_times = FrameDueTimes::new(INTERVAL, INTERVAL).map_err(TestError::from)?;
+    let epoch = Instant::now();
+    let (host, screen, frames) = AospHost::with_app_frames(
+        display(Density::ONE),
+        PhoneActivity::configuration(),
+        HOST_ANIMATION_SPEED,
+        epoch,
+    );
+    let (drawn_into, drawn) = mpsc::channel::<DrawnInto>();
+    let (events_tx, events_rx) = mpsc::channel();
+    let app = press_timer_app(events_tx.clone())?;
+    let host_for_driver = host.clone();
+
+    let (ran, driver) = host.serve(move |link| {
+        assert!(link.display_frame_delivery().is_none());
+        let surface = DisplaySurface::new(SIDE, SIDE);
+        let driver = thread::spawn(move || -> Result<Vec<HoldEvent>, mpsc::RecvError> {
+            let demand_events = events_tx;
+            screen.app_timed_surface_created(window(&surface), due_times, move |demand| {
+                if demand_events.send(HoldEvent::Demand(demand)).is_err() {
+                    log::debug!("the test driver stopped reading frame demands");
+                }
+            });
+            let first_demand = events_rx.recv()?;
+            if first_demand == HoldEvent::Demand(FrameDemand::Idle) {
+                assert_eq!(events_rx.recv()?, HoldEvent::Demand(FrameDemand::Wanted));
+            } else {
+                assert_eq!(first_demand, HoldEvent::Demand(FrameDemand::Wanted));
+            }
+
+            let requested_first = Instant::now();
+            frames.frame();
+            let first = drawn.recv()?;
+            assert!(first.control.window == surface.window());
+            assert!(first.drawn_at >= requested_first);
+            assert!(first.frame_presentation >= INTERVAL);
+            assert_eq!(first.presentation_time, Some(first.frame_presentation));
+            assert!(!first.control.tracks_presentation());
+            assert_eq!(events_rx.recv()?, HoldEvent::Demand(FrameDemand::Idle));
+
+            let center = f64::from(SIDE) / 2.0;
+            screen.motion(finger_down(epoch.elapsed(), center, center));
+            assert_eq!(events_rx.recv()?, HoldEvent::Armed);
+            assert_eq!(events_rx.recv()?, HoldEvent::Demand(FrameDemand::Wanted));
+
+            let requested_second = Instant::now();
+            frames.frame();
+            let second = drawn.recv()?;
+            assert!(second.control.window == surface.window());
+            assert!(second.drawn_at >= requested_second);
+            assert!(second.frame_presentation > first.frame_presentation);
+            assert_eq!(second.presentation_time, Some(second.frame_presentation));
+            assert!(!second.control.tracks_presentation());
+
+            screen.motion(finger_up(epoch.elapsed(), center, center));
+            assert_eq!(events_rx.recv()?, HoldEvent::Cancelled);
+
+            let requested_third = Instant::now();
+            frames.frame();
+            let third = drawn.recv()?;
+            assert!(third.control.window == surface.window());
+            assert!(third.drawn_at >= requested_third);
+            assert!(third.frame_presentation > second.frame_presentation);
+            assert_eq!(third.presentation_time, Some(third.frame_presentation));
+            assert_eq!(events_rx.recv()?, HoldEvent::Demand(FrameDemand::Idle));
+
+            drop(frames);
+            drop(screen);
+            drop(host_for_driver);
+            let remaining_events = events_rx.into_iter().collect();
+            let remaining_draws = drawn.into_iter().count();
+            assert_eq!(remaining_draws, 0);
+            Ok(remaining_events)
+        });
+        let setup = DrawnSetup {
+            link,
+            drawn_into,
+            display_frames: None,
+        };
+        let ran =
+            lavashell_runtime::run::<DrawnAosp>(app, Store::default(), |_no_painter_reads_it| {
+                setup
+            });
+        Ok::<_, FirstFrameError>((ran, driver))
+    })??;
+    let remaining_events = driver
+        .join()
+        .unwrap_or_else(|panicked| panic::resume_unwind(panicked))?;
+    ran?;
     assert_eq!(remaining_events, Vec::<HoldEvent>::new());
     Ok(())
 }

@@ -5,9 +5,10 @@ use lavashell_aosp_host::{
 };
 use lavashell_core::platform::AnimationSpeed;
 use lavashell_renderer::Painter;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type AospStreams = lavashell_aosp_host::AospStreams<Ndk>;
+pub type AppFrames = lavashell_aosp_host::AppFrames<Ndk>;
 pub type Error = lavashell_aosp_host::Error<Ndk>;
 pub type FrameTimeline = lavashell_aosp_host::FrameTimeline<Ndk>;
 pub type HostScreen = lavashell_aosp_host::HostScreen<Ndk>;
@@ -44,6 +45,22 @@ impl AospHost {
             start,
         )?;
         Ok((Self(host), screen, timeline))
+    }
+
+    #[must_use]
+    pub fn with_app_frames(
+        display: HostDisplay,
+        configuration: HostConfiguration,
+        animation_speed: AnimationSpeed,
+        epoch: Instant,
+    ) -> (Self, HostScreen, AppFrames) {
+        let (host, screen, frames) = lavashell_aosp_host::AospHost::with_app_frames(
+            display,
+            configuration,
+            animation_speed,
+            epoch,
+        );
+        (Self(host), screen, frames)
     }
 
     pub fn serve<T>(self, run: impl FnOnce(HostLink) -> T) -> Result<T, AospHostError> {

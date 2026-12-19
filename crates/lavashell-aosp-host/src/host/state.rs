@@ -100,6 +100,7 @@ impl<P: NativeApi> HostState<P> {
                 clock.advance_to(at);
                 self.screens.frame_main(reports);
             }
+            HostMessage::AppFrame => self.screens.frame_main(reports),
             HostMessage::DisplayFrame { requested, timing } => {
                 self.screens.frame_requested(&requested, timing, reports);
             }

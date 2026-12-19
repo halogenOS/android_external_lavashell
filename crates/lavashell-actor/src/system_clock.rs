@@ -11,6 +11,11 @@ impl SystemClock {
     pub fn start() -> Self {
         Self(Instant::now())
     }
+
+    #[must_use]
+    pub const fn from_instant(origin: Instant) -> Self {
+        Self(origin)
+    }
 }
 
 impl Clock for SystemClock {

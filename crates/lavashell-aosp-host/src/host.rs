@@ -46,7 +46,9 @@ use crate::streams::AospStreams;
 use added_screens::AddedScreens;
 use clipboard::ClipboardMessage;
 use frame_times::FrameTimes;
-use lavashell_actor::{Clock, Closed, SteppedClock, lock_ignoring_poison, lock_unpoisoned};
+use lavashell_actor::{
+    Clock, Closed, SteppedClock, SystemClock, lock_ignoring_poison, lock_unpoisoned,
+};
 use lavashell_core::platform::AnimationSpeed;
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw_fonts::FontSource;
@@ -60,7 +62,7 @@ use served_capabilities::served_capabilities;
 use state::execute_messages;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stream_route::StreamRoute;
 use window_timing::WindowTiming;
 
@@ -86,6 +88,7 @@ pub(crate) enum HostMessage<P: NativeApi> {
         clock: SteppedClock,
         at: Duration,
     },
+    AppFrame,
     DisplayFrame {
         requested: BTreeSet<SurfaceId>,
         timing: Option<DisplayFrameTiming>,
@@ -259,6 +262,26 @@ impl<P: NativeApi> FrameTimeline<P> {
     }
 }
 
+pub struct AppFrames<P: NativeApi> {
+    sender: mpsc::Sender<HostMessage<P>>,
+}
+
+impl<P: NativeApi> Clone for AppFrames<P> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+        }
+    }
+}
+
+impl<P: NativeApi> AppFrames<P> {
+    pub fn frame(&self) {
+        if self.sender.send(HostMessage::AppFrame).is_err() {
+            log::debug!("app frame arrived after the host run ended");
+        }
+    }
+}
+
 impl<P: NativeApi> AospHost<P> {
     #[must_use]
     pub fn new(
@@ -302,6 +325,29 @@ impl<P: NativeApi> AospHost<P> {
             frames,
         );
         Ok((host, screen, timeline))
+    }
+
+    #[must_use]
+    pub fn with_app_frames(
+        display: HostDisplay,
+        configuration: HostConfiguration,
+        animation_speed: AnimationSpeed,
+        epoch: Instant,
+    ) -> (Self, HostScreen<P>, AppFrames<P>) {
+        let (sender, messages) = mpsc::channel();
+        let app_frames = AppFrames {
+            sender: sender.clone(),
+        };
+        let frames = FrameTimes::Epoch(SystemClock::from_instant(epoch));
+        let (host, screen) = Self::on_channel(
+            sender,
+            messages,
+            display,
+            configuration,
+            animation_speed,
+            frames,
+        );
+        (host, screen, app_frames)
     }
 
     fn on_channel(

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::host::AospError;
 use crate::tests::TestError;
-use crate::tests::simulated::{AospHost, HostWindow, ScreenMessage};
+use crate::tests::simulated::{AospHost, HostMessage, HostWindow, ScreenMessage};
 use crate::tests::simulated::{DisplaySurface, SIDE};
 use lavashell_actor::mailbox;
 use lavashell_core::frame::{FrameDemand, FrameDueTimes, FrameTimer};
@@ -16,7 +16,7 @@ use lavashell_platform::{PlatformLinks, PlatformRequest, SurfaceRequest};
 use lavashell_renderer_vulkan::SwapchainImageAccess;
 use rustix::time::{ClockId, clock_gettime};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const START: Duration = Duration::from_secs(2);
 
@@ -192,5 +192,55 @@ fn the_clock_of_a_display_host_reads_the_monotonic_clock_of_the_device() -> Resu
     })??;
     let after = read_monotonic_clock()?;
     assert!(before <= in_run && in_run <= after);
+    Ok(())
+}
+
+#[test]
+fn an_app_frames_host_uses_a_real_time_clock_from_its_epoch_and_does_not_follow_the_display()
+-> Result<(), TestError> {
+    let offset = Duration::from_secs(60);
+    let now = Instant::now();
+    let (epoch, floor) = now
+        .checked_sub(offset)
+        .map_or((now, Duration::ZERO), |past| (past, offset));
+    let (host, main, frames) = AospHost::with_app_frames(
+        display(Density::ONE),
+        configuration(ColorScheme::Light),
+        HOST_ANIMATION_SPEED,
+        epoch,
+    );
+    let (before, first, between, second, after) = host.serve(|link| {
+        assert!(link.display_frame_delivery().is_none());
+        let clock = link.start_clock()?;
+        let before = epoch.elapsed();
+        let first = clock.now();
+        let between = epoch.elapsed();
+        let second = clock.now();
+        let after = epoch.elapsed();
+        let (requests, received) = mailbox();
+        drop(requests);
+        let (reports, sent, kept) = reports();
+        let served = link.serve(
+            PlatformLinks {
+                reports,
+                requests: received,
+            },
+            None,
+        );
+        drop((sent, kept));
+        served.map(|()| (before, first, between, second, after))
+    })??;
+    drop((main, frames));
+    assert!(floor <= first);
+    assert!(before <= first && first <= between);
+    assert!(between <= second && second <= after);
+    Ok(())
+}
+
+#[test]
+fn an_app_frame_message_makes_the_main_screen_surface_ready() -> Result<(), TestError> {
+    let mut host = shown()?;
+    host.handle(HostMessage::AppFrame)?;
+    assert_eq!(host.sent()?, [Sent::DisplayReady(first_surface()?)]);
     Ok(())
 }

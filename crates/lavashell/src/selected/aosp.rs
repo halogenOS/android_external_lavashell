@@ -22,12 +22,12 @@ pub use lavashell_aosp::{
     set_selection_of, surrounding_text_object_of,
 };
 pub use lavashell_aosp::{
-    AospHost, AospHostError, DrawnFamily, FrameTimeline, HistoricalPositions, HostConfiguration,
-    HostDisplay, HostLink, HostScreen, JavaObjectError, LayoutSize, MalformedMotion, MotionEvent,
-    NativeWindow, PixelPosition, PresentationTiming, RunEnded, SystemPointerIcon, ThemedFamilies,
-    ThemedFamily, ThemedFont, TouchAction, TouchPointer, TouchPositions, UnusableDurationScale,
-    animation_speed_of, configuration_of, display_of, motion_event_of, pointer_icon_of,
-    window_of_surface,
+    AospHost, AospHostError, AppFrames, DrawnFamily, FrameTimeline, HistoricalPositions,
+    HostConfiguration, HostDisplay, HostLink, HostScreen, JavaObjectError, LayoutSize,
+    MalformedMotion, MotionEvent, NativeWindow, PixelPosition, PresentationTiming, RunEnded,
+    SystemPointerIcon, ThemedFamilies, ThemedFamily, ThemedFont, TouchAction, TouchPointer,
+    TouchPositions, UnusableDurationScale, animation_speed_of, configuration_of, display_of,
+    motion_event_of, pointer_icon_of, window_of_surface,
 };
 pub use lavashell_aosp::{
     ClipOffer, ClipReader, ClipSet, ClipText, ClipboardAccess, StreamCopy, SystemClipboard,

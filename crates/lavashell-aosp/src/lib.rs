@@ -36,8 +36,8 @@ pub use clipboard_jni::SystemClipboard;
 pub use drag_jni::{DragEventError, ViewDrags, ViewDragsError, drag_input_of};
 pub use hardware_buffer::{HardwareBufferMemory, PropertiesError};
 pub use host::{
-    AospHost, AospStreams, Error, FrameTimeline, HostLink, HostScreen, NativeWindow, SurfaceStream,
-    run_on_streams,
+    AospHost, AospStreams, AppFrames, Error, FrameTimeline, HostLink, HostScreen, NativeWindow,
+    SurfaceStream, run_on_streams,
 };
 pub use host_jni::{animation_speed_of, configuration_of, display_of};
 pub use java_object_error::JavaObjectError;
