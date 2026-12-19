@@ -161,9 +161,20 @@ struct PixelInputs {
 }
 
 #[derive(Default)]
+enum DamageHistory {
+    #[default]
+    Reset,
+    Preserved {
+        lineage: TreeId,
+        scene_generation: Option<u64>,
+    },
+    Unpreserved,
+}
+
+#[derive(Default)]
 struct SurfaceDamage {
     tracker: DamageTracker,
-    described: Option<(TreeId, Option<u64>)>,
+    history: DamageHistory,
     scale: Option<PixelScale>,
     unpresented: Option<Rect>,
 }
@@ -176,29 +187,42 @@ impl SurfaceDamage {
         inputs: &PixelInputs,
         contents: impl FnOnce() -> Result<SurfaceContents, E>,
     ) -> Result<Option<Rect>, E> {
-        let described = (inputs.lineage.clone(), inputs.scene_generation);
-        match &self.described {
-            Some(previous) if *previous != described => {
-                self.invalidate();
-                self.described = Some(described);
+        let preserved = || DamageHistory::Preserved {
+            lineage: inputs.lineage.clone(),
+            scene_generation: inputs.scene_generation,
+        };
+        match &self.history {
+            DamageHistory::Reset => {
+                self.history = preserved();
             }
-            Some(_) => match contents()? {
-                SurfaceContents::Current => {}
-                SurfaceContents::Outdated => {
-                    self.invalidate();
-                    self.described = Some(described);
+            DamageHistory::Preserved {
+                lineage,
+                scene_generation,
+            } if *lineage == inputs.lineage => {
+                let same_generation = *scene_generation == inputs.scene_generation;
+                match contents()? {
+                    SurfaceContents::Current if same_generation => {}
+                    SurfaceContents::Current | SurfaceContents::Outdated => {
+                        self.invalidate();
+                        self.history = preserved();
+                    }
+                    SurfaceContents::Unpreserved => {
+                        self.invalidate();
+                        self.history = DamageHistory::Unpreserved;
+                        return Ok(Some(Rect::from_size(viewport.size)));
+                    }
                 }
-                SurfaceContents::Unpreserved => {
-                    self.invalidate();
-                    return Ok(Some(Rect::from_size(viewport.size)));
-                }
-            },
-            None => match contents()? {
+            }
+            DamageHistory::Preserved { .. } => {
+                self.invalidate();
+                self.history = preserved();
+            }
+            DamageHistory::Unpreserved => match contents()? {
                 SurfaceContents::Unpreserved => {
                     return Ok(Some(Rect::from_size(viewport.size)));
                 }
                 SurfaceContents::Current | SurfaceContents::Outdated => {
-                    self.described = Some(described);
+                    self.history = preserved();
                 }
             },
         }
@@ -222,7 +246,7 @@ impl SurfaceDamage {
 
     fn invalidate(&mut self) {
         self.tracker.invalidate();
-        self.described = None;
+        self.history = DamageHistory::Reset;
         self.unpresented = None;
     }
 }

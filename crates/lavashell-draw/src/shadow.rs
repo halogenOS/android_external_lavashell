@@ -115,13 +115,13 @@ impl ShadowParameters {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ShadowReachTarget {
+#[derive(Clone, Copy, Debug)]
+enum ShadowReachTarget {
     Fixed(f64),
     DensityThreshold(f64),
 }
 
-pub(crate) fn shadow_reach_target(color: WorkingColor) -> ShadowReachTarget {
+fn shadow_reach_target(color: WorkingColor) -> ShadowReachTarget {
     let Some([red, green, blue, alpha]) = color.to_srgb_premultiplied() else {
         return ShadowReachTarget::Fixed(SHADOW_REACH_SIGMAS);
     };
@@ -171,10 +171,18 @@ fn refine_normal_quantile(x: f64, density_threshold: f64) -> f64 {
 }
 
 fn solve_normal_quantile_upper_bound(density_threshold: f64) -> f64 {
-    let initial = initial_normal_quantile(density_threshold);
-    let first = refine_normal_quantile(initial, density_threshold);
-    let second = refine_normal_quantile(first, density_threshold);
-    let mut reach = refine_normal_quantile(second, density_threshold);
+    let mut reach = initial_normal_quantile(density_threshold);
+    let mut previous = None;
+    loop {
+        let next = refine_normal_quantile(reach, density_threshold);
+        let next_bits = next.to_bits();
+        if next_bits == reach.to_bits() || previous == Some(next_bits) {
+            reach = reach.max(next);
+            break;
+        }
+        previous = Some(reach.to_bits());
+        reach = next;
+    }
     while reach < SHADOW_REACH_SIGMAS
         && (normal_tail_error(reach, density_threshold) > 0.0
             || normal_tail(reach) > density_threshold)

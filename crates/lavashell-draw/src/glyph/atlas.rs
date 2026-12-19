@@ -66,34 +66,62 @@ pub trait GlyphAtlasHost {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct FormatTable<T>([T; AtlasFormat::ALL.len()]);
+pub(super) struct FormatTable<T> {
+    r8: T,
+    rgba8: T,
+    rgba8_srgb: T,
+    r16f: T,
+    rgba16f: T,
+}
 
 impl<T> FormatTable<T> {
     pub(super) const fn get(&self, format: AtlasFormat) -> &T {
-        &self.0[format.index()]
+        match format {
+            AtlasFormat::R8 => &self.r8,
+            AtlasFormat::Rgba8 => &self.rgba8,
+            AtlasFormat::Rgba8Srgb => &self.rgba8_srgb,
+            AtlasFormat::R16F => &self.r16f,
+            AtlasFormat::Rgba16F => &self.rgba16f,
+        }
     }
 
     pub(super) const fn get_mut(&mut self, format: AtlasFormat) -> &mut T {
-        &mut self.0[format.index()]
+        match format {
+            AtlasFormat::R8 => &mut self.r8,
+            AtlasFormat::Rgba8 => &mut self.rgba8,
+            AtlasFormat::Rgba8Srgb => &mut self.rgba8_srgb,
+            AtlasFormat::R16F => &mut self.r16f,
+            AtlasFormat::Rgba16F => &mut self.rgba16f,
+        }
     }
 
     pub(super) fn clear(&mut self)
     where
         T: Default,
     {
-        for slot in &mut self.0 {
-            *slot = T::default();
-        }
+        *self = Self::default();
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (AtlasFormat, &T)> {
-        AtlasFormat::ALL
-            .into_iter()
-            .map(|format| (format, self.get(format)))
+        [
+            (AtlasFormat::R8, &self.r8),
+            (AtlasFormat::Rgba8, &self.rgba8),
+            (AtlasFormat::Rgba8Srgb, &self.rgba8_srgb),
+            (AtlasFormat::R16F, &self.r16f),
+            (AtlasFormat::Rgba16F, &self.rgba16f),
+        ]
+        .into_iter()
     }
 
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (AtlasFormat, &mut T)> {
-        AtlasFormat::ALL.into_iter().zip(self.0.iter_mut())
+        [
+            (AtlasFormat::R8, &mut self.r8),
+            (AtlasFormat::Rgba8, &mut self.rgba8),
+            (AtlasFormat::Rgba8Srgb, &mut self.rgba8_srgb),
+            (AtlasFormat::R16F, &mut self.r16f),
+            (AtlasFormat::Rgba16F, &mut self.rgba16f),
+        ]
+        .into_iter()
     }
 }
 
@@ -119,16 +147,6 @@ pub struct GlyphAtlas {
 }
 
 impl AtlasFormat {
-    const fn index(self) -> usize {
-        match self {
-            Self::R8 => 0,
-            Self::Rgba8 => 1,
-            Self::Rgba8Srgb => 2,
-            Self::R16F => 3,
-            Self::Rgba16F => 4,
-        }
-    }
-
     #[must_use]
     pub const fn of(pixels: &GlyphMaskPixels) -> Self {
         match pixels {
