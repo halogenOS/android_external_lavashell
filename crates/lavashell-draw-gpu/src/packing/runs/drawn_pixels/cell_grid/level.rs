@@ -5,9 +5,9 @@ use lavashell_draw::{PixelExtent, widen_u32_to_usize};
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-pub(super) const WORD_SHIFT: u32 = u64::BITS.trailing_zeros();
+const WORD_SHIFT: u32 = u64::BITS.trailing_zeros();
 pub(super) const WORD_BITS: usize = 1_usize << WORD_SHIFT;
-pub(super) const WORD_MASK: usize = WORD_BITS - 1;
+const WORD_MASK: usize = WORD_BITS - 1;
 
 #[derive(Debug)]
 pub(super) struct GridLevel {
@@ -38,17 +38,25 @@ pub(super) struct CellLink {
     pub(super) tail_max_run: RunStamp,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct CellSlot {
-    pub(super) cell: usize,
-    pub(super) word: u32,
-    pub(super) bit: u64,
-}
-
-pub(super) struct RowSlices<'level> {
+pub(super) struct QueryRows<'level> {
+    pub(super) row_max: &'level [Option<RunStamp>],
     pub(super) occupied: &'level [u64],
     pub(super) word_max: &'level [Option<RunStamp>],
     pub(super) heads: &'level [Option<LinkId>],
+}
+
+#[derive(Clone, Copy)]
+struct RowInsert {
+    row: u32,
+    row_word_start: u32,
+    span_col_base: usize,
+    col_start: usize,
+    col_end: usize,
+    span: ColumnWordSpan,
+    cell_side: CellSide,
+    extent: PixelExtent,
+    pixels: PixelBox,
+    run: RunStamp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +150,118 @@ impl LinkId {
     }
 }
 
+impl RowInsert {
+    fn cell_box(&self, col: u32) -> PixelBox {
+        let side = self.cell_side.get();
+        let left = col << self.cell_side.shift;
+        let top = self.row << self.cell_side.shift;
+        PixelBox {
+            left,
+            right: left.saturating_add(side).min(self.extent.width()),
+            top,
+            bottom: top.saturating_add(side).min(self.extent.height()),
+        }
+    }
+
+    fn insert_existing_cell(
+        &self,
+        col: u32,
+        head: &mut Option<LinkId>,
+        links: &mut Vec<CellLink>,
+    ) -> Result<(), GpuDrawError> {
+        if let Some(existing) = head.and_then(|id| links.get_mut(id.link()))
+            && existing.run == self.run
+        {
+            if existing.pixels.encloses(self.pixels) || existing.pixels.encloses(self.cell_box(col))
+            {
+                return Ok(());
+            }
+            if self.pixels.encloses(existing.pixels) {
+                existing.pixels = self.pixels;
+                return Ok(());
+            }
+        }
+        let link = LinkId::of(links.len())?;
+        let next = *head;
+        *head = Some(link);
+        let tail_max_run = next
+            .and_then(|prev| links.get(prev.link()))
+            .map_or(self.run, |entry| entry.tail_max_run.max(self.run));
+        links.push(CellLink {
+            pixels: self.pixels,
+            next,
+            run: self.run,
+            tail_max_run,
+        });
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        occupied_span: &mut [u64],
+        word_max_span: &mut [Option<RunStamp>],
+        heads_row: &mut [Option<LinkId>],
+        touched_words: &mut Vec<u32>,
+        links: &mut Vec<CellLink>,
+    ) -> Result<(), GpuDrawError> {
+        let mut word_u32 = self.row_word_start;
+        let mut word_col_start = self.span_col_base;
+        for (word_offset, (occupied, word_max)) in occupied_span
+            .iter_mut()
+            .zip(word_max_span.iter_mut())
+            .enumerate()
+        {
+            let word_mask = self.span.mask_for(word_offset);
+            let c_start = self.col_start.max(word_col_start);
+            let c_end = self.col_end.min(word_col_start.saturating_add(WORD_BITS));
+            let heads = heads_row.get_mut(c_start..c_end).ok_or_else(too_many)?;
+            let previous = *occupied;
+            if previous & word_mask == 0 {
+                links.reserve(heads.len());
+                for head in heads {
+                    let link = LinkId::of(links.len())?;
+                    *head = Some(link);
+                    links.push(CellLink {
+                        pixels: self.pixels,
+                        next: None,
+                        run: self.run,
+                        tail_max_run: self.run,
+                    });
+                }
+            } else {
+                let mut col_u32 = u32::try_from(c_start).ok().ok_or_else(too_many)?;
+                let mut bit = 1_u64 << (c_start & WORD_MASK);
+                for head in heads {
+                    if previous & bit == 0 {
+                        let link = LinkId::of(links.len())?;
+                        *head = Some(link);
+                        links.push(CellLink {
+                            pixels: self.pixels,
+                            next: None,
+                            run: self.run,
+                            tail_max_run: self.run,
+                        });
+                    } else {
+                        self.insert_existing_cell(col_u32, head, links)?;
+                    }
+                    bit = bit.rotate_left(1);
+                    col_u32 = col_u32.saturating_add(1);
+                }
+            }
+            if previous == 0 {
+                touched_words.push(word_u32);
+                *word_max = Some(self.run);
+            } else {
+                *word_max = (*word_max).max(Some(self.run));
+            }
+            *occupied = previous | word_mask;
+            word_u32 = word_u32.saturating_add(1);
+            word_col_start = word_col_start.saturating_add(WORD_BITS);
+        }
+        Ok(())
+    }
+}
+
 impl GridLevel {
     pub(super) fn new(extent: PixelExtent, cell_side: CellSide) -> Result<Self, GpuDrawError> {
         let columns_u32 = cell_side.div_ceil(extent.width());
@@ -199,67 +319,119 @@ impl GridLevel {
         union_cells <= sum_box_cells
     }
 
-    pub(super) fn row_slices(&self, row: usize, span: ColumnWordSpan) -> Option<RowSlices<'_>> {
+    pub(super) fn query_rows(&self, rows: Range<u32>) -> Option<QueryRows<'_>> {
+        let row_start = widen_u32_to_usize(rows.start);
+        let row_end = widen_u32_to_usize(rows.end).min(self.row_max_run.len());
+        let row_max = self.row_max_run.get(row_start..row_end)?;
+        if row_max.is_empty() {
+            return None;
+        }
         let words_per_row = widen_u32_to_usize(self.words_per_row);
-        let row_word = row.checked_mul(words_per_row)?;
-        let word_start = row_word.checked_add(span.word_start)?;
-        let word_end = row_word.checked_add(span.word_end)?;
-        let row_cell = row.checked_mul(self.columns)?;
-        let row_cell_end = row_cell.checked_add(self.columns)?;
-        Some(RowSlices {
+        let word_start = row_start.checked_mul(words_per_row)?;
+        let word_end = row_end.checked_mul(words_per_row)?;
+        let cell_start = row_start.checked_mul(self.columns)?;
+        let cell_end = row_end.checked_mul(self.columns)?;
+        Some(QueryRows {
+            row_max,
             occupied: self.occupied.get(word_start..word_end)?,
             word_max: self.word_max_run.get(word_start..word_end)?,
-            heads: self.heads.get(row_cell..row_cell_end)?,
+            heads: self.heads.get(cell_start..cell_end)?,
         })
     }
 
-    pub(super) fn insert_cell(
+    pub(super) fn insert(
         &mut self,
-        slot: CellSlot,
         pixels: PixelBox,
         run: RunStamp,
+        extent: PixelExtent,
         links: &mut Vec<CellLink>,
     ) -> Result<(), GpuDrawError> {
-        let word_index = widen_u32_to_usize(slot.word);
-        let occupied = self.occupied.get_mut(word_index).ok_or_else(too_many)?;
-        let word_max = self.word_max_run.get_mut(word_index).ok_or_else(too_many)?;
-        let head = self.heads.get_mut(slot.cell).ok_or_else(too_many)?;
-        let previous = *occupied;
-        if previous & slot.bit != 0
-            && let Some(existing) = head.and_then(|id| links.get_mut(id.link()))
-            && existing.run == run
-        {
-            if existing.pixels.encloses(pixels) {
-                return Ok(());
-            }
-            if pixels.encloses(existing.pixels) {
-                existing.pixels = pixels;
-                return Ok(());
-            }
-        }
-        let link = LinkId::of(links.len())?;
-        if previous == 0 {
-            self.touched_words.push(slot.word);
-            *word_max = Some(run);
-        } else {
-            *word_max = (*word_max).max(Some(run));
-        }
-        let next = if previous & slot.bit == 0 {
-            *occupied = previous | slot.bit;
-            None
-        } else {
-            *head
+        let (rows, columns) = self.cells_of(pixels);
+        let words_per_row = widen_u32_to_usize(self.words_per_row);
+        let Some(span) = ColumnWordSpan::from_columns(columns.clone(), self.columns, words_per_row)
+        else {
+            return Ok(());
         };
-        *head = Some(link);
-        let tail_max_run = next
-            .and_then(|prev| links.get(prev.link()))
-            .map_or(run, |entry| entry.tail_max_run.max(run));
-        links.push(CellLink {
-            pixels,
-            next,
-            run,
-            tail_max_run,
-        });
+        let row_start = widen_u32_to_usize(rows.start);
+        let row_end = widen_u32_to_usize(rows.end).min(self.row_max_run.len());
+        let Some(row_max_slice) = self.row_max_run.get_mut(row_start..row_end) else {
+            return Ok(());
+        };
+        if row_max_slice.is_empty() {
+            return Ok(());
+        }
+        let col_start = widen_u32_to_usize(columns.start);
+        let col_end = widen_u32_to_usize(columns.end).min(self.columns);
+        let word_slice_start = row_start.checked_mul(words_per_row).ok_or_else(too_many)?;
+        let word_slice_end = row_end.checked_mul(words_per_row).ok_or_else(too_many)?;
+        let cell_slice_start = row_start.checked_mul(self.columns).ok_or_else(too_many)?;
+        let cell_slice_end = row_end.checked_mul(self.columns).ok_or_else(too_many)?;
+        let occupied_rows = self
+            .occupied
+            .get_mut(word_slice_start..word_slice_end)
+            .ok_or_else(too_many)?;
+        let word_max_rows = self
+            .word_max_run
+            .get_mut(word_slice_start..word_slice_end)
+            .ok_or_else(too_many)?;
+        let head_rows = self
+            .heads
+            .get_mut(cell_slice_start..cell_slice_end)
+            .ok_or_else(too_many)?;
+        let span_col_base = span
+            .word_start
+            .checked_mul(WORD_BITS)
+            .ok_or_else(too_many)?;
+        let span_word_start_u32 = u32::try_from(span.word_start).ok().ok_or_else(too_many)?;
+        let mut row_word_start = u32::try_from(word_slice_start)
+            .ok()
+            .and_then(|base| base.checked_add(span_word_start_u32))
+            .ok_or_else(too_many)?;
+        let cell_side = self.cell_side;
+        let touched_rows = &mut self.touched_rows;
+        let touched_words = &mut self.touched_words;
+        let mut row_u32 = rows.start;
+        for (((row_slot, occupied_row), word_max_row), heads_row) in row_max_slice
+            .iter_mut()
+            .zip(occupied_rows.chunks_exact_mut(words_per_row))
+            .zip(word_max_rows.chunks_exact_mut(words_per_row))
+            .zip(head_rows.chunks_exact_mut(self.columns))
+        {
+            match row_slot {
+                Some(max_run) => *max_run = (*max_run).max(run),
+                slot @ None => {
+                    *slot = Some(run);
+                    touched_rows.push(row_u32);
+                }
+            }
+            let occupied_span = occupied_row
+                .get_mut(span.word_start..span.word_end)
+                .ok_or_else(too_many)?;
+            let word_max_span = word_max_row
+                .get_mut(span.word_start..span.word_end)
+                .ok_or_else(too_many)?;
+            RowInsert {
+                row: row_u32,
+                row_word_start,
+                span_col_base,
+                col_start,
+                col_end,
+                span,
+                cell_side,
+                extent,
+                pixels,
+                run,
+            }
+            .apply(
+                occupied_span,
+                word_max_span,
+                heads_row,
+                touched_words,
+                links,
+            )?;
+            row_u32 = row_u32.saturating_add(1);
+            row_word_start = row_word_start.saturating_add(self.words_per_row);
+        }
         Ok(())
     }
 

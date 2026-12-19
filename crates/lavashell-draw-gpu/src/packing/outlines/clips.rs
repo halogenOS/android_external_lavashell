@@ -15,12 +15,30 @@ pub(in crate::packing) use lists::{
     BoxClipCoverage, ClipLists, ClipRegion, PackedClip, PlacementClipShape, box_clip_coverage,
 };
 use lists::{
-    EdgeClips, FilteredRoundedClips, RoundedClip, clip_bounds, clip_bounds_intersection,
-    clip_region_needs, edge_free_clip, effective_clip_quad, rounded_encloses,
+    EdgeClips, FilteredRoundedClips, RoundedClip, RoundedClipGeometry, clip_bounds,
+    clip_bounds_intersection, clip_region_needs, clip_region_needs_from, edge_free_clip,
+    effective_clip_quad, protruding_rounded_count, rounded_clip_needs,
 };
 
 fn has_rounded_clips(clip: ClipStack) -> bool {
     clip.shape_ids().len() > 0
+}
+
+fn evaluate_drawn_clip_needs(
+    quad: PixelRect,
+    axis_shape: Option<AxisRrectGeometry>,
+    drawn: &DrawnQuads,
+    mut region_needs: impl FnMut(ClipRegion) -> Result<PieceNeeds, GpuDrawError>,
+) -> Result<PieceNeeds, GpuDrawError> {
+    let coarse = region_needs(ClipRegion::with_axis_shape(quad, axis_shape))?;
+    if coarse == PieceNeeds::default() || axis_shape.is_some() || drawn.len() <= 1 {
+        return Ok(coarse);
+    }
+    let mut refined = PieceNeeds::default();
+    for rect in drawn.iter() {
+        refined = refined.and(region_needs(ClipRegion::rect(rect))?);
+    }
+    Ok(refined)
 }
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
@@ -64,6 +82,41 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         })
     }
 
+    fn uncached_rounded_geometries(
+        &self,
+        clip: ClipStack,
+    ) -> impl Iterator<Item = Result<RoundedClipGeometry, DrawError>> + '_ {
+        clip.shape_ids().map(|id| {
+            let shape = self.shapes.shape(id).ok_or(DrawError::MissingShape)?;
+            Ok(RoundedClipGeometry {
+                bands: shape.inscribed_bands()?,
+                axis: AxisRrectGeometry::of(shape),
+            })
+        })
+    }
+
+    fn remaining_rounded_count(
+        &self,
+        clip: ClipStack,
+        target: ClipRegion,
+    ) -> Result<usize, DrawError> {
+        if let Some(lists) = self.range_ref().clip_lists(clip) {
+            return lists.remaining_rounded_count(target);
+        }
+        protruding_rounded_count(self.uncached_rounded_geometries(clip), target)
+    }
+
+    fn clip_region_needs_uncached_rounded(
+        &self,
+        clip: ClipStack,
+        region: ClipRegion,
+    ) -> Result<PieceNeeds, GpuDrawError> {
+        clip_region_needs_from(clip, region, |target| {
+            let remaining = self.remaining_rounded_count(clip, target)?;
+            rounded_clip_needs(remaining, PieceNeeds::default())
+        })
+    }
+
     pub(in crate::packing) fn clip_needs_within(
         &mut self,
         clip: Option<ClipStack>,
@@ -78,6 +131,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if self.is_box_only_clip(clip) {
             return clip_region_needs(None, clip, region);
         }
+        if let Some(lists) = self.range().cached_clip_lists(clip) {
+            return clip_region_needs(Some(lists), clip, region);
+        }
+        if self.shapes.outline_clips(clip).is_empty() {
+            return self.clip_region_needs_uncached_rounded(clip, region);
+        }
         self.with_clip_lists(clip, |lists| clip_region_needs(Some(lists), clip, region))?
     }
 
@@ -88,25 +147,29 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         axis_shape: Option<AxisRrectGeometry>,
         drawn: &DrawnQuads,
     ) -> Result<PieceNeeds, GpuDrawError> {
-        let evaluate = |lists: Option<&ClipLists>| -> Result<PieceNeeds, GpuDrawError> {
-            let coarse =
-                clip_region_needs(lists, clip, ClipRegion::with_axis_shape(quad, axis_shape))?;
-            if coarse == PieceNeeds::default() || axis_shape.is_some() || drawn.len() <= 1 {
-                return Ok(coarse);
-            }
-            let mut refined = PieceNeeds::default();
-            for rect in drawn.iter() {
-                refined = refined.and(clip_region_needs(lists, clip, ClipRegion::rect(rect))?);
-            }
-            Ok(refined)
-        };
         if clip_bounds_intersection(clip, quad).is_none() {
             return Ok(PieceNeeds::default());
         }
         if self.is_box_only_clip(clip) {
-            return evaluate(None);
+            return evaluate_drawn_clip_needs(quad, axis_shape, drawn, |region| {
+                clip_region_needs(None, clip, region)
+            });
         }
-        self.with_clip_lists(clip, |lists| evaluate(Some(lists)))?
+        if let Some(lists) = self.range().cached_clip_lists(clip) {
+            return evaluate_drawn_clip_needs(quad, axis_shape, drawn, |region| {
+                clip_region_needs(Some(lists), clip, region)
+            });
+        }
+        if self.shapes.outline_clips(clip).is_empty() {
+            return evaluate_drawn_clip_needs(quad, axis_shape, drawn, |region| {
+                self.clip_region_needs_uncached_rounded(clip, region)
+            });
+        }
+        self.with_clip_lists(clip, |lists| {
+            evaluate_drawn_clip_needs(quad, axis_shape, drawn, |region| {
+                clip_region_needs(Some(lists), clip, region)
+            })
+        })?
     }
 
     fn rounded_clips_enclose(
@@ -117,23 +180,11 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if !has_rounded_clips(clip) {
             return Ok(Containment::Enclosed);
         }
-        if let Some(lists) = self.range_ref().clip_lists(clip) {
-            return Ok(if lists.remaining_rounded_count(target)? == 0 {
-                Containment::Enclosed
-            } else {
-                Containment::Protruding
-            });
-        }
-        for id in clip.shape_ids() {
-            let shape = self.shapes.shape(id).ok_or(DrawError::MissingShape)?;
-            let bands = shape.inscribed_bands()?;
-            if rounded_encloses(bands, AxisRrectGeometry::of(shape), target)?
-                == Containment::Protruding
-            {
-                return Ok(Containment::Protruding);
-            }
-        }
-        Ok(Containment::Enclosed)
+        Ok(if self.remaining_rounded_count(clip, target)? == 0 {
+            Containment::Enclosed
+        } else {
+            Containment::Protruding
+        })
     }
 
     pub(in crate::packing) fn rounded_clips_enclose_quad(
@@ -206,24 +257,23 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(Some(PackedClip::default()));
         };
         if self.is_box_only_clip(clip) {
-            return edge_free_clip(
-                clip,
-                quad,
-                || self.empty_outline_clips(),
-                PieceNeeds::default(),
-            )
-            .map(Some);
+            return self.sharp_clip_within(clip, quad).map(Some);
         }
-        let Some(lists) = self.range().cached_clip_lists(clip) else {
-            return Ok(None);
-        };
-        if lists.edge_clips(ClipRegion::rect(effective_clip_quad(clip, quad)))?
-            == EdgeClips::Present
+        if let Some(lists) = self.range().cached_clip_lists(clip) {
+            if lists.edge_clips(ClipRegion::rect(effective_clip_quad(clip, quad)))?
+                == EdgeClips::Present
+            {
+                return Ok(None);
+            }
+            let outlines_at = lists.at[1];
+            return edge_free_clip(clip, quad, || Ok(outlines_at), PieceNeeds::default()).map(Some);
+        }
+        if self.shapes.outline_clips(clip).is_empty()
+            && self.rounded_clips_enclose_quad(clip, quad)? == Containment::Enclosed
         {
-            return Ok(None);
+            return self.sharp_clip_within(clip, quad).map(Some);
         }
-        let outlines_at = lists.at[1];
-        edge_free_clip(clip, quad, || Ok(outlines_at), PieceNeeds::default()).map(Some)
+        Ok(None)
     }
 
     pub(in crate::packing) fn clip_within(
@@ -372,8 +422,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             let outline = self.outline(id)?;
             rounded.push(RoundedClip {
                 outline_at: outline.at,
-                bands: outline.inscribed_bands,
-                axis: outline.axis,
+                geometry: RoundedClipGeometry {
+                    bands: outline.inscribed_bands,
+                    axis: outline.axis,
+                },
             });
         }
         let needs = if rounded.is_empty() {
@@ -438,5 +490,185 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let header = [entry_count(entries.len())?, 0, 0, 0];
         let at = (self.range().words).extend(std::iter::once(header).chain(entries))?;
         Ok((at, needs, cutout_holes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WorkingSpace;
+    use crate::frame_inputs::RootInputs;
+    use crate::packing::test_support::{NoExternalImages, NoPrograms, SurfacePacker};
+    use crate::packing::{PieceRouting, RangeId};
+    use crate::steps::RootStart;
+    use lavashell_draw::{
+        CornerRadii, ExecutionPlan, FramePlanner, FrameSession, OutputColorSpace, Paint,
+        PixelExtent, RetainedLeaf, RoundedRect, WorkingColor,
+    };
+    use lavashell_draw_shaders::{DualSource, Partition};
+
+    fn rounded_only_clip_plan() -> Result<(ExecutionPlan, ClipStack, PixelExtent), GpuDrawError> {
+        let outer = RoundedRect::new(
+            PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+            CornerRadii::uniform(16.0)?,
+        );
+        let inner = RoundedRect::new(
+            PixelRect::from_edges(20.0, 20.0, 200.0, 140.0)?,
+            CornerRadii::uniform(12.0)?,
+        );
+        let probe = RoundedRect::sharp(PixelRect::from_edges(40.0, 40.0, 180.0, 120.0)?);
+        let leaf = RetainedLeaf::record(|recorded| {
+            recorded.fill_rounded_rect(
+                probe,
+                Paint::solid(WorkingColor::from_srgb_u8(200, 120, 60, 255)),
+            );
+        })?;
+        let mut session = FrameSession::default();
+        let extent = PixelExtent::new(256, 256)?;
+        let mut draft = session.begin(extent);
+        draft.draw(|root| {
+            root.clipped(outer, |outer_clipped| {
+                outer_clipped.clipped(inner, |inner_clipped| {
+                    inner_clipped.place_retained(&leaf);
+                });
+            });
+        });
+        let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+        let clip = plan
+            .leaves()
+            .iter()
+            .find_map(|placed| placed.placement().clip())
+            .ok_or(DrawError::MissingShape)?;
+        Ok((plan, clip, extent))
+    }
+
+    fn packing_for<'a>(
+        packer: &'a mut SurfacePacker,
+        plan: &'a ExecutionPlan,
+        extent: PixelExtent,
+        partition: &'a Partition,
+    ) -> Packing<'a, lavashell_test_draw_gpu::StandInSampling> {
+        Packing {
+            data: &mut packer.frame,
+            target: RangeId::Frame,
+            atlas: &mut packer.atlas,
+            path_tiles: &mut packer.path_tiles,
+            shapes: plan.shapes(),
+            extent,
+            dual_source: DualSource::Supported,
+            programs: &NoPrograms,
+            routing: PieceRouting {
+                partition,
+                workload: None,
+            },
+            root: RootInputs {
+                external: &NoExternalImages,
+                start: RootStart::Planned,
+                output_headroom: OutputColorSpace::SrgbRgba8.headroom(),
+            },
+            working_space: WorkingSpace::LinearRec2020,
+            op_used_optional_fallback: false,
+        }
+    }
+
+    #[test]
+    fn rounded_only_clip_needs_match_cached_clip_lists_without_building_outlines()
+    -> Result<(), GpuDrawError> {
+        let (plan, clip, extent) = rounded_only_clip_plan()?;
+        let mut packer = SurfacePacker::new(256)?;
+        let partition = Partition::specialized();
+        let mut packing = packing_for(&mut packer, &plan, extent, &partition);
+
+        let enclosed_rect = PixelRect::from_edges(40.0, 40.0, 180.0, 120.0)?;
+        let corner_rect = PixelRect::from_edges(20.0, 20.0, 80.0, 80.0)?;
+        let drawn_enclosed = DrawnQuads::from_slice(&[
+            PixelRect::from_edges(40.0, 40.0, 100.0, 100.0)?,
+            PixelRect::from_edges(110.0, 40.0, 170.0, 100.0)?,
+        ]);
+        let drawn_mixed = DrawnQuads::from_slice(&[
+            PixelRect::from_edges(40.0, 40.0, 100.0, 100.0)?,
+            PixelRect::from_edges(20.0, 20.0, 50.0, 50.0)?,
+        ]);
+
+        let uncached_enclosed =
+            packing.clip_needs_within(Some(clip), ClipRegion::rect(enclosed_rect))?;
+        let uncached_corner =
+            packing.clip_needs_within(Some(clip), ClipRegion::rect(corner_rect))?;
+        let uncached_drawn_enclosed =
+            packing.clip_needs_within_drawn(clip, corner_rect, None, &drawn_enclosed)?;
+        let uncached_drawn_mixed =
+            packing.clip_needs_within_drawn(clip, corner_rect, None, &drawn_mixed)?;
+
+        assert_eq!(uncached_enclosed, PieceNeeds::default());
+        assert_eq!(uncached_drawn_enclosed, PieceNeeds::default());
+        assert_ne!(uncached_corner, PieceNeeds::default());
+        assert_eq!(uncached_drawn_mixed, uncached_corner);
+        assert!(packing.range_ref().clip_lists(clip).is_none());
+        assert!(packing.range_ref().outline_at.is_empty());
+        assert!(!packing.range_ref().has_geometry_tables());
+
+        packing.with_clip_lists(clip, |_| ())?;
+        assert!(packing.range_ref().clip_lists(clip).is_some());
+
+        assert_eq!(
+            uncached_enclosed,
+            packing.clip_needs_within(Some(clip), ClipRegion::rect(enclosed_rect))?
+        );
+        assert_eq!(
+            uncached_corner,
+            packing.clip_needs_within(Some(clip), ClipRegion::rect(corner_rect))?
+        );
+        assert_eq!(
+            uncached_drawn_enclosed,
+            packing.clip_needs_within_drawn(clip, corner_rect, None, &drawn_enclosed)?
+        );
+        assert_eq!(
+            uncached_drawn_mixed,
+            packing.clip_needs_within_drawn(clip, corner_rect, None, &drawn_mixed)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clip_if_edge_free_handles_uncached_rounded_only_clip_without_building_lists()
+    -> Result<(), GpuDrawError> {
+        let (plan, clip, extent) = rounded_only_clip_plan()?;
+        let mut packer = SurfacePacker::new(256)?;
+        let partition = Partition::specialized();
+        let mut packing = packing_for(&mut packer, &plan, extent, &partition);
+
+        let enclosed_rect = PixelRect::from_edges(40.0, 40.0, 180.0, 120.0)?;
+        let corner_rect = PixelRect::from_edges(20.0, 20.0, 80.0, 80.0)?;
+        let box_clipped_mid_strip = PixelRect::from_edges(5.0, 50.0, 220.0, 110.0)?;
+
+        let uncached_enclosed = packing.clip_if_edge_free(Some(clip), enclosed_rect)?;
+        let uncached_corner = packing.clip_if_edge_free(Some(clip), corner_rect)?;
+        assert_eq!(uncached_enclosed, Some(PackedClip::default()));
+        assert_eq!(uncached_corner, None);
+        assert!(packing.range_ref().clip_lists(clip).is_none());
+        assert!(packing.range_ref().outline_at.is_empty());
+        assert!(!packing.range_ref().has_geometry_tables());
+
+        let uncached_box = packing.clip_if_edge_free(Some(clip), box_clipped_mid_strip)?;
+        assert!(uncached_box.is_some());
+        assert!(packing.range_ref().clip_lists(clip).is_none());
+        assert!(packing.range_ref().outline_at.is_empty());
+
+        packing.with_clip_lists(clip, |_| ())?;
+        assert!(packing.range_ref().clip_lists(clip).is_some());
+
+        assert_eq!(
+            uncached_enclosed,
+            packing.clip_if_edge_free(Some(clip), enclosed_rect)?
+        );
+        assert_eq!(
+            uncached_corner,
+            packing.clip_if_edge_free(Some(clip), corner_rect)?
+        );
+        assert_eq!(
+            uncached_box,
+            packing.clip_if_edge_free(Some(clip), box_clipped_mid_strip)?
+        );
+        Ok(())
     }
 }

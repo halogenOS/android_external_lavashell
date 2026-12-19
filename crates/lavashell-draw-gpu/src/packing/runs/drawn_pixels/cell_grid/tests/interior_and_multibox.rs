@@ -272,3 +272,132 @@ fn sparse_opposite_corner_multibox_queries_match_brute_force() -> Result<(), Gri
     }
     Ok(())
 }
+
+#[test]
+fn full_cell_coverage_deduplicates_same_run_links_including_boundary_cells_and_multibox_queries()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(100, 100)?;
+    let mut grid = CellGrid::new(extent, cell_side(32)?)?;
+    let mut drawn = Vec::new();
+
+    let first_cell = pixel_box(rect_at(0, 0, 32, 32)?, extent)?;
+    grid.insert(first_cell, 4)?;
+    drawn.push((first_cell, 4));
+    assert_eq!(grid.links.len(), 1);
+
+    let straddle = pixel_box(rect_at(16, 8, 32, 16)?, extent)?;
+    grid.insert(straddle, 4)?;
+    drawn.push((straddle, 4));
+    assert_eq!(grid.links.len(), 2);
+
+    let second_straddle = pixel_box(rect_at(8, 16, 16, 32)?, extent)?;
+    grid.insert(second_straddle, 4)?;
+    drawn.push((second_straddle, 4));
+    assert_eq!(grid.links.len(), 3);
+
+    let different_run = pixel_box(rect_at(4, 4, 8, 8)?, extent)?;
+    grid.insert(different_run, 5)?;
+    drawn.push((different_run, 5));
+    assert_eq!(grid.links.len(), 4);
+
+    let boundary_cover = pixel_box(rect_at(96, 96, 4, 4)?, extent)?;
+    grid.insert(boundary_cover, 7)?;
+    drawn.push((boundary_cover, 7));
+    let links_before_boundary_straddle = grid.links.len();
+
+    let boundary_straddle = pixel_box(rect_at(80, 96, 20, 4)?, extent)?;
+    grid.insert(boundary_straddle, 7)?;
+    drawn.push((boundary_straddle, 7));
+    assert_eq!(grid.links.len(), links_before_boundary_straddle + 1);
+
+    let probes: &[&[PixelRect]] = &[
+        &[rect_at(4, 4, 4, 4)?],
+        &[rect_at(20, 20, 6, 6)?],
+        &[rect_at(40, 12, 6, 6)?],
+        &[rect_at(40, 26, 6, 6)?],
+        &[rect_at(10, 40, 6, 6)?],
+        &[rect_at(84, 96, 4, 4)?],
+        &[rect_at(97, 97, 2, 2)?],
+        &[rect_at(20, 20, 4, 4)?, rect_at(42, 12, 4, 4)?],
+        &[rect_at(42, 26, 4, 4)?, rect_at(84, 96, 4, 4)?],
+        &[rect_at(50, 50, 4, 4)?, rect_at(97, 97, 2, 2)?],
+    ];
+    let all_bounds = [
+        UNBOUNDED,
+        RunQueryBounds::at_least(4),
+        RunQueryBounds::between(4, 7),
+        RunQueryBounds::between(5, 7),
+    ];
+    for &rects in probes {
+        let boxes: Vec<PixelBox> = rects
+            .iter()
+            .map(|&rect| pixel_box(rect, extent))
+            .collect::<Result<_, _>>()?;
+        let truth = linear_max_run_over_many(&drawn, &boxes);
+        for bounds in all_bounds {
+            let actual = query_many(&grid, rects, extent, bounds)?;
+            assert_bounded_matches_truth(actual, truth, bounds);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn randomized_multi_word_full_cell_dedup_and_multibox_queries_match_brute_force()
+-> Result<(), GridTestFailure> {
+    let mut state = 0x517c_c1b7_2722_0a95_u64;
+    let mut next_u32 = |upper: u32| -> Result<u32, GridTestFailure> {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        Ok(u32::try_from(state % u64::from(upper))?)
+    };
+
+    let extent = PixelExtent::new(520, 140)?;
+    let mut grid = CellGrid::new(extent, cell_side(4)?)?;
+    let mut drawn = Vec::new();
+    let widths = [2_u32, 4, 8, 16, 32, 70];
+
+    for pass in 0..3_u32 {
+        grid.clear();
+        drawn.clear();
+        for _ in 0..160_u32 {
+            let left = next_u32(extent.width())?;
+            let top = next_u32(extent.height())?;
+            let width = widths[usize::try_from(next_u32(u32::try_from(widths.len())?)?)?];
+            let height = widths[usize::try_from(next_u32(u32::try_from(widths.len())?)?)?];
+            let run = usize::try_from(next_u32(if pass == 0 { 6 } else { 20 })?)?;
+            let pixels = pixel_box(rect_at(left, top, width, height)?, extent)?;
+            grid.insert(pixels, run)?;
+            drawn.push((pixels, run));
+        }
+
+        for _ in 0..80_u32 {
+            let count = usize::try_from(next_u32(4)? + 1)?;
+            let mut rects = Vec::with_capacity(count);
+            let mut boxes = Vec::with_capacity(count);
+            for _ in 0..count {
+                let left = next_u32(extent.width())?;
+                let top = next_u32(extent.height())?;
+                let width = next_u32(160)? + 1;
+                let height = next_u32(48)? + 1;
+                let rect = rect_at(left, top, width, height)?;
+                boxes.push(pixel_box(rect, extent)?);
+                rects.push(rect);
+            }
+            let truth = linear_max_run_over_many(&drawn, &boxes);
+            let a = usize::try_from(next_u32(20)?)?;
+            let b = usize::try_from(next_u32(20)?)?;
+            let (first, last) = if a <= b { (a, b) } else { (b, a) };
+            for bounds in [
+                UNBOUNDED,
+                RunQueryBounds::at_least(first),
+                RunQueryBounds::between(first, last),
+            ] {
+                let actual = query_many(&grid, &rects, extent, bounds)?;
+                assert_bounded_matches_truth(actual, truth, bounds);
+            }
+        }
+    }
+    Ok(())
+}

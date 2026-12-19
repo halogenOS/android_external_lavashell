@@ -453,7 +453,7 @@ fn disjoint_bounds_low_max_run_and_single_box_queries_skip_building_grid()
     );
     assert!(drawn.grid.is_none());
     assert_eq!(query(&mut drawn, square(70, 30, 10)?, extent, side)?, None);
-    assert!(drawn.grid.is_some());
+    assert!(drawn.grid.is_none());
     assert_eq!(
         query_many(
             &mut drawn,
@@ -464,10 +464,12 @@ fn disjoint_bounds_low_max_run_and_single_box_queries_skip_building_grid()
         )?,
         None
     );
+    assert!(drawn.grid.is_none());
     assert_eq!(
         query(&mut drawn, square(105, 105, 10)?, extent, side)?,
         Some(8)
     );
+    assert!(drawn.grid.is_some());
 
     drawn.clear();
     assert_eq!(query(&mut drawn, square(25, 25, 10)?, extent, side)?, None);

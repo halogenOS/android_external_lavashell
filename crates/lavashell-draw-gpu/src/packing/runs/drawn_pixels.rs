@@ -23,9 +23,21 @@ pub(super) struct RunQueryBounds {
     stop_at: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RunBoundsIndex {
+    #[default]
+    Empty,
+    Indexed {
+        base_run: usize,
+    },
+    Disabled,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DrawnPixels {
     drawn: Vec<(PixelBox, usize)>,
+    run_bounds: Vec<Option<PixelBox>>,
+    run_bounds_index: RunBoundsIndex,
     all_bounds: Option<PixelBox>,
     max_run: Option<usize>,
     grid: Option<CellGrid>,
@@ -116,11 +128,53 @@ pub(super) fn finest_cell_side(
 impl DrawnPixels {
     pub(super) fn add(&mut self, pixels: PixelBox, run: usize) {
         self.drawn.push((pixels, run));
+        self.record_run_bounds(pixels, run);
         self.all_bounds = Some(match self.all_bounds {
             Some(bounds) => bounds.union(pixels),
             None => pixels,
         });
         self.max_run = self.max_run.max(Some(run));
+    }
+
+    fn disable_run_bounds(&mut self) {
+        self.run_bounds_index = RunBoundsIndex::Disabled;
+        self.run_bounds.clear();
+    }
+
+    fn record_run_bounds(&mut self, pixels: PixelBox, run: usize) {
+        if u32::try_from(run)
+            .ok()
+            .and_then(|value| NonZeroU32::MIN.checked_add(value))
+            .is_none()
+        {
+            self.disable_run_bounds();
+            return;
+        }
+        let base = match self.run_bounds_index {
+            RunBoundsIndex::Empty => {
+                self.run_bounds_index = RunBoundsIndex::Indexed { base_run: run };
+                run
+            }
+            RunBoundsIndex::Indexed { base_run } => base_run,
+            RunBoundsIndex::Disabled => return,
+        };
+        let Some(slot) = run.checked_sub(base) else {
+            self.disable_run_bounds();
+            return;
+        };
+        let Some(needed_len) = slot.checked_add(1) else {
+            self.disable_run_bounds();
+            return;
+        };
+        if needed_len > self.run_bounds.len() {
+            self.run_bounds.resize(needed_len, None);
+        }
+        if let Some(bounds) = self.run_bounds.get_mut(slot) {
+            *bounds = Some(match *bounds {
+                Some(existing) => existing.union(pixels),
+                None => pixels,
+            });
+        }
     }
 
     pub(super) fn last_run_over(
@@ -139,7 +193,8 @@ impl DrawnPixels {
         if self.max_run <= bounds.after {
             return Ok(None);
         }
-        if !all_bounds.overlaps(query.union()) {
+        let query_union = query.union();
+        if !all_bounds.overlaps(query_union) {
             return Ok(None);
         }
         if let &[(pixels, run)] = self.drawn.as_slice() {
@@ -149,6 +204,28 @@ impl DrawnPixels {
                 .any(|&box_query| pixels.overlaps(box_query))
                 .then_some(run));
         }
+        let tightened_bounds = match self.run_bounds_index {
+            RunBoundsIndex::Indexed { base_run } => {
+                let first_candidate = bounds.after.map_or(0, |after| after.saturating_add(1));
+                let slice_start = first_candidate.saturating_sub(base_run);
+                let Some(candidates) = self.run_bounds.get(slice_start..) else {
+                    return Ok(None);
+                };
+                let Some(highest_offset) = candidates.iter().rposition(|run_bounds| {
+                    run_bounds.is_some_and(|run_box| run_box.overlaps(query_union))
+                }) else {
+                    return Ok(None);
+                };
+                let highest_run = base_run
+                    .saturating_add(slice_start)
+                    .saturating_add(highest_offset);
+                RunQueryBounds {
+                    after: bounds.after,
+                    stop_at: bounds.stop_at.min(highest_run),
+                }
+            }
+            RunBoundsIndex::Empty | RunBoundsIndex::Disabled => bounds,
+        };
         let grid = match &mut self.grid {
             Some(grid) if grid.extent() == extent => {
                 grid.ensure_finest(finest_cell_side)?;
@@ -157,11 +234,13 @@ impl DrawnPixels {
             unfit => unfit.insert(CellGrid::new(extent, finest_cell_side)?),
         };
         grid.sync_from(&self.drawn)?;
-        Ok(grid.last_run_over_many(query, bounds))
+        Ok(grid.last_run_over_many(query, tightened_bounds))
     }
 
     pub(super) fn clear(&mut self) {
         self.drawn.clear();
+        self.run_bounds.clear();
+        self.run_bounds_index = RunBoundsIndex::Empty;
         self.all_bounds = None;
         self.max_run = None;
         if let Some(grid) = &mut self.grid {

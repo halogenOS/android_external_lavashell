@@ -4,9 +4,7 @@ mod level;
 use super::{CellSide, PixelBox, PixelBoxQuery, RunQueryBounds, too_many};
 use crate::error::GpuDrawError;
 use lavashell_draw::{PixelExtent, widen_u32_to_usize};
-use level::{
-    CellLink, CellSlot, ColumnWordSpan, GridLevel, RunStamp, WORD_BITS, WORD_MASK, WORD_SHIFT,
-};
+use level::{CellLink, ColumnWordSpan, GridLevel, LinkId, RunStamp, WORD_BITS};
 use std::ops::{ControlFlow, Range};
 
 #[derive(Debug)]
@@ -37,7 +35,8 @@ struct QueryCaps {
 }
 
 impl QueryCaps {
-    fn exit_for(self, found: RunStamp, threshold: Option<RunStamp>) -> QueryExit {
+    fn exit_for(self, found: RunStamp) -> QueryExit {
+        let threshold = Some(found);
         if found >= self.stop_at {
             QueryExit::Stop
         } else if self.level_max <= threshold {
@@ -130,6 +129,23 @@ fn found_better(threshold: Option<RunStamp>, after: Option<RunStamp>) -> Option<
     threshold
         .filter(|&found| Some(found) > after)
         .map(RunStamp::run)
+}
+
+fn word_interior_mask(first: usize, word_col_end: usize, inner_cols: &Range<usize>) -> u64 {
+    if inner_cols.start >= inner_cols.end
+        || first >= inner_cols.end
+        || word_col_end <= inner_cols.start
+    {
+        return 0;
+    }
+    let lo = inner_cols.start.saturating_sub(first);
+    let hi = inner_cols.end.saturating_sub(first).min(WORD_BITS);
+    let hi_mask = if hi == WORD_BITS {
+        u64::MAX
+    } else {
+        (1_u64 << hi) - 1
+    };
+    (u64::MAX << lo) & hi_mask
 }
 
 const fn extent_box(extent: PixelExtent) -> PixelBox {
@@ -235,41 +251,13 @@ impl CellGrid {
         let Some(level) = self.levels.get_mut(level_index) else {
             return Ok(());
         };
-        let (rows, columns) = level.cells_of(pixels);
         level.max_run = level.max_run.max(Some(stamp));
         level.bounds = Some(match level.bounds {
             Some(bounds) => bounds.union(pixels),
             None => pixels,
         });
         self.occupied_levels |= level_bit;
-        for row in rows {
-            let row_index = widen_u32_to_usize(row);
-            let Some(row_slot) = level.row_max_run.get_mut(row_index) else {
-                break;
-            };
-            match row_slot {
-                Some(max_run) => *max_run = (*max_run).max(stamp),
-                slot @ None => {
-                    *slot = Some(stamp);
-                    level.touched_rows.push(row);
-                }
-            }
-            let row_cell = row_index.checked_mul(level.columns).ok_or_else(too_many)?;
-            let row_word = row.checked_mul(level.words_per_row).ok_or_else(too_many)?;
-            for column in columns.clone() {
-                let slot = CellSlot {
-                    cell: row_cell
-                        .checked_add(widen_u32_to_usize(column))
-                        .ok_or_else(too_many)?,
-                    word: row_word
-                        .checked_add(column >> WORD_SHIFT)
-                        .ok_or_else(too_many)?,
-                    bit: 1_u64 << (widen_u32_to_usize(column) & WORD_MASK),
-                };
-                level.insert_cell(slot, pixels, stamp, &mut self.links)?;
-            }
-        }
-        Ok(())
+        level.insert(pixels, stamp, self.extent, &mut self.links)
     }
 
     pub(super) fn last_run_over_many(
@@ -349,99 +337,134 @@ impl CellGrid {
         let Some(span) = ColumnWordSpan::from_columns(columns, level.columns, words_per_row) else {
             return ControlFlow::Continue(());
         };
-        let row_start = widen_u32_to_usize(rows.start);
-        let row_end = widen_u32_to_usize(rows.end).min(level.row_max_run.len());
-        let Some(row_max_slice) = level.row_max_run.get(row_start..row_end) else {
+        let Some(query_rows) = level.query_rows(rows.clone()) else {
             return ControlFlow::Continue(());
         };
+        let Some(first_word_col) = span.word_start.checked_mul(WORD_BITS) else {
+            return ControlFlow::Continue(());
+        };
+        let row_start = widen_u32_to_usize(rows.start);
         let inner_rows = query.interior_rows();
         let inner_cols = query.interior_cols();
-        'level: for (row_offset, &row_max) in row_max_slice.iter().enumerate() {
+        'level: for (row_offset, (((&row_max, occupied_row), word_max_row), heads_row)) in
+            query_rows
+                .row_max
+                .iter()
+                .zip(query_rows.occupied.chunks_exact(words_per_row))
+                .zip(query_rows.word_max.chunks_exact(words_per_row))
+                .zip(query_rows.heads.chunks_exact(level.columns))
+                .enumerate()
+        {
             if row_max <= *threshold {
                 continue;
             }
-            let Some(row) = row_start.checked_add(row_offset) else {
+            let Some(occupied_span) = occupied_row.get(span.word_start..span.word_end) else {
                 break;
             };
-            let Some(slices) = level.row_slices(row, span) else {
+            let Some(word_max_span) = word_max_row.get(span.word_start..span.word_end) else {
                 break;
             };
+            let Some(heads_from_span) = heads_row.get(first_word_col..) else {
+                break;
+            };
+            let row = row_start + row_offset;
             let row_interior =
                 Q::SUPPORTS_INTERIOR && row >= inner_rows.start && row < inner_rows.end;
-            for (word_offset, (&occupied_word, &word_max)) in
-                slices.occupied.iter().zip(slices.word_max).enumerate()
+            let mut first = first_word_col;
+            for (word_offset, ((&occupied_word, &word_max), word_heads)) in occupied_span
+                .iter()
+                .zip(word_max_span)
+                .zip(heads_from_span.chunks(WORD_BITS))
+                .enumerate()
             {
-                let mut word = occupied_word & span.mask_for(word_offset);
-                if word == 0 || word_max <= *threshold {
-                    continue;
-                }
-                let Some(first) = span
-                    .word_start
-                    .checked_add(word_offset)
-                    .and_then(|word_index| word_index.checked_mul(WORD_BITS))
-                else {
-                    break;
-                };
-                let word_col_end = first.saturating_add(WORD_BITS).min(level.columns);
-                if row_interior
-                    && first < word_col_end
-                    && first >= inner_cols.start
-                    && word_col_end <= inner_cols.end
-                {
-                    *threshold = word_max;
-                    if word_max >= Some(stop_at) {
-                        return ControlFlow::Break(());
-                    }
-                    if level.max_run <= *threshold {
-                        break 'level;
-                    }
-                    if row_max <= *threshold {
-                        continue 'level;
-                    }
-                    continue;
-                }
-                let caps = QueryCaps {
-                    stop_at,
-                    level_max: level.max_run,
-                    row_max,
-                    word_max,
-                };
-                'word: while word != 0 {
-                    let Some(cell) = first.checked_add(widen_u32_to_usize(word.trailing_zeros()))
-                    else {
-                        break;
-                    };
-                    word &= word - 1;
-                    let link = slices.heads.get(cell).copied().flatten();
-                    let exit = if row_interior && cell >= inner_cols.start && cell < inner_cols.end
-                    {
-                        if let Some(entry) = link.and_then(|id| self.links.get(id.link()))
-                            && Some(entry.tail_max_run) > *threshold
-                        {
-                            *threshold = Some(entry.tail_max_run);
-                            caps.exit_for(entry.tail_max_run, *threshold)
-                        } else {
-                            QueryExit::Continue
+                let word = occupied_word & span.mask_for(word_offset);
+                let word_col_end = first + word_heads.len();
+                if word != 0 && word_max > *threshold {
+                    if row_interior && first >= inner_cols.start && word_col_end <= inner_cols.end {
+                        *threshold = word_max;
+                        if word_max >= Some(stop_at) {
+                            return ControlFlow::Break(());
+                        }
+                        if level.max_run <= *threshold {
+                            break 'level;
+                        }
+                        if row_max <= *threshold {
+                            continue 'level;
                         }
                     } else {
-                        self.query_cell_chain(link, query, caps, threshold)
-                    };
-                    match exit {
-                        QueryExit::Stop => return ControlFlow::Break(()),
-                        QueryExit::Level => break 'level,
-                        QueryExit::Row => continue 'level,
-                        QueryExit::Word => break 'word,
-                        QueryExit::Continue => {}
+                        let caps = QueryCaps {
+                            stop_at,
+                            level_max: level.max_run,
+                            row_max,
+                            word_max,
+                        };
+                        let interior_mask = if row_interior {
+                            word_interior_mask(first, word_col_end, &inner_cols)
+                        } else {
+                            0
+                        };
+                        match self.query_word(
+                            word & interior_mask,
+                            word & !interior_mask,
+                            word_heads,
+                            query,
+                            caps,
+                            threshold,
+                        ) {
+                            QueryExit::Stop => return ControlFlow::Break(()),
+                            QueryExit::Level => break 'level,
+                            QueryExit::Row => continue 'level,
+                            QueryExit::Word | QueryExit::Continue => {}
+                        }
                     }
                 }
+                first = word_col_end;
             }
         }
         ControlFlow::Continue(())
     }
 
+    fn query_word<Q: LevelQuery>(
+        &self,
+        mut interior_bits: u64,
+        mut border_bits: u64,
+        word_heads: &[Option<LinkId>],
+        query: &Q,
+        caps: QueryCaps,
+        threshold: &mut Option<RunStamp>,
+    ) -> QueryExit {
+        while interior_bits != 0 {
+            let bit_index = widen_u32_to_usize(interior_bits.trailing_zeros());
+            interior_bits &= interior_bits - 1;
+            if let Some(entry) = word_heads
+                .get(bit_index)
+                .copied()
+                .flatten()
+                .and_then(|id| self.links.get(id.link()))
+                && Some(entry.tail_max_run) > *threshold
+            {
+                *threshold = Some(entry.tail_max_run);
+                let exit = caps.exit_for(entry.tail_max_run);
+                if exit != QueryExit::Continue {
+                    return exit;
+                }
+            }
+        }
+        while border_bits != 0 {
+            let bit_index = widen_u32_to_usize(border_bits.trailing_zeros());
+            border_bits &= border_bits - 1;
+            let link = word_heads.get(bit_index).copied().flatten();
+            let exit = self.query_cell_chain(link, query, caps, threshold);
+            if exit != QueryExit::Continue {
+                return exit;
+            }
+        }
+        QueryExit::Continue
+    }
+
     fn query_cell_chain<Q: LevelQuery>(
         &self,
-        mut link: Option<level::LinkId>,
+        mut link: Option<LinkId>,
         query: &Q,
         caps: QueryCaps,
         threshold: &mut Option<RunStamp>,
@@ -459,7 +482,7 @@ impl CellGrid {
             }
             if query.overlaps(entry.pixels) {
                 *threshold = Some(entry.run);
-                let exit = caps.exit_for(entry.run, *threshold);
+                let exit = caps.exit_for(entry.run);
                 if exit != QueryExit::Continue {
                     return exit;
                 }

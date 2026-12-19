@@ -246,8 +246,24 @@ fn pass_pixel_boxes_skips_off_screen_many_quads_and_keeps_visible_many_quads()
     assert!(matches!(partially_visible_many, DrawnQuads::Many { .. }));
 
     let mut boxes = PassPixelBoxes::default();
-    boxes.push_drawn(&off_screen_many, extent);
-    boxes.push_drawn(&partially_visible_many, extent);
+    assert_eq!(
+        boxes.push_placed_drawn(
+            &off_screen_many,
+            lavashell_draw::Placement::ROOT,
+            true,
+            extent
+        ),
+        off_screen_many.bounds()
+    );
+    assert_eq!(
+        boxes.push_placed_drawn(
+            &partially_visible_many,
+            lavashell_draw::Placement::ROOT,
+            true,
+            extent,
+        ),
+        partially_visible_many.bounds()
+    );
 
     assert_eq!(boxes.item(0), []);
     assert_eq!(
@@ -268,5 +284,186 @@ fn pass_pixel_boxes_skips_off_screen_many_quads_and_keeps_visible_many_quads()
         ]
     );
     assert_eq!(boxes.all().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn per_run_bounds_skip_grid_preserve_capacity_and_handle_hollow_highest_run()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(512, 512)?;
+    let side = cell_side(8)?;
+    let mut drawn = DrawnPixels::default();
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, 2);
+    add_rect(&mut drawn, square(40, 40, 20)?, extent, 4);
+    add_rect(&mut drawn, square(20, 20, 10)?, extent, 9);
+    add_rect(&mut drawn, square(100, 100, 10)?, extent, 9);
+    add_rect(&mut drawn, square(400, 400, 20)?, extent, 15);
+
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(15, 15, 5)?],
+            extent,
+            side,
+            RunQueryBounds::between(9, 15),
+        )?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+
+    assert_eq!(
+        query(&mut drawn, square(200, 200, 20)?, extent, side)?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+
+    let hollow_hit = [square(45, 45, 10)?];
+    assert_eq!(
+        query_many(&mut drawn, &hollow_hit, extent, side, UNBOUNDED)?,
+        Some(4)
+    );
+    assert!(drawn.grid.is_some());
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &hollow_hit,
+            extent,
+            side,
+            RunQueryBounds::at_least(4),
+        )?,
+        Some(4)
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &hollow_hit,
+            extent,
+            side,
+            RunQueryBounds::at_least(5),
+        )?,
+        None
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &hollow_hit,
+            extent,
+            side,
+            RunQueryBounds::between(3, 15),
+        )?,
+        Some(4)
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &hollow_hit,
+            extent,
+            side,
+            RunQueryBounds::between(4, 15),
+        )?,
+        None
+    );
+    assert_eq!(
+        query_many(&mut drawn, &[square(102, 102, 4)?], extent, side, UNBOUNDED)?,
+        Some(9)
+    );
+
+    let capacity_before_clear = drawn.run_bounds.capacity();
+    assert_eq!(drawn.run_bounds.len(), 14);
+    assert!(capacity_before_clear >= 14);
+    drawn.clear();
+    assert_eq!(drawn.run_bounds, [None; 0]);
+    assert_eq!(drawn.run_bounds.capacity(), capacity_before_clear);
+
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, 1);
+    add_rect(&mut drawn, square(200, 200, 20)?, extent, 3);
+    assert_eq!(query(&mut drawn, square(102, 102, 4)?, extent, side)?, None);
+    assert_eq!(
+        query(&mut drawn, square(15, 15, 5)?, extent, side)?,
+        Some(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn run_bounds_rebases_after_clear_and_falls_back_on_out_of_order_or_overflow_runs()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(512, 512)?;
+    let side = cell_side(8)?;
+    let mut drawn = DrawnPixels::default();
+    add_rect(&mut drawn, square(0, 0, 10)?, extent, 0);
+    drawn.clear();
+
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, 500);
+    add_rect(&mut drawn, square(50, 50, 20)?, extent, 502);
+    add_rect(&mut drawn, square(100, 100, 20)?, extent, 505);
+    assert_eq!(drawn.run_bounds.len(), 6);
+    assert_eq!(
+        query(&mut drawn, square(200, 200, 10)?, extent, side)?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(15, 15, 5)?],
+            extent,
+            side,
+            RunQueryBounds::between(500, 505),
+        )?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(55, 55, 5)?],
+            extent,
+            side,
+            RunQueryBounds::between(500, 505),
+        )?,
+        Some(502)
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(105, 105, 5)?],
+            extent,
+            side,
+            RunQueryBounds::at_least(502),
+        )?,
+        Some(505)
+    );
+
+    add_rect(&mut drawn, square(15, 15, 10)?, extent, 450);
+    assert_eq!(drawn.run_bounds_index, RunBoundsIndex::Disabled);
+    assert_eq!(drawn.run_bounds, [None; 0]);
+    assert_eq!(
+        query(&mut drawn, square(16, 16, 4)?, extent, side)?,
+        Some(500)
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(16, 16, 4)?],
+            extent,
+            side,
+            RunQueryBounds::between(449, 460),
+        )?,
+        Some(500)
+    );
+
+    drawn.clear();
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, 500);
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, usize::MAX);
+    assert_eq!(drawn.run_bounds_index, RunBoundsIndex::Disabled);
+    assert_eq!(drawn.run_bounds, [None; 0]);
+    let overflow = query(&mut drawn, square(15, 15, 5)?, extent, side);
+    assert!(matches!(
+        overflow,
+        Err(GpuDrawError::TooLarge {
+            value: CountedValue::DrawnRuns,
+        })
+    ));
     Ok(())
 }

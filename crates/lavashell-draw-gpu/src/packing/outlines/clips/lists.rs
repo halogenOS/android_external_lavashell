@@ -51,10 +51,15 @@ impl ClipRegion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RoundedClip {
-    pub(super) outline_at: u32,
+pub(super) struct RoundedClipGeometry {
     pub(super) bands: [Option<PixelRect>; 2],
     pub(super) axis: Option<AxisRrectGeometry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RoundedClip {
+    pub(super) outline_at: u32,
+    pub(super) geometry: RoundedClipGeometry,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,35 +190,40 @@ pub(super) fn edge_free_clip(
     })
 }
 
-pub(super) fn rounded_encloses(
-    bands: [Option<PixelRect>; 2],
-    axis: Option<AxisRrectGeometry>,
+impl RoundedClipGeometry {
+    pub(super) fn encloses(self, region: ClipRegion) -> Result<Containment, DrawError> {
+        if encloses_any(self.bands, region.quad) {
+            return Ok(Containment::Enclosed);
+        }
+        let Some(clip_axis) = self.axis else {
+            return Ok(Containment::Protruding);
+        };
+        if clip_axis.contains_rect(region.quad)? == Containment::Enclosed {
+            return Ok(Containment::Enclosed);
+        }
+        match region.axis_shape {
+            Some(drawn) => clip_axis.contains_strict(&drawn),
+            None => Ok(Containment::Protruding),
+        }
+    }
+}
+
+pub(super) fn protruding_rounded_count(
+    rounded: impl IntoIterator<Item = Result<RoundedClipGeometry, DrawError>>,
     region: ClipRegion,
-) -> Result<Containment, DrawError> {
-    if encloses_any(bands, region.quad) {
-        return Ok(Containment::Enclosed);
+) -> Result<usize, DrawError> {
+    let mut remaining = 0;
+    for geometry in rounded {
+        if geometry?.encloses(region)? == Containment::Protruding {
+            remaining += 1;
+        }
     }
-    let Some(clip_axis) = axis else {
-        return Ok(Containment::Protruding);
-    };
-    if clip_axis.contains_rect(region.quad)? == Containment::Enclosed {
-        return Ok(Containment::Enclosed);
-    }
-    match region.axis_shape {
-        Some(drawn) => clip_axis.contains_strict(&drawn),
-        None => Ok(Containment::Protruding),
-    }
+    Ok(remaining)
 }
 
 impl ClipLists {
     pub(super) fn remaining_rounded_count(&self, region: ClipRegion) -> Result<usize, DrawError> {
-        let mut remaining = 0;
-        for entry in &self.rounded {
-            if rounded_encloses(entry.bands, entry.axis, region)? == Containment::Protruding {
-                remaining += 1;
-            }
-        }
-        Ok(remaining)
+        protruding_rounded_count(self.rounded.iter().map(|entry| Ok(entry.geometry)), region)
     }
 
     pub(super) fn edge_clips(&self, region: ClipRegion) -> Result<EdgeClips, DrawError> {
@@ -226,13 +236,7 @@ impl ClipLists {
     }
 
     pub(super) fn needs_within(&self, region: ClipRegion) -> Result<PieceNeeds, GpuDrawError> {
-        let remaining = self.remaining_rounded_count(region)?;
-        let rounded_needs = if remaining == 0 {
-            PieceNeeds::default()
-        } else {
-            PieceNeeds::regions(ShaderFeature::Edges, entry_count(remaining)?)
-        };
-        Ok(rounded_needs.and(self.outline_needs).clipped())
+        rounded_clip_needs(self.remaining_rounded_count(region)?, self.outline_needs)
     }
 
     pub(super) fn filter_for(
@@ -244,7 +248,7 @@ impl ClipLists {
         let total = self.rounded.len();
         outlines.clear();
         for entry in &self.rounded {
-            if rounded_encloses(entry.bands, entry.axis, region)? == Containment::Protruding {
+            if entry.geometry.encloses(region)? == Containment::Protruding {
                 outlines.push(entry.outline_at);
             }
         }
@@ -269,26 +273,44 @@ impl ClipLists {
     }
 }
 
-pub(super) fn clip_region_needs(
-    lists: Option<&ClipLists>,
+pub(super) fn rounded_clip_needs(
+    remaining: usize,
+    outline_needs: PieceNeeds,
+) -> Result<PieceNeeds, GpuDrawError> {
+    let rounded_needs = if remaining == 0 {
+        PieceNeeds::default()
+    } else {
+        PieceNeeds::regions(ShaderFeature::Edges, entry_count(remaining)?)
+    };
+    Ok(rounded_needs.and(outline_needs).clipped())
+}
+
+pub(super) fn clip_region_needs_from(
     clip: ClipStack,
     region: ClipRegion,
+    needs_for_target: impl FnOnce(ClipRegion) -> Result<PieceNeeds, GpuDrawError>,
 ) -> Result<PieceNeeds, GpuDrawError> {
     let Some(effective) = clip_bounds_intersection(clip, region.quad) else {
         return Ok(PieceNeeds::default());
     };
-    let needs = match lists {
-        Some(lists) => {
-            let target = ClipRegion::with_axis_shape(effective, region.axis_shape);
-            lists.needs_within(target)?
-        }
-        None => PieceNeeds::default(),
-    };
+    let target = ClipRegion::with_axis_shape(effective, region.axis_shape);
+    let needs = needs_for_target(target)?;
     let box_needs = match box_clip_coverage(Some(clip), [0, 0], &[region.quad.covered_pixels()])? {
         BoxClipCoverage::Partial => PieceNeeds::partial_coverage(),
         BoxClipCoverage::Full => PieceNeeds::default(),
     };
     Ok(needs.and(box_needs))
+}
+
+pub(super) fn clip_region_needs(
+    lists: Option<&ClipLists>,
+    clip: ClipStack,
+    region: ClipRegion,
+) -> Result<PieceNeeds, GpuDrawError> {
+    clip_region_needs_from(clip, region, |target| match lists {
+        Some(lists) => lists.needs_within(target),
+        None => Ok(PieceNeeds::default()),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
