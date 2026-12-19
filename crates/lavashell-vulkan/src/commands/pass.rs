@@ -19,11 +19,13 @@ pub struct RenderPassRecording<'a> {
     area: vk::Rect2D,
     scissor: vk::Rect2D,
     pipeline: Option<BoundPipeline>,
+    bound_sets: Vec<Arc<DescriptorSet>>,
+    scratch_set_handles: Vec<vk::DescriptorSet>,
 }
 
 struct BoundPipeline {
     pipeline: Arc<GraphicsPipeline>,
-    sets: Option<Vec<Arc<DescriptorSet>>>,
+    sets_bound: bool,
     pushed: Vec<PushedRange>,
 }
 
@@ -139,6 +141,8 @@ impl Recording {
             area,
             scissor: area,
             pipeline: None,
+            bound_sets: Vec::new(),
+            scratch_set_handles: Vec::new(),
         });
         // SAFETY: ash 0.38 offers vkCmdEndRenderPass only as an unsafe function. The command buffer is inside the
         // render pass begun above, which has one subpass. The closure has no way to end the pass.
@@ -213,6 +217,7 @@ impl RenderPassRecording<'_> {
             (self.device()).cmd_bind_pipeline(self.commands.buffer, bind_point, pipeline.handle());
         };
         self.kept_alive.push(pipeline.clone());
+        self.bound_sets.clear();
         self.pipeline = Some(BoundPipeline::new(pipeline));
         Ok(())
     }
@@ -225,7 +230,11 @@ impl RenderPassRecording<'_> {
             let (sets, layouts) = (sets.len(), layouts.len());
             return Err(PassError::SetCount { sets, layouts }.into());
         }
-        let kept = self.bound()?.leading_sets_bound(sets);
+        let kept = if self.bound()?.sets_bound {
+            leading_sets_bound(&self.bound_sets, sets)
+        } else {
+            0
+        };
         let Some(first_set) = (0_u32..).take(sets.len()).nth(kept) else {
             return Ok(());
         };
@@ -253,9 +262,9 @@ impl RenderPassRecording<'_> {
                 }
             }
         }
-        let handles = changed()
-            .map(|(_, (set, _))| set.handle())
-            .collect::<Vec<_>>();
+        self.scratch_set_handles.clear();
+        self.scratch_set_handles
+            .extend(changed().map(|(_, (set, _))| set.handle()));
         let bind_point = vk::PipelineBindPoint::GRAPHICS;
         // SAFETY: ash 0.38 offers vkCmdBindDescriptorSets only as an unsafe function. The command buffer is recording.
         // The sets come from the set layouts of the bound pipeline, in their order from `first_set`, and every binding
@@ -270,15 +279,16 @@ impl RenderPassRecording<'_> {
                 bind_point,
                 layout.handle(),
                 first_set,
-                &handles,
+                &self.scratch_set_handles,
                 &[],
             );
         };
         let kept_alive = changed().map(|(_, (set, _))| -> KeepAlive { (*set).clone() });
         self.kept_alive.extend(kept_alive);
-        let bound_sets = self.bound()?.sets.get_or_insert_with(Vec::new);
-        bound_sets.truncate(kept);
-        bound_sets.extend(changed().map(|(_, (set, _))| Arc::clone(set)));
+        self.bound_sets.truncate(kept);
+        self.bound_sets
+            .extend(changed().map(|(_, (set, _))| Arc::clone(set)));
+        self.bound()?.sets_bound = true;
         Ok(())
     }
 
@@ -321,7 +331,7 @@ impl RenderPassRecording<'_> {
         first_instance: u32,
     ) -> Result<(), Error> {
         let bound = self.bound()?;
-        if bound.sets.is_none() {
+        if !bound.sets_bound {
             return Err(PassError::SetsUnbound.into());
         }
         let missing = ShaderStages::new(
@@ -399,18 +409,18 @@ impl BoundPipeline {
             .collect();
         Self {
             pipeline: Arc::clone(pipeline),
-            sets: layout.set_layouts().is_empty().then(Vec::new),
+            sets_bound: layout.set_layouts().is_empty(),
             pushed,
         }
     }
+}
 
-    fn leading_sets_bound(&self, sets: &[&Arc<DescriptorSet>]) -> usize {
-        self.sets.as_deref().map_or(0, |bound| {
-            (bound.iter().zip(sets))
-                .take_while(|(bound, set)| Arc::ptr_eq(bound, set))
-                .count()
-        })
-    }
+fn leading_sets_bound(bound_sets: &[Arc<DescriptorSet>], sets: &[&Arc<DescriptorSet>]) -> usize {
+    bound_sets
+        .iter()
+        .zip(sets)
+        .take_while(|(bound, set)| Arc::ptr_eq(bound, set))
+        .count()
 }
 
 fn whole(framebuffer: &Framebuffer) -> vk::Rect2D {

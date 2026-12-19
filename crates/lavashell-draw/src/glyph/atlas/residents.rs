@@ -23,9 +23,8 @@ pub(super) struct UsedCell {
     pub(super) room: [u32; 2],
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct ResidentEntry {
-    pub(super) key: AtlasMaskKey,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResidentSlot {
     pub(super) version: u64,
     pub(super) mask: ResidentMask,
 }
@@ -49,8 +48,15 @@ impl ResidentMask {
 }
 
 impl GlyphAtlas {
-    fn touch_resident_at(&mut self, index: usize) -> Option<(u64, AtlasSlot)> {
+    fn touch_resident_at(
+        &mut self,
+        index: usize,
+        expected_version: Option<u64>,
+    ) -> Option<(u64, AtlasSlot)> {
         let entry = self.residents.get_mut(index)?.as_mut()?;
+        if expected_version.is_some_and(|version| entry.version != version) {
+            return None;
+        }
         let drawing = self.frames.drawing();
         if entry.mask.last_used != drawing {
             let previous = entry.mask.last_used;
@@ -75,16 +81,13 @@ impl GlyphAtlas {
         key: &AtlasMaskKey,
     ) -> Option<(ResidentHandle, AtlasSlot)> {
         let index = *self.slots.get(key)?;
-        let (version, slot) = self.touch_resident_at(index)?;
+        let (version, slot) = self.touch_resident_at(index, None)?;
         Some((ResidentHandle { index, version }, slot))
     }
 
     pub fn touch_resident(&mut self, handle: ResidentHandle) -> Option<AtlasSlot> {
-        let version = self.residents.get(handle.index)?.as_ref()?.version;
-        if version != handle.version {
-            return None;
-        }
-        self.touch_resident_at(handle.index).map(|(_, slot)| slot)
+        self.touch_resident_at(handle.index, Some(handle.version))
+            .map(|(_, slot)| slot)
     }
 
     pub(super) fn find_idle_resident(
@@ -129,23 +132,25 @@ impl GlyphAtlas {
         resident_index: usize,
     ) -> Option<Cell> {
         let by_use = self.by_last_use.get_mut(format);
-        let Some(entry) = self
-            .residents
-            .get_mut(resident_index)
-            .and_then(Option::take)
-        else {
-            assert!(
-                self.residents
-                    .get(resident_index)
-                    .is_some_and(Option::is_some)
-            );
-            return None;
+        let (entry, key) = match (
+            self.residents
+                .get_mut(resident_index)
+                .and_then(Option::take),
+            self.resident_keys
+                .get_mut(resident_index)
+                .and_then(Option::take),
+        ) {
+            (Some(entry), Some(key)) => (entry, key),
+            (entry, key) => {
+                assert!(entry.is_some() && key.is_some());
+                return None;
+            }
         };
         assert!(by_use.remove(&order).is_some());
-        assert_eq!(self.slots.remove(&entry.key), Some(resident_index));
+        assert_eq!(self.slots.remove(&key), Some(resident_index));
         let resident = entry.mask;
         self.unsubmitted
-            .record_eviction(entry.key, resident_index, entry.version, resident);
+            .record_eviction(key, resident_index, entry.version, resident);
         self.mark_format_changed(format);
         Some(Cell {
             page: resident.slot.page,

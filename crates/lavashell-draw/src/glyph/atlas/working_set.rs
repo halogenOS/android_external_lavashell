@@ -79,7 +79,12 @@ impl GlyphAtlas {
 
     pub(super) fn remove_residents_without_live_pages(&mut self) {
         let mut removed = false;
-        for (index, slot) in self.residents.iter_mut().enumerate() {
+        for (index, (slot, key_slot)) in self
+            .residents
+            .iter_mut()
+            .zip(self.resident_keys.iter_mut())
+            .enumerate()
+        {
             if let Some(entry) = slot
                 && !self
                     .pages
@@ -88,7 +93,8 @@ impl GlyphAtlas {
                     .get(entry.mask.slot.page)
                     .is_some_and(Option::is_some)
             {
-                assert_eq!(self.slots.remove(&entry.key), Some(index));
+                let removed_index = key_slot.take().and_then(|key| self.slots.remove(&key));
+                assert_eq!(removed_index, Some(index));
                 *slot = None;
                 self.free_residents.push(index);
                 removed = true;
@@ -101,9 +107,11 @@ impl GlyphAtlas {
 
     pub(super) fn trim_trailing_free_residents(&mut self) {
         assert!(self.unsubmitted.is_empty());
+        assert_eq!(self.residents.len(), self.resident_keys.len());
         let original_len = self.residents.len();
         while self.residents.last().is_some_and(Option::is_none) {
             assert!(self.residents.pop().is_some());
+            assert_eq!(self.resident_keys.pop(), Some(None));
         }
         if self.residents.len() < original_len {
             let live_len = self.residents.len();

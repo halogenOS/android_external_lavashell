@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{
-    AtlasFormat, FormatPages, FormatTable, GlyphAtlas, ResidentEntry, ResidentMask, UsedCell,
+    AtlasFormat, FormatPages, FormatTable, GlyphAtlas, ResidentMask, ResidentSlot, UsedCell,
 };
 use crate::glyph::AtlasMaskKey;
 use lavashell_ids::FastHashBuilder;
@@ -119,6 +119,11 @@ impl GlyphAtlas {
             if let Some(changed_index) = self.slots.remove(&key) {
                 if let Some(changed) = self.residents.get_mut(changed_index).and_then(Option::take)
                 {
+                    let changed_key = self
+                        .resident_keys
+                        .get_mut(changed_index)
+                        .and_then(Option::take);
+                    assert_eq!(changed_key.as_ref(), Some(&key));
                     let format = changed.mask.slot.format;
                     changed_formats.push(format);
                     assert!(
@@ -140,11 +145,11 @@ impl GlyphAtlas {
                 self.by_last_use
                     .get_mut(format)
                     .extend([(evicted.mask.use_order(), used)]);
-                self.residents[evicted.index] = Some(ResidentEntry {
-                    key: key.clone(),
+                self.residents[evicted.index] = Some(ResidentSlot {
                     version: evicted.version,
                     mask: evicted.mask,
                 });
+                self.resident_keys[evicted.index] = Some(key.clone());
                 self.slots.extend([(key, evicted.index)]);
             }
         }

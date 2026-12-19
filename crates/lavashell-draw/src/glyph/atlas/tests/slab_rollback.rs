@@ -3,17 +3,19 @@ use super::*;
 use std::collections::HashSet;
 
 fn assert_slab_consistent(atlas: &GlyphAtlas) {
+    assert_eq!(atlas.residents.len(), atlas.resident_keys.len());
     let mut seen_live = HashSet::new();
     for (mask_key, &index) in &atlas.slots {
         assert!(seen_live.insert(index), "duplicate live slab index {index}");
         let entry = atlas.residents.get(index).and_then(Option::as_ref);
         assert!(entry.is_some(), "dangling slab index {index}");
-        if let Some(entry) = entry {
-            assert_eq!(&entry.key, mask_key);
-        }
+        let stored_key = atlas.resident_keys.get(index).and_then(Option::as_ref);
+        assert_eq!(stored_key, Some(mask_key));
     }
     let live_in_slab = atlas.residents.iter().flatten().count();
     assert_eq!(live_in_slab, atlas.slots.len());
+    let live_keys_in_slab = atlas.resident_keys.iter().flatten().count();
+    assert_eq!(live_keys_in_slab, atlas.slots.len());
 
     let mut seen_free = HashSet::new();
     for &index in &atlas.free_residents {
@@ -21,6 +23,10 @@ fn assert_slab_consistent(atlas: &GlyphAtlas) {
         assert!(
             atlas.residents.get(index).is_some_and(Option::is_none),
             "free slab index {index} still occupied"
+        );
+        assert!(
+            atlas.resident_keys.get(index).is_some_and(Option::is_none),
+            "free slab key index {index} still occupied"
         );
     }
     assert_eq!(

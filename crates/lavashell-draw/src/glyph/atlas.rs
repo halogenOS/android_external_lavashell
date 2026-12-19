@@ -19,7 +19,7 @@ pub use residents::ResidentHandle;
 
 use consolidation::{ConsolidationCheck, FrameTouches};
 use pages::{Cell, FormatPages};
-use residents::{ResidentEntry, ResidentMask, UseOrder, UsedCell};
+use residents::{ResidentMask, ResidentSlot, UseOrder, UsedCell};
 use sizing::page_bytes;
 
 const SIDE_HOLDING_MANY_GLYPHS: u32 = 512;
@@ -133,7 +133,8 @@ pub struct GlyphAtlas {
     spare_memory_bytes: Option<u64>,
     pages: FormatTable<FormatPages>,
     slots: HashMap<AtlasMaskKey, usize, FastHashBuilder>,
-    residents: Vec<Option<ResidentEntry>>,
+    residents: Vec<Option<ResidentSlot>>,
+    resident_keys: Vec<Option<AtlasMaskKey>>,
     free_residents: Vec<usize>,
     next_resident_version: u64,
     by_last_use: FormatTable<BTreeMap<UseOrder, UsedCell>>,
@@ -179,6 +180,7 @@ impl GlyphAtlas {
             pages: FormatTable::default(),
             slots: HashMap::with_hasher(FastHashBuilder::new()),
             residents: Vec::new(),
+            resident_keys: Vec::new(),
             free_residents: Vec::new(),
             next_resident_version: 0,
             by_last_use: FormatTable::default(),
@@ -309,6 +311,7 @@ impl GlyphAtlas {
         }
         let index = self.residents.len();
         self.residents.push(None);
+        self.resident_keys.push(None);
         index
     }
 
@@ -349,11 +352,11 @@ impl GlyphAtlas {
         let resident_index = self.allocate_resident_index();
         let version = self.next_resident_version;
         self.next_resident_version += 1;
-        self.residents[resident_index] = Some(ResidentEntry {
-            key: key.clone(),
+        self.residents[resident_index] = Some(ResidentSlot {
             version,
             mask: resident,
         });
+        self.resident_keys[resident_index] = Some(key.clone());
         self.by_last_use.get_mut(format).extend([(
             resident.use_order(),
             UsedCell {
