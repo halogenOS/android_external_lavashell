@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::drawn_pixels::PixelBox;
 use super::*;
 use lavashell_draw_shaders::BlendRoute;
 
@@ -47,7 +48,7 @@ fn reusing_pass_pieces_after_plan_error_leaks_no_runs_or_drawn_pixels_into_next_
     assert!(pass.planned.is_empty());
     assert!(pass.batches.is_empty());
     assert!(pass.items.is_empty());
-    assert_eq!(pass.drawn_boxes.all(), []);
+    assert_eq!(pass.drawn_boxes.piece_unions().next(), None);
     assert_eq!(pass.drawn_boxes.item_count(), 0);
     assert!(pass.open_index.runs_by_key.is_empty());
     assert!(
@@ -97,8 +98,10 @@ fn clear_discards_queued_batches_items_planned_runs_and_drawn_pixels_before_next
         .record_axis_shape(BlendRoute::SingleSource(BlendMode::SrcOver), 0);
     let stale_box = PixelBox::from_rect(PixelRect::from_edges(0.0, 0.0, 100.0, 100.0)?, extent);
     assert!(stale_box.is_some());
-    if let Some(stale_box) = stale_box {
-        pass.open_index.drawn.add(stale_box, 99);
+    if let Some(stale_box) = stale_box
+        && let Some(query) = PixelBoxQuery::from_boxes(&[stale_box])
+    {
+        pass.open_index.drawn.add_piece(query, 99)?;
     }
 
     assert!(!pass.planned.is_empty());
@@ -117,7 +120,7 @@ fn clear_discards_queued_batches_items_planned_runs_and_drawn_pixels_before_next
     assert!(pass.planned.is_empty());
     assert!(pass.batches.is_empty());
     assert!(pass.items.is_empty());
-    assert_eq!(pass.drawn_boxes.all(), []);
+    assert_eq!(pass.drawn_boxes.piece_unions().next(), None);
     assert_eq!(pass.drawn_boxes.item_count(), 0);
     assert!(pass.open_index.runs_by_key.is_empty());
     assert!(

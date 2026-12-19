@@ -4,10 +4,16 @@ use crate::packing::outlines::encloses;
 use lavashell_draw::{PixelExtent, PixelRange, PixelRect, Placement};
 use std::ops::Range;
 
+#[derive(Clone, Copy, Debug)]
+struct ItemSlice {
+    end: usize,
+    union: Option<PixelBox>,
+}
+
 #[derive(Debug, Default)]
 pub(in super::super) struct PassPixelBoxes {
     boxes: Vec<PixelBox>,
-    ends: Vec<usize>,
+    items: Vec<ItemSlice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,19 +25,19 @@ pub(in super::super) struct PixelBox {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PixelBoxQuery<'a> {
+pub(in super::super) struct PixelBoxQuery<'a> {
     boxes: &'a [PixelBox],
     union: PixelBox,
 }
 
 impl<'a> PixelBoxQuery<'a> {
-    pub(super) fn from_boxes(boxes: &'a [PixelBox]) -> Option<Self> {
+    pub(in super::super) fn from_boxes(boxes: &'a [PixelBox]) -> Option<Self> {
         let (&first, rest) = boxes.split_first()?;
         let union = rest.iter().copied().fold(first, PixelBox::union);
         Some(Self { boxes, union })
     }
 
-    pub(super) const fn boxes(self) -> &'a [PixelBox] {
+    pub(in super::super) const fn boxes(self) -> &'a [PixelBox] {
         self.boxes
     }
 
@@ -54,10 +60,19 @@ pub(in super::super) fn common_pixels(one: &PixelRange, other: &PixelRange) -> O
 impl PassPixelBoxes {
     pub(in super::super) fn clear(&mut self) {
         self.boxes.clear();
-        self.ends.clear();
+        self.items.clear();
+    }
+
+    fn finish_item(&mut self, start: usize) {
+        let union = PixelBoxQuery::from_boxes(&self.boxes[start..]).map(PixelBoxQuery::union);
+        self.items.push(ItemSlice {
+            end: self.boxes.len(),
+            union,
+        });
     }
 
     fn push_drawn(&mut self, drawn: &DrawnQuads, extent: PixelExtent) {
+        let start = self.boxes.len();
         match drawn {
             DrawnQuads::Empty => {}
             DrawnQuads::One(rect) => {
@@ -75,7 +90,7 @@ impl PassPixelBoxes {
                 );
             }
         }
-        self.ends.push(self.boxes.len());
+        self.finish_item(start);
     }
 
     pub(in super::super) fn push_placed_drawn(
@@ -107,6 +122,7 @@ impl PassPixelBoxes {
             self.push_drawn(drawn, extent);
             return drawn.bounds();
         }
+        let start = self.boxes.len();
         let bounds = match drawn {
             DrawnQuads::Empty => None,
             DrawnQuads::One(rect) => {
@@ -142,7 +158,7 @@ impl PassPixelBoxes {
                 Some(placed_bounds)
             }
         };
-        self.ends.push(self.boxes.len());
+        self.finish_item(start);
         bounds
     }
 
@@ -153,6 +169,7 @@ impl PassPixelBoxes {
         clip: PixelRect,
         extent: PixelExtent,
     ) -> Option<PixelRect> {
+        let start = self.boxes.len();
         let offset_is_zero = placement.offset() == [0, 0];
         let place = |rect: PixelRect| {
             if offset_is_zero {
@@ -236,30 +253,42 @@ impl PassPixelBoxes {
                 }
             }
         };
-        self.ends.push(self.boxes.len());
+        self.finish_item(start);
         bounds
     }
 
     pub(in super::super) fn push_boxes(&mut self, boxes: &[PixelBox]) {
+        let start = self.boxes.len();
         self.boxes.extend_from_slice(boxes);
-        self.ends.push(self.boxes.len());
+        self.finish_item(start);
     }
 
     pub(in super::super) fn push_empty(&mut self) {
-        self.ends.push(self.boxes.len());
+        self.items.push(ItemSlice {
+            end: self.boxes.len(),
+            union: None,
+        });
     }
 
     pub(in super::super) const fn item_count(&self) -> usize {
-        self.ends.len()
+        self.items.len()
     }
 
-    pub(in super::super) fn all(&self) -> &[PixelBox] {
-        &self.boxes
+    pub(in super::super) fn piece_unions(&self) -> impl Iterator<Item = PixelBox> + '_ {
+        self.items.iter().filter_map(|item| item.union)
     }
 
     pub(in super::super) fn item(&self, index: usize) -> &[PixelBox] {
-        let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
-        &self.boxes[start..self.ends[index]]
+        let start = index.checked_sub(1).map_or(0, |prev| self.items[prev].end);
+        &self.boxes[start..self.items[index].end]
+    }
+
+    pub(in super::super) fn item_query(&self, index: usize) -> Option<PixelBoxQuery<'_>> {
+        let union = self.items[index].union?;
+        Some(PixelBoxQuery {
+            boxes: self.item(index),
+            union,
+        })
     }
 }
 
@@ -390,7 +419,12 @@ mod tests {
         assert_eq!(actual_bounds, expected_quads.bounds());
         assert_eq!(actual.item_count(), 1);
         assert_eq!(actual.item(0), expected.item(0));
-        assert_eq!(actual.all(), expected.all());
+        assert_eq!(actual.boxes, expected.boxes);
+        assert!(actual.piece_unions().eq(expected.piece_unions()));
+        assert_eq!(
+            actual.item_query(0).map(PixelBoxQuery::union),
+            expected.item_query(0).map(PixelBoxQuery::union)
+        );
     }
 
     #[test]
@@ -527,6 +561,25 @@ mod tests {
         assert_eq!(target.item_count(), 2);
         assert_eq!(target.item(0), []);
         assert_eq!(target.item(1), source.item(0));
+        assert!(target.item_query(0).is_none());
+        assert_eq!(
+            target.item_query(1).map(PixelBoxQuery::union),
+            Some(PixelBox {
+                left: 0,
+                right: 40,
+                top: 0,
+                bottom: 50,
+            })
+        );
+        assert_eq!(
+            target.piece_unions().collect::<Vec<_>>(),
+            vec![PixelBox {
+                left: 0,
+                right: 40,
+                top: 0,
+                bottom: 50,
+            }]
+        );
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod level;
 
-use super::{CellSide, PixelBox, PixelBoxQuery, RunQueryBounds, too_many};
+use super::{CellSide, DetailSpan, DrawnEntry, PixelBox, PixelBoxQuery, RunQueryBounds, too_many};
 use crate::error::GpuDrawError;
 use lavashell_draw::{PixelExtent, widen_u32_to_usize};
 use level::{CellLink, ColumnWordSpan, GridLevel, LinkId, RunStamp, WORD_BITS};
@@ -55,29 +55,39 @@ trait LevelQuery {
     const SUPPORTS_INTERIOR: bool;
     fn interior_rows(&self) -> Range<usize>;
     fn interior_cols(&self) -> Range<usize>;
-    fn overlaps(&self, entry: PixelBox) -> bool;
+    fn overlaps(&self, bounds: PixelBox, detail: Option<DetailSpan>) -> bool;
 }
 
-struct SingleBoxQuery {
+struct SingleBoxQuery<'boxes, const INTERIOR: bool> {
     pixels: PixelBox,
+    multi_boxes: &'boxes [PixelBox],
     inner_rows: Range<usize>,
     inner_cols: Range<usize>,
 }
 
-impl SingleBoxQuery {
-    fn new(cell_side: CellSide, pixels: PixelBox) -> Self {
+impl<'boxes, const INTERIOR: bool> SingleBoxQuery<'boxes, INTERIOR> {
+    fn new(cell_side: CellSide, pixels: PixelBox, multi_boxes: &'boxes [PixelBox]) -> Self {
+        let (inner_rows, inner_cols) = if INTERIOR {
+            (
+                widen_u32_to_usize(cell_side.div_ceil(pixels.top))
+                    ..widen_u32_to_usize(cell_side.div_floor(pixels.bottom)),
+                widen_u32_to_usize(cell_side.div_ceil(pixels.left))
+                    ..widen_u32_to_usize(cell_side.div_floor(pixels.right)),
+            )
+        } else {
+            (0..0, 0..0)
+        };
         Self {
             pixels,
-            inner_rows: widen_u32_to_usize(cell_side.div_ceil(pixels.top))
-                ..widen_u32_to_usize(cell_side.div_floor(pixels.bottom)),
-            inner_cols: widen_u32_to_usize(cell_side.div_ceil(pixels.left))
-                ..widen_u32_to_usize(cell_side.div_floor(pixels.right)),
+            multi_boxes,
+            inner_rows,
+            inner_cols,
         }
     }
 }
 
-impl LevelQuery for SingleBoxQuery {
-    const SUPPORTS_INTERIOR: bool = true;
+impl<const INTERIOR: bool> LevelQuery for SingleBoxQuery<'_, INTERIOR> {
+    const SUPPORTS_INTERIOR: bool = INTERIOR;
 
     fn interior_rows(&self) -> Range<usize> {
         self.inner_rows.clone()
@@ -87,13 +97,15 @@ impl LevelQuery for SingleBoxQuery {
         self.inner_cols.clone()
     }
 
-    fn overlaps(&self, entry: PixelBox) -> bool {
-        entry.overlaps(self.pixels)
+    fn overlaps(&self, bounds: PixelBox, detail: Option<DetailSpan>) -> bool {
+        bounds.overlaps(self.pixels)
+            && detail.is_none_or(|span| span.overlaps_box(self.multi_boxes, self.pixels))
     }
 }
 
 struct MultiBoxQuery<'boxes> {
     boxes: &'boxes [PixelBox],
+    multi_boxes: &'boxes [PixelBox],
     clipped_union: PixelBox,
 }
 
@@ -108,12 +120,17 @@ impl LevelQuery for MultiBoxQuery<'_> {
         0..0
     }
 
-    fn overlaps(&self, entry: PixelBox) -> bool {
-        entry.overlaps(self.clipped_union)
-            && self
+    fn overlaps(&self, bounds: PixelBox, detail: Option<DetailSpan>) -> bool {
+        if !bounds.overlaps(self.clipped_union) {
+            return false;
+        }
+        match detail {
+            None => self
                 .boxes
                 .iter()
-                .any(|&box_query| entry.overlaps(box_query))
+                .any(|&box_query| bounds.overlaps(box_query)),
+            Some(span) => span.overlaps_boxes(self.multi_boxes, self.clipped_union, self.boxes),
+        }
     }
 }
 
@@ -218,18 +235,23 @@ impl CellGrid {
         Ok(())
     }
 
-    pub(super) fn sync_from(&mut self, drawn: &[(PixelBox, usize)]) -> Result<(), GpuDrawError> {
+    pub(super) fn sync_from(&mut self, drawn: &[DrawnEntry]) -> Result<(), GpuDrawError> {
         let Some(pending) = drawn.get(self.added..) else {
             return Ok(());
         };
-        for &(pixels, run) in pending {
-            self.insert(pixels, run)?;
+        for &entry in pending {
+            self.insert(entry.bounds, entry.detail, entry.run)?;
             self.added = self.added.checked_add(1).ok_or_else(too_many)?;
         }
         Ok(())
     }
 
-    fn insert(&mut self, pixels: PixelBox, run: usize) -> Result<(), GpuDrawError> {
+    fn insert(
+        &mut self,
+        pixels: PixelBox,
+        detail: Option<DetailSpan>,
+        run: usize,
+    ) -> Result<(), GpuDrawError> {
         let stamp = RunStamp::of(run)?;
         let Some(pixels) = pixels.intersection(extent_box(self.extent)) else {
             return Ok(());
@@ -257,12 +279,13 @@ impl CellGrid {
             None => pixels,
         });
         self.occupied_levels |= level_bit;
-        level.insert(pixels, stamp, self.extent, &mut self.links)
+        level.insert(pixels, detail, stamp, self.extent, &mut self.links)
     }
 
     pub(super) fn last_run_over_many(
         &self,
         query: PixelBoxQuery<'_>,
+        multi_boxes: &[PixelBox],
         bounds: RunQueryBounds,
     ) -> Option<usize> {
         let after = match bounds.after {
@@ -288,13 +311,18 @@ impl CellGrid {
                 continue;
             };
             let flow = match query.boxes() {
-                &[pixels] => {
-                    let single = SingleBoxQuery::new(level.cell_side, pixels);
-                    self.query_level(level, clipped_union, &single, stop_at, &mut threshold)
-                }
+                &[pixels] => self.query_single_box_level(
+                    level,
+                    clipped_union,
+                    pixels,
+                    multi_boxes,
+                    stop_at,
+                    &mut threshold,
+                ),
                 boxes if level.union_is_cheaper(clipped_union, level_bounds, boxes) => {
                     let many = MultiBoxQuery {
                         boxes,
+                        multi_boxes,
                         clipped_union,
                     };
                     self.query_level(level, clipped_union, &many, stop_at, &mut threshold)
@@ -308,8 +336,14 @@ impl CellGrid {
                         let Some(clipped) = pixels.intersection(level_bounds) else {
                             continue;
                         };
-                        let single = SingleBoxQuery::new(level.cell_side, pixels);
-                        flow = self.query_level(level, clipped, &single, stop_at, &mut threshold);
+                        flow = self.query_single_box_level(
+                            level,
+                            clipped,
+                            pixels,
+                            multi_boxes,
+                            stop_at,
+                            &mut threshold,
+                        );
                         if flow.is_break() {
                             break;
                         }
@@ -322,6 +356,24 @@ impl CellGrid {
             }
         }
         found_better(threshold, after)
+    }
+
+    fn query_single_box_level(
+        &self,
+        level: &GridLevel,
+        clipped: PixelBox,
+        pixels: PixelBox,
+        multi_boxes: &[PixelBox],
+        stop_at: RunStamp,
+        threshold: &mut Option<RunStamp>,
+    ) -> ControlFlow<()> {
+        if level.has_multi_box {
+            let single = SingleBoxQuery::<false>::new(level.cell_side, pixels, multi_boxes);
+            self.query_level(level, clipped, &single, stop_at, threshold)
+        } else {
+            let single = SingleBoxQuery::<true>::new(level.cell_side, pixels, multi_boxes);
+            self.query_level(level, clipped, &single, stop_at, threshold)
+        }
     }
 
     fn query_level<Q: LevelQuery>(
@@ -480,7 +532,7 @@ impl CellGrid {
             if Some(entry.run) <= *threshold {
                 continue;
             }
-            if query.overlaps(entry.pixels) {
+            if query.overlaps(entry.pixels, entry.detail) {
                 *threshold = Some(entry.run);
                 let exit = caps.exit_for(entry.run);
                 if exit != QueryExit::Continue {

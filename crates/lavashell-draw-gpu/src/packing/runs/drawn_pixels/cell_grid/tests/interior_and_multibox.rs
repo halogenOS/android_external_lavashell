@@ -58,7 +58,7 @@ fn strictly_interior_word_and_cell_shortcuts_match_brute_force_across_boundaries
     for &(rect, run) in &entries {
         let pixels = pixel_box(rect, extent)?;
         drawn.push((pixels, run));
-        grid.insert(pixels, run)?;
+        grid.insert(pixels, None, run)?;
     }
 
     let queries = [
@@ -123,7 +123,7 @@ fn multi_box_union_once_query_matches_brute_force_when_union_hits_gaps()
     for &(rect, run) in &entries {
         let pixels = pixel_box(rect, extent)?;
         drawn.push((pixels, run));
-        grid.insert(pixels, run)?;
+        grid.insert(pixels, None, run)?;
     }
 
     let query_sets: &[&[PixelRect]] = &[
@@ -171,11 +171,11 @@ fn enclosing_insert_in_same_run_updates_head_in_place_without_extra_link()
 -> Result<(), GridTestFailure> {
     let extent = PixelExtent::new(128, 128)?;
     let mut grid = CellGrid::new(extent, cell_side(32)?)?;
-    grid.insert(pixel_box(square(8, 8, 6)?, extent)?, 4)?;
+    grid.insert(pixel_box(square(8, 8, 6)?, extent)?, None, 4)?;
     assert_eq!(grid.links.len(), 1);
     assert_eq!(query(&grid, square(2, 2, 4)?, extent)?, None);
 
-    grid.insert(pixel_box(square(0, 0, 20)?, extent)?, 4)?;
+    grid.insert(pixel_box(square(0, 0, 20)?, extent)?, None, 4)?;
     assert_eq!(grid.links.len(), 1);
     assert_eq!(query(&grid, square(2, 2, 4)?, extent)?, Some(4));
     assert_eq!(query(&grid, square(16, 16, 4)?, extent)?, Some(4));
@@ -190,10 +190,10 @@ fn occupied_levels_bitmask_tracks_inserts_finer_prepends_and_clear() -> Result<(
     let mut grid = CellGrid::new(extent, cell_side(32)?)?;
     assert_eq!(grid.occupied_levels, 0);
 
-    grid.insert(pixel_box(square(4, 4, 8)?, extent)?, 2)?;
+    grid.insert(pixel_box(square(4, 4, 8)?, extent)?, None, 2)?;
     assert_eq!(grid.occupied_levels, 1_u32 << 0);
 
-    grid.insert(pixel_box(square(0, 0, 128)?, extent)?, 5)?;
+    grid.insert(pixel_box(square(0, 0, 128)?, extent)?, None, 5)?;
     assert_eq!(grid.occupied_levels, (1_u32 << 0) | (1_u32 << 2));
 
     grid.ensure_finest(cell_side(8)?)?;
@@ -201,7 +201,7 @@ fn occupied_levels_bitmask_tracks_inserts_finer_prepends_and_clear() -> Result<(
     assert_eq!(query(&grid, square(6, 6, 4)?, extent)?, Some(5));
     assert_eq!(query(&grid, square(100, 100, 8)?, extent)?, Some(5));
 
-    grid.insert(pixel_box(square(200, 200, 4)?, extent)?, 9)?;
+    grid.insert(pixel_box(square(200, 200, 4)?, extent)?, None, 9)?;
     assert_eq!(
         grid.occupied_levels,
         (1_u32 << 0) | (1_u32 << 2) | (1_u32 << 4)
@@ -231,7 +231,7 @@ fn sparse_opposite_corner_multibox_queries_match_brute_force() -> Result<(), Gri
     for &(rect, run) in &entries {
         let pixels = pixel_box(rect, extent)?;
         drawn.push((pixels, run));
-        grid.insert(pixels, run)?;
+        grid.insert(pixels, None, run)?;
     }
 
     let query_sets: &[&[PixelRect]] = &[
@@ -281,32 +281,32 @@ fn full_cell_coverage_deduplicates_same_run_links_including_boundary_cells_and_m
     let mut drawn = Vec::new();
 
     let first_cell = pixel_box(rect_at(0, 0, 32, 32)?, extent)?;
-    grid.insert(first_cell, 4)?;
+    grid.insert(first_cell, None, 4)?;
     drawn.push((first_cell, 4));
     assert_eq!(grid.links.len(), 1);
 
     let straddle = pixel_box(rect_at(16, 8, 32, 16)?, extent)?;
-    grid.insert(straddle, 4)?;
+    grid.insert(straddle, None, 4)?;
     drawn.push((straddle, 4));
     assert_eq!(grid.links.len(), 2);
 
     let second_straddle = pixel_box(rect_at(8, 16, 16, 32)?, extent)?;
-    grid.insert(second_straddle, 4)?;
+    grid.insert(second_straddle, None, 4)?;
     drawn.push((second_straddle, 4));
     assert_eq!(grid.links.len(), 3);
 
     let different_run = pixel_box(rect_at(4, 4, 8, 8)?, extent)?;
-    grid.insert(different_run, 5)?;
+    grid.insert(different_run, None, 5)?;
     drawn.push((different_run, 5));
     assert_eq!(grid.links.len(), 4);
 
     let boundary_cover = pixel_box(rect_at(96, 96, 4, 4)?, extent)?;
-    grid.insert(boundary_cover, 7)?;
+    grid.insert(boundary_cover, None, 7)?;
     drawn.push((boundary_cover, 7));
     let links_before_boundary_straddle = grid.links.len();
 
     let boundary_straddle = pixel_box(rect_at(80, 96, 20, 4)?, extent)?;
-    grid.insert(boundary_straddle, 7)?;
+    grid.insert(boundary_straddle, None, 7)?;
     drawn.push((boundary_straddle, 7));
     assert_eq!(grid.links.len(), links_before_boundary_straddle + 1);
 
@@ -368,7 +368,7 @@ fn randomized_multi_word_full_cell_dedup_and_multibox_queries_match_brute_force(
             let height = widths[usize::try_from(next_u32(u32::try_from(widths.len())?)?)?];
             let run = usize::try_from(next_u32(if pass == 0 { 6 } else { 20 })?)?;
             let pixels = pixel_box(rect_at(left, top, width, height)?, extent)?;
-            grid.insert(pixels, run)?;
+            grid.insert(pixels, None, run)?;
             drawn.push((pixels, run));
         }
 
@@ -399,5 +399,123 @@ fn randomized_multi_word_full_cell_dedup_and_multibox_queries_match_brute_force(
             }
         }
     }
+    Ok(())
+}
+
+fn insert_multi(
+    grid: &mut CellGrid,
+    multi_boxes: &mut Vec<PixelBox>,
+    rects: &[PixelRect],
+    extent: PixelExtent,
+    run: usize,
+) -> Result<(), GridTestFailure> {
+    let boxes: Vec<PixelBox> = rects
+        .iter()
+        .map(|&rect| pixel_box(rect, extent))
+        .collect::<Result<_, _>>()?;
+    let Some(query) = PixelBoxQuery::from_boxes(&boxes) else {
+        return Ok(());
+    };
+    let span = DetailSpan::new(multi_boxes.len(), boxes.len())?;
+    multi_boxes.extend_from_slice(&boxes);
+    grid.insert(query.union(), Some(span), run)?;
+    Ok(())
+}
+
+#[test]
+fn hollow_multi_box_entries_reject_interior_hole_queries_without_shortcut_false_positives()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(512, 512)?;
+    let mut grid = CellGrid::new(extent, cell_side(8)?)?;
+    let mut multi_boxes = Vec::new();
+
+    let ring = [
+        rect_at(0, 0, 128, 12)?,
+        rect_at(0, 116, 128, 12)?,
+        rect_at(0, 12, 12, 104)?,
+        rect_at(116, 12, 12, 104)?,
+    ];
+    insert_multi(&mut grid, &mut multi_boxes, &ring, extent, 10)?;
+
+    let corners = [rect_at(200, 0, 8, 8)?, rect_at(320, 120, 8, 8)?];
+    insert_multi(&mut grid, &mut multi_boxes, &corners, extent, 20)?;
+
+    assert!(grid.levels.iter().any(|level| level.has_multi_box));
+
+    let ring_hole_single = [rect_at(16, 16, 96, 96)?];
+    let ring_hole_multi = [rect_at(20, 20, 24, 24)?, rect_at(72, 72, 24, 24)?];
+    let ring_edge_single = [rect_at(10, 40, 32, 32)?];
+    let ring_edge_multi = [rect_at(40, 40, 16, 16)?, rect_at(118, 50, 8, 8)?];
+
+    let corners_hole_single = [rect_at(208, 8, 112, 112)?];
+    let corners_hole_sparse = [rect_at(220, 20, 10, 10)?, rect_at(300, 100, 10, 10)?];
+    let corners_hit_sparse = [rect_at(220, 20, 10, 10)?, rect_at(322, 122, 4, 4)?];
+
+    for (rects, expected) in [
+        (&ring_hole_single[..], None),
+        (&ring_hole_multi[..], None),
+        (&ring_edge_single[..], Some(10)),
+        (&ring_edge_multi[..], Some(10)),
+        (&corners_hole_single[..], None),
+        (&corners_hole_sparse[..], None),
+        (&corners_hit_sparse[..], Some(20)),
+    ] {
+        for bounds in [
+            UNBOUNDED,
+            RunQueryBounds::at_least(5),
+            RunQueryBounds::between(5, 25),
+        ] {
+            let actual = query_many_with_details(&grid, rects, extent, &multi_boxes, bounds)?;
+            assert_bounded_matches_truth(actual, expected, bounds);
+        }
+    }
+
+    grid.clear();
+    assert_grid_cleared(&grid);
+    Ok(())
+}
+
+#[test]
+fn solid_and_multi_box_same_run_dedup_preserves_exact_coverage() -> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(128, 128)?;
+    let mut grid = CellGrid::new(extent, cell_side(64)?)?;
+    let mut multi_boxes = Vec::new();
+    let probe = |grid: &CellGrid, multi_boxes: &[PixelBox], rect: PixelRect| {
+        query_many_with_details(grid, &[rect], extent, multi_boxes, UNBOUNDED)
+    };
+
+    let hollow_corners = [rect_at(0, 0, 8, 8)?, rect_at(56, 56, 8, 8)?];
+    insert_multi(&mut grid, &mut multi_boxes, &hollow_corners, extent, 4)?;
+    assert_eq!(grid.links.len(), 1);
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(24, 24, 16, 16)?)?, None);
+
+    grid.insert(pixel_box(rect_at(24, 24, 16, 16)?, extent)?, None, 4)?;
+    assert_eq!(grid.links.len(), 2);
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(28, 28, 4, 4)?)?, Some(4));
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(12, 12, 4, 4)?)?, None);
+
+    grid.clear();
+    multi_boxes.clear();
+
+    let inner_pair = [rect_at(8, 8, 8, 8)?, rect_at(32, 32, 8, 8)?];
+    insert_multi(&mut grid, &mut multi_boxes, &inner_pair, extent, 7)?;
+    assert_eq!(grid.links.len(), 1);
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(20, 20, 8, 8)?)?, None);
+
+    grid.insert(pixel_box(rect_at(0, 0, 48, 48)?, extent)?, None, 7)?;
+    assert_eq!(grid.links.len(), 1);
+    assert!(grid.links[0].detail.is_none());
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(20, 20, 8, 8)?)?, Some(7));
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(50, 50, 8, 8)?)?, None);
+
+    let enclosed_pair = [rect_at(4, 4, 6, 6)?, rect_at(36, 36, 6, 6)?];
+    insert_multi(&mut grid, &mut multi_boxes, &enclosed_pair, extent, 7)?;
+    assert_eq!(grid.links.len(), 1);
+
+    let straddling_pair = [rect_at(4, 4, 6, 6)?, rect_at(52, 52, 6, 6)?];
+    insert_multi(&mut grid, &mut multi_boxes, &straddling_pair, extent, 7)?;
+    assert_eq!(grid.links.len(), 2);
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(54, 54, 4, 4)?)?, Some(7));
+    assert_eq!(probe(&grid, &multi_boxes, rect_at(49, 49, 2, 2)?)?, None);
     Ok(())
 }

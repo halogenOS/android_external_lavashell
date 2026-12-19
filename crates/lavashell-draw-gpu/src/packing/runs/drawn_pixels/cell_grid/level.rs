@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::super::{CellSide, PixelBox, too_many};
+use super::super::{CellSide, DetailSpan, PixelBox, too_many};
 use crate::error::{CountedValue, GpuDrawError};
 use lavashell_draw::{PixelExtent, widen_u32_to_usize};
 use std::num::NonZeroU32;
@@ -16,6 +16,7 @@ pub(super) struct GridLevel {
     pub(super) words_per_row: u32,
     pub(super) max_run: Option<RunStamp>,
     pub(super) bounds: Option<PixelBox>,
+    pub(super) has_multi_box: bool,
     pub(super) row_max_run: Vec<Option<RunStamp>>,
     pub(super) touched_rows: Vec<u32>,
     pub(super) occupied: Vec<u64>,
@@ -33,6 +34,7 @@ pub(super) struct LinkId(NonZeroU32);
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CellLink {
     pub(super) pixels: PixelBox,
+    pub(super) detail: Option<DetailSpan>,
     pub(super) next: Option<LinkId>,
     pub(super) run: RunStamp,
     pub(super) tail_max_run: RunStamp,
@@ -56,6 +58,7 @@ struct RowInsert {
     cell_side: CellSide,
     extent: PixelExtent,
     pixels: PixelBox,
+    detail: Option<DetailSpan>,
     run: RunStamp,
 }
 
@@ -172,12 +175,15 @@ impl RowInsert {
         if let Some(existing) = head.and_then(|id| links.get_mut(id.link()))
             && existing.run == self.run
         {
-            if existing.pixels.encloses(self.pixels) || existing.pixels.encloses(self.cell_box(col))
+            if existing.detail.is_none()
+                && (existing.pixels.encloses(self.pixels)
+                    || existing.pixels.encloses(self.cell_box(col)))
             {
                 return Ok(());
             }
-            if self.pixels.encloses(existing.pixels) {
+            if self.detail.is_none() && self.pixels.encloses(existing.pixels) {
                 existing.pixels = self.pixels;
+                existing.detail = None;
                 return Ok(());
             }
         }
@@ -189,6 +195,7 @@ impl RowInsert {
             .map_or(self.run, |entry| entry.tail_max_run.max(self.run));
         links.push(CellLink {
             pixels: self.pixels,
+            detail: self.detail,
             next,
             run: self.run,
             tail_max_run,
@@ -223,6 +230,7 @@ impl RowInsert {
                     *head = Some(link);
                     links.push(CellLink {
                         pixels: self.pixels,
+                        detail: self.detail,
                         next: None,
                         run: self.run,
                         tail_max_run: self.run,
@@ -237,6 +245,7 @@ impl RowInsert {
                         *head = Some(link);
                         links.push(CellLink {
                             pixels: self.pixels,
+                            detail: self.detail,
                             next: None,
                             run: self.run,
                             tail_max_run: self.run,
@@ -278,6 +287,7 @@ impl GridLevel {
             words_per_row,
             max_run: None,
             bounds: None,
+            has_multi_box: false,
             row_max_run: vec![None; rows],
             touched_rows: Vec::new(),
             occupied: vec![0; word_count],
@@ -342,6 +352,7 @@ impl GridLevel {
     pub(super) fn insert(
         &mut self,
         pixels: PixelBox,
+        detail: Option<DetailSpan>,
         run: RunStamp,
         extent: PixelExtent,
         links: &mut Vec<CellLink>,
@@ -359,6 +370,9 @@ impl GridLevel {
         };
         if row_max_slice.is_empty() {
             return Ok(());
+        }
+        if detail.is_some() {
+            self.has_multi_box = true;
         }
         let col_start = widen_u32_to_usize(columns.start);
         let col_end = widen_u32_to_usize(columns.end).min(self.columns);
@@ -420,6 +434,7 @@ impl GridLevel {
                 cell_side,
                 extent,
                 pixels,
+                detail,
                 run,
             }
             .apply(
@@ -438,6 +453,7 @@ impl GridLevel {
     pub(super) fn clear(&mut self) {
         if self.max_run.take().is_some() {
             self.bounds = None;
+            self.has_multi_box = false;
             for row in self.touched_rows.drain(..) {
                 if let Some(slot) = self.row_max_run.get_mut(widen_u32_to_usize(row)) {
                     *slot = None;

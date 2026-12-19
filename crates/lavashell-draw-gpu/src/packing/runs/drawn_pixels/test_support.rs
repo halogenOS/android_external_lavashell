@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{CellSide, DrawnPixels, PixelBox, RunQueryBounds};
+use super::{CellSide, DrawnPixels, PixelBox, PixelBoxQuery, RunQueryBounds};
 use crate::error::GpuDrawError;
 use lavashell_draw::{DrawError, PixelExtent, PixelRect};
 use std::num::{NonZeroU32, TryFromIntError};
@@ -54,10 +54,31 @@ pub(super) fn boxes_of(rects: &[PixelRect], extent: PixelExtent) -> Vec<PixelBox
         .collect()
 }
 
-pub(super) fn add_rect(drawn: &mut DrawnPixels, rect: PixelRect, extent: PixelExtent, run: usize) {
-    if let Some(pixels) = PixelBox::from_rect(rect, extent) {
-        drawn.add(pixels, run);
+pub(super) fn add_rect(
+    drawn: &mut DrawnPixels,
+    rect: PixelRect,
+    extent: PixelExtent,
+    run: usize,
+) -> Result<(), GridTestFailure> {
+    if let Some(pixels) = PixelBox::from_rect(rect, extent)
+        && let Some(query) = PixelBoxQuery::from_boxes(&[pixels])
+    {
+        drawn.add_piece(query, run)?;
     }
+    Ok(())
+}
+
+pub(super) fn add_rects(
+    drawn: &mut DrawnPixels,
+    rects: &[PixelRect],
+    extent: PixelExtent,
+    run: usize,
+) -> Result<(), GridTestFailure> {
+    let boxes = boxes_of(rects, extent);
+    if let Some(query) = PixelBoxQuery::from_boxes(&boxes) {
+        drawn.add_piece(query, run)?;
+    }
+    Ok(())
 }
 
 pub(super) fn linear_last_run_over(drawn: &[(PixelBox, usize)], query: PixelBox) -> Option<usize> {

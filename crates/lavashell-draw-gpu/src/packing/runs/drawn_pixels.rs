@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{CountedValue, GpuDrawError};
 use cell_grid::CellGrid;
-use lavashell_draw::PixelExtent;
-use pixel_box::PixelBoxQuery;
-pub(super) use pixel_box::{PassPixelBoxes, PixelBox, common_pixels};
+use lavashell_draw::{PixelExtent, widen_u32_to_usize};
+pub(super) use pixel_box::{PassPixelBoxes, PixelBox, PixelBoxQuery, common_pixels};
 use std::num::NonZeroU32;
 
 mod cell_grid;
@@ -33,14 +32,78 @@ enum RunBoundsIndex {
     Disabled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailSpan {
+    start: u32,
+    len: NonZeroU32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrawnEntry {
+    bounds: PixelBox,
+    detail: Option<DetailSpan>,
+    run: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DrawnPixels {
-    drawn: Vec<(PixelBox, usize)>,
+    drawn: Vec<DrawnEntry>,
+    multi_boxes: Vec<PixelBox>,
     run_bounds: Vec<Option<PixelBox>>,
     run_bounds_index: RunBoundsIndex,
     all_bounds: Option<PixelBox>,
     max_run: Option<usize>,
     grid: Option<CellGrid>,
+}
+
+impl DetailSpan {
+    fn new(start: usize, len: usize) -> Result<Self, GpuDrawError> {
+        let start = u32::try_from(start).ok().ok_or_else(too_many)?;
+        let len = u32::try_from(len)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(too_many)?;
+        if start.checked_add(len.get()).is_none() {
+            return Err(too_many());
+        }
+        Ok(Self { start, len })
+    }
+
+    fn boxes(self, multi_boxes: &[PixelBox]) -> &[PixelBox] {
+        let start = widen_u32_to_usize(self.start);
+        let end = start.saturating_add(widen_u32_to_usize(self.len.get()));
+        &multi_boxes[start..end]
+    }
+
+    fn overlaps_box(self, multi_boxes: &[PixelBox], query: PixelBox) -> bool {
+        self.boxes(multi_boxes)
+            .iter()
+            .any(|&box_entry| box_entry.overlaps(query))
+    }
+
+    fn overlaps_boxes(self, multi_boxes: &[PixelBox], union: PixelBox, boxes: &[PixelBox]) -> bool {
+        self.boxes(multi_boxes).iter().any(|&box_entry| {
+            box_entry.overlaps(union)
+                && boxes.iter().any(|&box_query| box_entry.overlaps(box_query))
+        })
+    }
+}
+
+impl DrawnEntry {
+    fn overlaps_query(self, query: PixelBoxQuery<'_>, multi_boxes: &[PixelBox]) -> bool {
+        let query_union = query.union();
+        if !self.bounds.overlaps(query_union) {
+            return false;
+        }
+        match (query.boxes(), self.detail) {
+            ([_], None) => true,
+            (&[single], Some(span)) => span.overlaps_box(multi_boxes, single),
+            (boxes, None) => boxes
+                .iter()
+                .any(|&box_query| self.bounds.overlaps(box_query)),
+            (boxes, Some(span)) => span.overlaps_boxes(multi_boxes, query_union, boxes),
+        }
+    }
 }
 
 fn too_many() -> GpuDrawError {
@@ -95,13 +158,13 @@ impl RunQueryBounds {
 }
 
 pub(super) fn finest_cell_side(
-    drawn_in_the_pass: &[PixelBox],
+    drawn_in_the_pass: impl IntoIterator<Item = PixelBox>,
     extent: PixelExtent,
     sides: &mut Vec<NonZeroU32>,
 ) -> Result<CellSide, GpuDrawError> {
     sides.clear();
     let mut pixels_drawn = 0_u64;
-    for &pixels in drawn_in_the_pass {
+    for pixels in drawn_in_the_pass {
         sides.extend(NonZeroU32::new(pixels.longest_side()));
         pixels_drawn = pixels_drawn
             .checked_add(pixels.pixel_count())
@@ -126,14 +189,32 @@ pub(super) fn finest_cell_side(
 }
 
 impl DrawnPixels {
-    pub(super) fn add(&mut self, pixels: PixelBox, run: usize) {
-        self.drawn.push((pixels, run));
-        self.record_run_bounds(pixels, run);
+    pub(super) fn add_piece(
+        &mut self,
+        piece: PixelBoxQuery<'_>,
+        run: usize,
+    ) -> Result<(), GpuDrawError> {
+        let boxes = piece.boxes();
+        let bounds = piece.union();
+        let detail = if boxes.len() > 1 {
+            let span = DetailSpan::new(self.multi_boxes.len(), boxes.len())?;
+            self.multi_boxes.extend_from_slice(boxes);
+            Some(span)
+        } else {
+            None
+        };
+        self.drawn.push(DrawnEntry {
+            bounds,
+            detail,
+            run,
+        });
+        self.record_run_bounds(bounds, run);
         self.all_bounds = Some(match self.all_bounds {
-            Some(bounds) => bounds.union(pixels),
-            None => pixels,
+            Some(existing) => existing.union(bounds),
+            None => bounds,
         });
         self.max_run = self.max_run.max(Some(run));
+        Ok(())
     }
 
     fn disable_run_bounds(&mut self) {
@@ -179,14 +260,11 @@ impl DrawnPixels {
 
     pub(super) fn last_run_over(
         &mut self,
-        boxes: &[PixelBox],
+        query: PixelBoxQuery<'_>,
         extent: PixelExtent,
         finest_cell_side: CellSide,
         bounds: RunQueryBounds,
     ) -> Result<Option<usize>, GpuDrawError> {
-        let Some(query) = PixelBoxQuery::from_boxes(boxes) else {
-            return Ok(None);
-        };
         let Some(all_bounds) = self.all_bounds else {
             return Ok(None);
         };
@@ -197,12 +275,10 @@ impl DrawnPixels {
         if !all_bounds.overlaps(query_union) {
             return Ok(None);
         }
-        if let &[(pixels, run)] = self.drawn.as_slice() {
-            return Ok(query
-                .boxes()
-                .iter()
-                .any(|&box_query| pixels.overlaps(box_query))
-                .then_some(run));
+        if let &[entry] = self.drawn.as_slice() {
+            return Ok(entry
+                .overlaps_query(query, &self.multi_boxes)
+                .then_some(entry.run));
         }
         let tightened_bounds = match self.run_bounds_index {
             RunBoundsIndex::Indexed { base_run } => {
@@ -234,11 +310,12 @@ impl DrawnPixels {
             unfit => unfit.insert(CellGrid::new(extent, finest_cell_side)?),
         };
         grid.sync_from(&self.drawn)?;
-        Ok(grid.last_run_over_many(query, tightened_bounds))
+        Ok(grid.last_run_over_many(query, &self.multi_boxes, tightened_bounds))
     }
 
     pub(super) fn clear(&mut self) {
         self.drawn.clear();
+        self.multi_boxes.clear();
         self.run_bounds.clear();
         self.run_bounds_index = RunBoundsIndex::Empty;
         self.all_bounds = None;
