@@ -111,12 +111,13 @@ fn a_diagonal_move_that_rejects_a_still_press_scrolls_the_list_only_past_the_slo
     view.input(InputEvent::TouchDown(finger(1, start)));
     view.input(InputEvent::TouchMove(finger(
         1,
-        start.offset(7.dp(), -5.dp()),
+        start.offset(110.dp(), -5.dp()),
     )));
+    assert!(!view.tagged_state(&("tab", 0))?.pointer.captured);
     assert_eq!(scroll.offset(), Dp::ZERO);
     view.input(InputEvent::TouchMove(finger(
         1,
-        start.offset(7.dp(), -30.dp()),
+        start.offset(110.dp(), -30.dp()),
     )));
     assert_eq!(scroll.offset(), 22.dp());
     Ok(())
@@ -365,5 +366,110 @@ fn removing_a_node_cancels_its_drag() -> TestResult {
         *drags.borrow(),
         [DragPhase::Started, DragPhase::Moved, DragPhase::Cancelled]
     );
+    Ok(())
+}
+
+#[test]
+fn cross_axis_finger_drift_inside_a_button_in_an_overflowing_scroll_keeps_capture_for_hold()
+-> TestResult {
+    let scroll = ScrollState::new(Axis::Horizontal);
+    let state = scroll.clone();
+    let activations = State::new(0);
+    let counter = activations.clone();
+    let mut scene = Scene::default();
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
+        let (state, counter) = (state.clone(), counter.clone());
+        ui.scroll(state, Modifier::new().width(200.dp()), |ui| {
+            for index in 0..8 {
+                let counter = counter.clone();
+                let cell = Modifier::new()
+                    .tag(("cell", index))
+                    .on_activate(move |_| counter.update(|count| *count += 1));
+                ui.spacer(80.dp(), 64.dp(), cell);
+            }
+        });
+    });
+    advance(&mut scene, &mut view, WINDOW_SIZE, 0)?;
+    let start = view.tagged_center(&("cell", 0))?;
+    let drifted = start.offset(Dp::ZERO, 10.dp());
+    view.input(InputEvent::TouchDown(finger(1, start)));
+    view.input(InputEvent::TouchMove(finger(1, drifted)));
+    let held = view.tagged_state(&("cell", 0))?;
+    assert!(held.pointer.captured && held.pointer.active);
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    view.input(InputEvent::TouchUp(finger(1, drifted)));
+    assert_eq!(activations.get(), 1);
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    Ok(())
+}
+
+#[test]
+fn a_steep_diagonal_drag_leaving_a_button_scrolls_the_list_and_does_not_focus_on_release()
+-> TestResult {
+    let (scroll, activations) = (ScrollState::new(Axis::Vertical), State::new(0));
+    let mut scene = Scene::default();
+    let mut view = list(
+        &mut scene,
+        scroll.clone(),
+        activations.clone(),
+        Rc::default(),
+    )?;
+    let start = view.tagged_center(&("tab", 0))?;
+    let outside = start.offset(120.dp(), -20.dp());
+    view.input(InputEvent::TouchDown(finger(1, start)));
+    view.input(InputEvent::TouchMove(finger(1, outside)));
+    assert_eq!(scroll.offset(), 12.dp());
+    assert!(!view.tagged_state(&("tab", 0))?.pointer.captured);
+    view.input(InputEvent::TouchUp(finger(1, outside)));
+    assert_eq!(activations.get(), 0);
+    assert!(!view.tagged_state(&("tab", 0))?.focus.focused);
+    assert_eq!(scroll.offset(), 12.dp());
+    Ok(())
+}
+
+#[test]
+fn dragging_outside_a_focusable_item_inside_a_list_does_not_focus_it_on_release() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let state = scroll.clone();
+    let mut scene = Scene::default();
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
+        ui.scroll(state.clone(), Modifier::new().height(100.dp()), |ui| {
+            let keys = Modifier::new().tag("keys").on_key(|_| false);
+            ui.spacer(200.dp(), 40.dp(), keys);
+            ui.spacer(200.dp(), 200.dp(), Modifier::new());
+        });
+    });
+    advance(&mut scene, &mut view, WINDOW_SIZE, 0)?;
+    let start = view.tagged_center(&"keys")?;
+    let outside = start.offset(120.dp(), -20.dp());
+    view.input(InputEvent::TouchDown(finger(1, start)));
+    view.input(InputEvent::TouchMove(finger(1, outside)));
+    assert_eq!(scroll.offset(), 12.dp());
+    view.input(InputEvent::TouchUp(finger(1, outside)));
+    assert!(!view.tagged_state(&"keys")?.focus.focused);
+    Ok(())
+}
+
+#[test]
+fn dragging_outside_a_button_and_back_onto_it_inside_a_scroll_view_does_not_activate_it()
+-> TestResult {
+    let (scroll, activations) = (ScrollState::new(Axis::Vertical), State::new(0));
+    let mut scene = Scene::default();
+    let mut view = list(
+        &mut scene,
+        scroll.clone(),
+        activations.clone(),
+        Rc::default(),
+    )?;
+    let start = view.tagged_center(&("tab", 0))?;
+    let outside = start.offset(120.dp(), Dp::ZERO);
+    view.input(InputEvent::TouchDown(finger(1, start)));
+    view.input(InputEvent::TouchMove(finger(1, outside)));
+    assert!(!view.tagged_state(&("tab", 0))?.pointer.captured);
+    view.input(InputEvent::TouchMove(finger(1, start)));
+    view.input(InputEvent::TouchUp(finger(1, start)));
+    assert_eq!(activations.get(), 0);
+    assert!(!view.tagged_state(&("tab", 0))?.focus.focused);
+    assert_eq!(scroll.offset(), Dp::ZERO);
     Ok(())
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Contender, Effect, Event, Press, Recognizer, Verdict, euclidean_distance};
+use super::{Contender, Effect, Event, Press, Recognizer, Verdict};
+use crate::geometry::Rect;
 use crate::ui::NodeId;
 use crate::units::Dp;
 use crate::view::View;
@@ -7,37 +8,44 @@ use crate::view::pointers::PointerSample;
 
 struct ActivatingPress {
     node: NodeId,
-    slop: Dp,
+    bounds: Rect,
 }
 
 struct FocusPress {
     node: NodeId,
-    slop: Dp,
+    bounds: Rect,
 }
 
 pub(super) fn activating(view: &View, press: &Press) -> Option<Box<dyn Recognizer>> {
-    let recognizer = ActivatingPress {
+    if !view.routing.node_activates(press.node) {
+        return None;
+    }
+    Some(Box::new(ActivatingPress {
         node: press.node,
-        slop: press.slop,
-    };
-    view.routing
-        .node_activates(press.node)
-        .then(|| Box::new(recognizer) as _)
+        bounds: press_bounds(view, press),
+    }))
 }
 
-pub(super) fn focusing(_: &View, press: &Press) -> Option<Box<dyn Recognizer>> {
-    let recognizer = FocusPress {
+pub(super) fn focusing(view: &View, press: &Press) -> Option<Box<dyn Recognizer>> {
+    if !press.innermost {
+        return None;
+    }
+    Some(Box::new(FocusPress {
         node: press.node,
-        slop: press.slop,
-    };
-    press.innermost.then(|| Box::new(recognizer) as _)
+        bounds: press_bounds(view, press),
+    }))
 }
 
-fn stays_still(slop: Dp, press: PointerSample, event: Event) -> Verdict {
+fn press_bounds(view: &View, press: &Press) -> Rect {
+    let at = press.sample.at();
+    view.hit_bounds(press.node, at)
+        .unwrap_or_else(|| Rect::new(at.x, at.y, Dp::ZERO, Dp::ZERO))
+        .outset(press.slop)
+}
+
+fn stays_within(bounds: Rect, event: Event) -> Verdict {
     match event {
-        Event::Move(sample) if euclidean_distance(press.at(), sample.at()) > slop => {
-            Verdict::Reject
-        }
+        Event::Move(sample) if !bounds.contains(sample.at()) => Verdict::Reject,
         _ => Verdict::Wait,
     }
 }
@@ -51,8 +59,8 @@ impl Recognizer for ActivatingPress {
         Contender::Activate
     }
 
-    fn offer(&mut self, press: PointerSample, event: Event) -> Verdict {
-        stays_still(self.slop, press, event)
+    fn offer(&mut self, _: PointerSample, event: Event) -> Verdict {
+        stays_within(self.bounds, event)
     }
 
     fn run(&mut self, _: PointerSample, event: Event) -> Vec<Effect> {
@@ -77,8 +85,8 @@ impl Recognizer for FocusPress {
         Contender::Focus
     }
 
-    fn offer(&mut self, press: PointerSample, event: Event) -> Verdict {
-        stays_still(self.slop, press, event)
+    fn offer(&mut self, _: PointerSample, event: Event) -> Verdict {
+        stays_within(self.bounds, event)
     }
 
     fn run(&mut self, _: PointerSample, _: Event) -> Vec<Effect> {

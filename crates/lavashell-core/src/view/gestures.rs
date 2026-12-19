@@ -238,6 +238,19 @@ impl View {
         }
     }
 
+    pub(super) fn hit_bounds(&self, node: NodeId, at: Point) -> Option<Rect> {
+        let hit = self
+            .routing
+            .hits_of(node)
+            .find(|hit| hit.contains(at, &self.routing.moving))
+            .or_else(|| self.routing.hits_of(node).next())?;
+        let area = &hit.area;
+        let shown = self.routing.moving.shown(area.group, area.rect);
+        area.clips.iter().try_fold(shown, |visible, clip| {
+            visible.intersection(self.routing.moving.shown(clip.group, clip.shape.rect()))
+        })
+    }
+
     pub(super) fn handler<T: Clone>(
         &self,
         node: NodeId,
