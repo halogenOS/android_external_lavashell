@@ -277,3 +277,62 @@ fn stage_with_header_handles_ranges_shorter_than_one_block_without_panicking()
     assert_eq!(staged_bulk.as_bytes(), staged_iter.as_bytes());
     Ok(())
 }
+
+#[test]
+fn contiguous_space_writes_coalesce_into_one_copy_region() -> Result<(), GpuDrawError> {
+    let mut staged = StagedBytes::new();
+    let mut writes = Vec::new();
+    let word_bytes = u64::try_from(size_of::<Words>())
+        .map_err(GpuDrawError::range(CountedValue::BufferBytes))?;
+    stage_word_slice(&mut staged, &mut writes, 4, &WORDS[..2])?;
+    stage_word_slice(&mut staged, &mut writes, 6, &WORDS[2..])?;
+    let copies: Vec<(u64, u64, u64)> = (writes.iter())
+        .map(|copy| (copy.source_offset, copy.destination_offset, copy.size.get()))
+        .collect();
+    assert_eq!(copies, [(0, 4 * word_bytes, 3 * word_bytes)]);
+    assert_eq!(staged.as_bytes(), bytemuck::cast_slice(&WORDS));
+    Ok(())
+}
+
+#[test]
+fn non_contiguous_destination_or_source_starts_a_separate_space_write() -> Result<(), GpuDrawError>
+{
+    let word_bytes = u64::try_from(size_of::<Words>())
+        .map_err(GpuDrawError::range(CountedValue::BufferBytes))?;
+    let mut staged = StagedBytes::new();
+    let mut writes = Vec::new();
+    stage_word_slice(&mut staged, &mut writes, 4, &WORDS[..1])?;
+    stage_word_slice(&mut staged, &mut writes, 6, &WORDS[1..2])?;
+    let copies: Vec<(u64, u64, u64)> = (writes.iter())
+        .map(|copy| (copy.source_offset, copy.destination_offset, copy.size.get()))
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            (0, 4 * word_bytes, word_bytes),
+            (word_bytes, 6 * word_bytes, word_bytes),
+        ]
+    );
+
+    let mut staged = StagedBytes::new();
+    let mut writes = Vec::new();
+    stage_word_slice(&mut staged, &mut writes, 4, &WORDS[..1])?;
+    let byte_texels = TexelStaging {
+        texel_bytes: 1,
+        offset_alignment: NonZeroUsize::MIN,
+    };
+    let mask = staged.stage_texels(byte_texels, [4, 1], &[0xAA; 4])?;
+    assert_eq!(mask.offset, word_bytes);
+    stage_word_slice(&mut staged, &mut writes, 5, &WORDS[1..2])?;
+    let copies: Vec<(u64, u64, u64)> = (writes.iter())
+        .map(|copy| (copy.source_offset, copy.destination_offset, copy.size.get()))
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            (0, 4 * word_bytes, word_bytes),
+            (2 * word_bytes, 5 * word_bytes, word_bytes),
+        ]
+    );
+    Ok(())
+}

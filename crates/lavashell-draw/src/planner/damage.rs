@@ -55,6 +55,13 @@ pub(super) fn redrawn_region(
     skipped: &mut Vec<DrawError>,
 ) -> Result<RedrawnRegion, DrawError> {
     reads.clear();
+    let full = PixelRect::from_extent(extent);
+    if skip_scene_errors && requested.covered_pixels() == full {
+        return Ok(RedrawnRegion {
+            damage: full,
+            painted: full,
+        });
+    }
     let frame = ReadScope {
         transform: AffineTransform::IDENTITY,
         bounds: None,
@@ -70,7 +77,6 @@ pub(super) fn redrawn_region(
         };
         collector.collect(commands, frame)?;
         if collector.fell_back_to_full {
-            let full = PixelRect::from_extent(extent);
             return Ok(RedrawnRegion {
                 damage: full,
                 painted: full,

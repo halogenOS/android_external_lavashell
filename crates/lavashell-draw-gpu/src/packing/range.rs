@@ -234,9 +234,19 @@ fn push_space_write(
     let Some(size) = NonZeroU64::new(u64::try_from(bytes.len()).map_err(&out_of_range)?) else {
         return Ok(());
     };
+    let source_offset = u64::try_from(bytes.start).map_err(&out_of_range)?;
+    let destination_offset = u64::try_from(at * size_of::<Words>()).map_err(out_of_range)?;
+    if let Some(previous) = writes.last_mut()
+        && previous.source_offset.checked_add(previous.size.get()) == Some(source_offset)
+        && previous.destination_offset.checked_add(previous.size.get()) == Some(destination_offset)
+        && let Some(merged) = previous.size.checked_add(size.get())
+    {
+        previous.size = merged;
+        return Ok(());
+    }
     writes.push(SpaceWrite {
-        source_offset: u64::try_from(bytes.start).map_err(&out_of_range)?,
-        destination_offset: u64::try_from(at * size_of::<Words>()).map_err(out_of_range)?,
+        source_offset,
+        destination_offset,
         size,
     });
     Ok(())
