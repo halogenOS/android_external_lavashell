@@ -183,7 +183,7 @@ impl<Sampling> LeafOpPieces<Sampling> {
             .unwrap_or(&mut [])
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &[OpPiece<Sampling>]> {
+    pub(in crate::packing) fn iter(&self) -> impl Iterator<Item = &[OpPiece<Sampling>]> {
         let mut start = 0;
         self.ends.iter().map(move |&end| {
             let slice = &self.pieces[start..end];

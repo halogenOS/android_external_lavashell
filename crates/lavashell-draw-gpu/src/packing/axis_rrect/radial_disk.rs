@@ -2,7 +2,7 @@
 mod clearance;
 
 use super::geometry::AxisRrectGeometry;
-use super::split::{fragment_quad_count, trim_outside};
+use super::split::{fragment_quad_count, trim_outside, trim_outside_edges};
 use super::{AxisPieceSpec, AxisPlacementDependence, PromotedAxisShape};
 use crate::WorkingSpace;
 use crate::error::GpuDrawError;
@@ -265,8 +265,9 @@ pub(super) fn zero_edge_radial_disk(
     .then_some(disk)
 }
 
-fn push_merged_band(bands: &mut Vec<PixelRect>, tight: PixelRect) {
-    if let Some(previous) = bands.last_mut()
+fn push_merged_band(bands: &mut Vec<PixelRect>, quad_start: usize, tight: PixelRect) {
+    if bands.len() > quad_start
+        && let Some(previous) = bands.last_mut()
         && previous.max_y().total_cmp(&tight.min_y()).is_eq()
     {
         let merged = previous.union(tight);
@@ -285,33 +286,35 @@ fn subdivide_monotonic_band(
     band: PixelRect,
     min_saved_quads: f64,
     out: &mut Vec<PixelRect>,
+    quad_start: usize,
 ) -> Result<(), DrawError> {
     let mid_y = f64::midpoint(band.min_y(), band.max_y()).round();
     if mid_y > band.min_y() && mid_y < band.max_y() {
-        let top_raw = PixelRect::from_edges(band.min_x(), band.min_y(), band.max_x(), mid_y)?;
-        let bottom_raw = PixelRect::from_edges(band.min_x(), mid_y, band.max_x(), band.max_y())?;
-        let top = trim_outside(geometry, top_raw)?;
-        let bottom = trim_outside(geometry, bottom_raw)?;
+        let top = trim_outside_edges(geometry, [band.min_x(), band.min_y(), band.max_x(), mid_y])?;
+        let bottom =
+            trim_outside_edges(geometry, [band.min_x(), mid_y, band.max_x(), band.max_y()])?;
         let split_quads =
             top.map_or(0.0, fragment_quad_count) + bottom.map_or(0.0, fragment_quad_count);
         if fragment_quad_count(band) - split_quads >= min_saved_quads {
             if let Some(top) = top {
-                subdivide_monotonic_band(geometry, top, min_saved_quads, out)?;
+                subdivide_monotonic_band(geometry, top, min_saved_quads, out, quad_start)?;
             }
             if let Some(bottom) = bottom {
-                subdivide_monotonic_band(geometry, bottom, min_saved_quads, out)?;
+                subdivide_monotonic_band(geometry, bottom, min_saved_quads, out, quad_start)?;
             }
             return Ok(());
         }
     }
-    push_merged_band(out, band);
+    push_merged_band(out, quad_start, band);
     Ok(())
 }
 
-pub(super) fn cover_disk_with_rects(
+fn cover_disk_with_rects_into(
     disk: LocalRadialDisk,
     quads: &[PixelRect],
-) -> Result<Vec<PixelRect>, DrawError> {
+    out: &mut Vec<PixelRect>,
+) -> Result<(), DrawError> {
+    out.clear();
     let disk_quads = (PI * disk.radius * disk.radius) / FRAGMENT_QUAD_PIXELS;
     let min_saved_quads = (disk_quads * MIN_RELATIVE_QUAD_SAVING).max(MIN_ABSOLUTE_QUAD_SAVING);
     let equator = disk.center[1].round();
@@ -326,7 +329,6 @@ pub(super) fn cover_disk_with_rects(
         None => None,
     };
 
-    let mut covered = Vec::new();
     for &quad in quads {
         let quad = match clip_rect {
             Some(rect) => match quad.intersect(rect) {
@@ -338,24 +340,25 @@ pub(super) fn cover_disk_with_rects(
         let Some(trimmed) = trim_outside(&disk.geometry, quad)? else {
             continue;
         };
-        let mut bands = Vec::new();
+        let quad_start = out.len();
         if equator > trimmed.min_y() && equator < trimmed.max_y() {
-            let upper =
-                PixelRect::from_edges(trimmed.min_x(), trimmed.min_y(), trimmed.max_x(), equator)?;
-            let lower =
-                PixelRect::from_edges(trimmed.min_x(), equator, trimmed.max_x(), trimmed.max_y())?;
-            if let Some(upper) = trim_outside(&disk.geometry, upper)? {
-                subdivide_monotonic_band(&disk.geometry, upper, min_saved_quads, &mut bands)?;
+            if let Some(upper) = trim_outside_edges(
+                &disk.geometry,
+                [trimmed.min_x(), trimmed.min_y(), trimmed.max_x(), equator],
+            )? {
+                subdivide_monotonic_band(&disk.geometry, upper, min_saved_quads, out, quad_start)?;
             }
-            if let Some(lower) = trim_outside(&disk.geometry, lower)? {
-                subdivide_monotonic_band(&disk.geometry, lower, min_saved_quads, &mut bands)?;
+            if let Some(lower) = trim_outside_edges(
+                &disk.geometry,
+                [trimmed.min_x(), equator, trimmed.max_x(), trimmed.max_y()],
+            )? {
+                subdivide_monotonic_band(&disk.geometry, lower, min_saved_quads, out, quad_start)?;
             }
         } else {
-            subdivide_monotonic_band(&disk.geometry, trimmed, min_saved_quads, &mut bands)?;
+            subdivide_monotonic_band(&disk.geometry, trimmed, min_saved_quads, out, quad_start)?;
         }
-        covered.extend(bands);
     }
-    Ok(covered)
+    Ok(())
 }
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
@@ -373,30 +376,79 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         else {
             return Ok(RadialDiskPack::Ineligible);
         };
-        let cover = cover_disk_with_rects(disk, quads)?;
-        if cover.is_empty() {
-            return Ok(RadialDiskPack::Packed);
-        }
-        let clip = match quads_bounds_f32(cover.iter().copied())? {
-            Some(bounds) => clip.without_redundant_box_clip(bounds),
-            None => clip,
-        };
-        let shape_words = rect_shape_words_for(
-            shape.packed.at,
-            disk.effective_bounds(shape.record.bounds),
-            &cover,
+        let mut cover = std::mem::take(&mut self.data.radial_disk_cover_scratch);
+        let result = cover_disk_with_rects_into(disk, quads, &mut cover)
+            .map_err(GpuDrawError::from)
+            .and_then(|()| {
+                if cover.is_empty() {
+                    return Ok(RadialDiskPack::Packed);
+                }
+                let clip = match quads_bounds_f32(cover.iter().copied())? {
+                    Some(bounds) => clip.without_redundant_box_clip(bounds),
+                    None => clip,
+                };
+                let shape_words = rect_shape_words_for(
+                    shape.packed.at,
+                    disk.effective_bounds(shape.record.bounds),
+                    &cover,
+                )?;
+                self.pack_axis_quads(
+                    op,
+                    &cover,
+                    AxisPieceSpec {
+                        shape: shape_words,
+                        clip,
+                        shape_needs: PieceNeeds::default(),
+                        axis_placement: dependence,
+                    },
+                    out,
+                )?;
+                Ok(RadialDiskPack::Packed)
+            });
+        self.data.radial_disk_cover_scratch = cover;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_disk_with_rects_into_isolates_quad_band_merging_and_reuses_scratch()
+    -> Result<(), DrawError> {
+        let disk = LocalRadialDisk::from_center_radius(800.0, 800.0, 770.0, None);
+        let upper_quad = PixelRect::from_edges(600.0, 700.0, 1000.0, 800.0)?;
+        let lower_quad = PixelRect::from_edges(600.0, 800.0, 1000.0, 900.0)?;
+        let combined_quad = PixelRect::from_edges(600.0, 700.0, 1000.0, 900.0)?;
+        let full_quad = PixelRect::from_edges(0.0, 0.0, 1600.0, 1600.0)?;
+
+        let mut scratch = vec![PixelRect::from_edges(1.0, 2.0, 3.0, 4.0)?];
+        cover_disk_with_rects_into(disk, &[upper_quad, lower_quad], &mut scratch)?;
+        assert_eq!(scratch, [upper_quad, lower_quad]);
+
+        cover_disk_with_rects_into(disk, &[combined_quad], &mut scratch)?;
+        assert_eq!(scratch, [combined_quad]);
+
+        cover_disk_with_rects_into(disk, &[full_quad], &mut scratch)?;
+        assert!(scratch.len() >= 5);
+        let first_full = scratch.clone();
+        let cap = scratch.capacity();
+        let ptr = scratch.as_ptr();
+
+        cover_disk_with_rects_into(
+            disk,
+            &[PixelRect::from_edges(0.0, 0.0, 10.0, 10.0)?],
+            &mut scratch,
         )?;
-        self.pack_axis_quads(
-            op,
-            &cover,
-            AxisPieceSpec {
-                shape: shape_words,
-                clip,
-                shape_needs: PieceNeeds::default(),
-                axis_placement: dependence,
-            },
-            out,
-        )?;
-        Ok(RadialDiskPack::Packed)
+        assert_eq!(scratch, <[PixelRect; 0]>::default());
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(scratch.as_ptr(), ptr);
+
+        cover_disk_with_rects_into(disk, &[full_quad], &mut scratch)?;
+        assert_eq!(scratch, first_full);
+        assert_eq!(scratch.capacity(), cap);
+        assert_eq!(scratch.as_ptr(), ptr);
+        Ok(())
     }
 }

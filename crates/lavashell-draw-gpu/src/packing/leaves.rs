@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::WorkingSpace;
 use super::axis_rrect::AxisPlacementDependence;
+use super::geometry::ramp_piece_blend;
 use super::leaf_inputs::LeafInput;
 use super::outlines::{ClipRegion, PlacementClipShape};
 use super::path_mask::PathMaskClipSupport;
 use super::range::{HEADER_RECORDS, LeafHeader, PackedLeafRange};
+use super::runs::PieceBlend;
 use super::{Packing, RangeId};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::instance_space::{InstanceSpace, LeafKey};
 use lavashell_draw::{
-    ExecutionPlan, LoweringIdentity, PixelRect, Placement, PlannedLeaf, PrimitiveOp, PrimitiveShape,
+    BlendMode, ExecutionPlan, LoweringIdentity, PixelRect, Placement, PlannedLeaf, PrimitiveOp,
+    PrimitiveShape,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -26,7 +29,7 @@ pub(super) use pieces::{
     leaf_clip_interior,
 };
 use prefix_reuse::{HeldLeaf, OpPackEnd, PackedLeafOps};
-use stored::{CachedLeafRunPiece, PlanLeafView, StoredLeafOps, build_cached_run_pieces};
+use stored::{PlanLeafView, StoredLeafOps};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementCompatibility {
@@ -42,6 +45,20 @@ pub(super) struct PlacedLeaf<Sampling> {
     reused_in_place: bool,
 }
 
+pub(super) enum LeafPieceOverwrites {
+    None,
+    PerPiece(Box<[bool]>),
+}
+
+impl LeafPieceOverwrites {
+    pub(super) fn is_overwrite(&self, index: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::PerPiece(flags) => flags[index],
+        }
+    }
+}
+
 pub(crate) struct PackedLeaf<Sampling> {
     working_space: WorkingSpace,
     lowering: Option<LoweringIdentity>,
@@ -55,7 +72,7 @@ pub(crate) struct PackedLeaf<Sampling> {
     path_mask_support: Box<[PathMaskClipSupport]>,
     inputs: Box<[LeafInput<Sampling>]>,
     pub(super) pieces: LeafOpPieces<Sampling>,
-    pub(super) cached_run_pieces: Box<[CachedLeafRunPiece<Sampling>]>,
+    pub(super) overwrite_if_src_or_src_over: LeafPieceOverwrites,
     op_ends: Box<[OpPackEnd]>,
     range: PackedLeafRange,
 }
@@ -78,10 +95,21 @@ impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
         let mut placement_check_bounds: Option<PixelRect> = None;
         let mut local_drawn_bounds: Option<PixelRect> = None;
         let mut all_drawn_non_empty = true;
+        let mut overwrites = Vec::new();
+        let mut piece_index = 0_usize;
         for (op_index, (op, op_pieces)) in
             parts.ops.ops().iter().zip(parts.pieces.iter()).enumerate()
         {
             for piece in op_pieces {
+                if ramp_piece_blend(op, BlendMode::SrcOver, piece, piece.needs.shader_features())
+                    == PieceBlend::Overwrite
+                {
+                    if overwrites.is_empty() {
+                        overwrites.resize(parts.pieces.total_pieces(), false);
+                    }
+                    overwrites[piece_index] = true;
+                }
+                piece_index += 1;
                 match piece.axis_placement {
                     AxisPlacementDependence::None => {}
                     AxisPlacementDependence::RequiresBoxPlacementClip(region) => {
@@ -127,7 +155,11 @@ impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
             }
             _ => None,
         };
-        let cached_run_pieces = build_cached_run_pieces(parts.ops.ops(), &parts.pieces);
+        let overwrite_if_src_or_src_over = if overwrites.is_empty() {
+            LeafPieceOverwrites::None
+        } else {
+            LeafPieceOverwrites::PerPiece(overwrites.into_boxed_slice())
+        };
         Self {
             working_space: parts.working_space,
             lowering: parts.lowering,
@@ -141,7 +173,7 @@ impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
             path_mask_support: parts.path_mask_support,
             inputs: parts.inputs,
             pieces: parts.pieces,
-            cached_run_pieces,
+            overwrite_if_src_or_src_over,
             op_ends: parts.op_ends,
             range: parts.range,
         }

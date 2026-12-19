@@ -9,7 +9,7 @@ use drawn_pixels::{CellSide, PassPixelBoxes, PixelBox, RunQueryBounds, finest_ce
 use lavashell_draw::{BlendMode, PixelExtent, PixelRange, PixelRect};
 use lavashell_draw_shaders::{BlendRoute, DualSource, Partition};
 use open_runs::{OpenRun, OpenRunPool, PlannedRun};
-pub(super) use piece::{PieceBlend, PieceSource, RunPiece};
+pub(super) use piece::{PieceBlend, PieceSource, PlacedDrawn, RunPiece};
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -23,6 +23,27 @@ mod workload;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BatchId(usize);
+
+#[derive(Debug, Default)]
+pub(super) struct QueuedPixelBoxes(PassPixelBoxes);
+
+impl QueuedPixelBoxes {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn push_placed(
+        &mut self,
+        drawn: PlacedDrawn<'_>,
+        extent: PixelExtent,
+    ) -> (Option<PixelRect>, usize) {
+        let index = self.0.item_count();
+        let bounds =
+            self.0
+                .push_placed_drawn(drawn.quads, drawn.placement, drawn.encloses_box, extent);
+        (bounds, index)
+    }
+}
 
 #[derive(Debug)]
 struct PassBatch {
@@ -41,6 +62,7 @@ enum PassItem<Sampling> {
 
 #[derive(Debug)]
 pub(super) struct PassPieces<Sampling> {
+    extent: PixelExtent,
     batches: Vec<PassBatch>,
     items: Vec<PassItem<Sampling>>,
     drawn_boxes: PassPixelBoxes,
@@ -73,9 +95,10 @@ struct RunPlanner<'pass, Sampling> {
     open_index: &'pass mut OpenRunIndex<Sampling>,
 }
 
-impl<Sampling> Default for PassPieces<Sampling> {
-    fn default() -> Self {
+impl<Sampling> PassPieces<Sampling> {
+    pub(super) fn new(extent: PixelExtent) -> Self {
         Self {
+            extent,
             batches: Vec::new(),
             items: Vec::new(),
             drawn_boxes: PassPixelBoxes::default(),
@@ -88,6 +111,11 @@ impl<Sampling> Default for PassPieces<Sampling> {
 }
 
 impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
+    pub(super) fn reset(&mut self, extent: PixelExtent) {
+        self.clear();
+        self.extent = extent;
+    }
+
     pub(super) fn clear(&mut self) {
         self.batches.clear();
         self.items.clear();
@@ -106,26 +134,50 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
         BatchId(self.batches.len() - 1)
     }
 
-    pub(super) fn add(&mut self, batch: BatchId, piece: RunPiece<Sampling>) {
+    pub(super) fn add_placed(
+        &mut self,
+        batch: BatchId,
+        mut piece: RunPiece<Sampling>,
+        drawn: PlacedDrawn<'_>,
+    ) {
         if !piece.instances.is_empty() {
+            piece.drawn_bounds = self.drawn_boxes.push_placed_drawn(
+                drawn.quads,
+                drawn.placement,
+                drawn.encloses_box,
+                self.extent,
+            );
+            self.items.push(PassItem::Piece { batch, piece });
+        }
+    }
+
+    pub(super) fn add_from_queued(
+        &mut self,
+        batch: BatchId,
+        piece: RunPiece<Sampling>,
+        boxes: &QueuedPixelBoxes,
+        index: usize,
+    ) {
+        if !piece.instances.is_empty() {
+            self.drawn_boxes.push_boxes(boxes.0.item(index));
             self.items.push(PassItem::Piece { batch, piece });
         }
     }
 
     pub(super) fn add_closed(&mut self, run: GeometryRun<Sampling>) {
+        self.drawn_boxes.push_empty();
         self.items.push(PassItem::Closed(Box::new(run)));
     }
 
     pub(super) fn plan_runs_into(
         &mut self,
-        extent: PixelExtent,
         scissor: &PixelRange,
         dual_source: DualSource,
         routing: &mut PieceRouting<'_>,
         order: impl FnMut(&[(RangeId, Range<u32>)]) -> Result<Range<u32>, GpuDrawError>,
         runs: &mut Vec<GeometryRun<Sampling>>,
     ) -> Result<(), GpuDrawError> {
-        let result = self.plan_runs_inner(extent, scissor, dual_source, routing, order, runs);
+        let result = self.plan_runs_inner(scissor, dual_source, routing, order, runs);
         if result.is_err() {
             self.clear();
         }
@@ -134,7 +186,6 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
 
     fn plan_runs_inner(
         &mut self,
-        extent: PixelExtent,
         scissor: &PixelRange,
         dual_source: DualSource,
         routing: &mut PieceRouting<'_>,
@@ -142,6 +193,7 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
         runs: &mut Vec<GeometryRun<Sampling>>,
     ) -> Result<(), GpuDrawError> {
         let Self {
+            extent,
             batches,
             items,
             drawn_boxes,
@@ -150,14 +202,7 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
             open_runs,
             open_index,
         } = self;
-        drawn_boxes.clear();
-        drawn_boxes.reserve_items(items.len());
-        for item in items.iter() {
-            match item {
-                PassItem::Piece { piece, .. } => drawn_boxes.push_drawn(&piece.drawn, extent),
-                PassItem::Closed(_) => drawn_boxes.push_empty(),
-            }
-        }
+        let extent = *extent;
         let mut planner = RunPlanner {
             extent,
             partition: routing.partition,
@@ -199,6 +244,7 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
             }
         }
         batches.clear();
+        drawn_boxes.clear();
         Ok(())
     }
 }
@@ -258,8 +304,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         };
         if let Some(PlannedRun::Open(run)) = self.runs.get_mut(at) {
             run.pieces.push((piece.range, piece.instances));
-            run.drawn =
-                (run.drawn.into_iter().chain(piece.drawn.bounds())).reduce(PixelRect::union);
+            run.drawn = (run.drawn.into_iter().chain(piece.drawn_bounds)).reduce(PixelRect::union);
             if let Some(workload_piece) = workload_piece {
                 run.workload_pieces.push(workload_piece);
             }
@@ -400,7 +445,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         let indexable = (!key.route.reads_destination()).then(|| key.clone());
         let at = self.push_open(RunState::Exact(key), batch);
         if let Some(key) = indexable {
-            RunCandidates::record_in(&mut self.open_index.runs_by_key, key, at);
+            self.open_index.record_exact(key, at);
         }
         at
     }
@@ -412,7 +457,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         batch: BatchId,
     ) -> usize {
         let at = self.push_open(RunState::AxisShape { route, shape }, batch);
-        self.open_index.axis_shape_runs.record(route, at);
+        self.open_index.record_axis_shape(route, at);
         at
     }
 

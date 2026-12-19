@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{brushed_piece, page};
 use crate::packing::runs::tests::{
-    PassPieces, PieceRouting, RunTestFailure, pass_extent, pieces, planned_by,
+    PieceRouting, RunTestFailure, add_piece, default_pass, pieces, planned_by,
 };
 use crate::steps::{ImageTexture, Shading};
 use crate::workload::{DrawnShading, WorkloadTracker};
@@ -27,14 +27,20 @@ fn partition_without_axis_rounded_refuses_to_promote_partial_rects_into_full()
     assert_eq!(partition.group_of(partial), MenuGroup::PartialRects.group());
     assert_eq!(partition.group_of(axis), MenuGroup::Full.group());
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(0, None, None, partial, [0, 0, 40, 40])?,
     );
-    pass.add(batch, brushed_piece(1, None, None, axis, [50, 0, 90, 40])?);
-    pass.add(
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(1, None, None, axis, [50, 0, 90, 40])?,
+    );
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(2, None, None, partial, [100, 0, 120, 40])?,
     );
@@ -44,7 +50,7 @@ fn partition_without_axis_rounded_refuses_to_promote_partial_rects_into_full()
         partition: &partition,
         workload: Some(&mut workload),
     };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    let planned = planned_by(&mut pass, &mut routing)?;
     assert_eq!(planned.drawn()?, pieces(&[&[0, 2], &[1]]));
     let shadings: Vec<_> = planned.draw_runs().map(|run| run.shading).collect();
     assert_eq!(
@@ -85,14 +91,20 @@ fn partial_rects_run_refuses_promotion_when_combined_needs_map_to_full()
     assert_eq!(partition.group_of(axis), MenuGroup::AxisRounded.group());
     assert_eq!(partition.group_of(combined), MenuGroup::Full.group());
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(0, None, None, partial, [0, 0, 40, 40])?,
     );
-    pass.add(batch, brushed_piece(1, None, None, axis, [50, 0, 90, 40])?);
-    pass.add(
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(1, None, None, axis, [50, 0, 90, 40])?,
+    );
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(2, None, None, partial, [100, 0, 120, 40])?,
     );
@@ -102,7 +114,7 @@ fn partial_rects_run_refuses_promotion_when_combined_needs_map_to_full()
         partition: &partition,
         workload: Some(&mut workload),
     };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    let planned = planned_by(&mut pass, &mut routing)?;
     assert_eq!(planned.drawn()?, pieces(&[&[0, 2], &[1]]));
     let shadings: Vec<_> = planned.draw_runs().map(|run| run.shading).collect();
     assert_eq!(
@@ -141,10 +153,11 @@ fn workload_records_finalized_coalesced_shape_and_omits_only_eliminated_shape_ax
         (Some(r8), None, axis, [70, 0, 80, 10]),
     ];
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
     for (index, (mask, image, needs, bounds)) in specs.into_iter().enumerate() {
-        pass.add(
+        add_piece(
+            &mut pass,
             batch,
             brushed_piece(u32::try_from(index)?, mask, image, needs, bounds)?,
         );
@@ -156,7 +169,7 @@ fn workload_records_finalized_coalesced_shape_and_omits_only_eliminated_shape_ax
         partition: &partition,
         workload: Some(&mut workload),
     };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    let planned = planned_by(&mut pass, &mut routing)?;
     assert_eq!(
         planned.drawn()?,
         pieces(&[&[0, 1], &[2], &[3], &[4], &[5], &[6]])
@@ -200,15 +213,28 @@ fn workload_under_specialized_keeps_plain_rects_separate_from_axis_rounded()
     let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]).closed();
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]).closed();
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 20, 10])?);
-    pass.add(batch, brushed_piece(1, None, None, axis, [20, 0, 30, 10])?);
-    pass.add(
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(0, None, None, plain, [0, 0, 20, 10])?,
+    );
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(1, None, None, axis, [20, 0, 30, 10])?,
+    );
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(2, None, None, partial, [30, 0, 50, 10])?,
     );
-    pass.add(batch, brushed_piece(3, None, None, plain, [50, 0, 60, 10])?);
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(3, None, None, plain, [50, 0, 60, 10])?,
+    );
 
     let partition = Partition::specialized();
     let mut workload = WorkloadTracker::default();
@@ -216,7 +242,7 @@ fn workload_under_specialized_keeps_plain_rects_separate_from_axis_rounded()
         partition: &partition,
         workload: Some(&mut workload),
     };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    let planned = planned_by(&mut pass, &mut routing)?;
     assert_eq!(planned.drawn()?, pieces(&[&[0, 3], &[1, 2]]));
     let shadings: Vec<_> = planned.draw_runs().map(|run| run.shading).collect();
     assert_eq!(
@@ -267,17 +293,25 @@ fn partition_without_rects_coalesces_axis_shapes_without_promoting_plain_workloa
     assert_eq!(partition.group_of(plain), MenuGroup::AxisRounded.group());
     assert_eq!(partition.group_of(axis), MenuGroup::AxisRounded.group());
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 20, 10])?);
-    pass.add(batch, brushed_piece(1, None, None, axis, [20, 0, 30, 10])?);
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(0, None, None, plain, [0, 0, 20, 10])?,
+    );
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(1, None, None, axis, [20, 0, 30, 10])?,
+    );
 
     let mut workload = WorkloadTracker::default();
     let mut routing = PieceRouting {
         partition: &partition,
         workload: Some(&mut workload),
     };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    let planned = planned_by(&mut pass, &mut routing)?;
     assert_eq!(planned.drawn()?, pieces(&[&[0, 1]]));
     assert_eq!(workload.adjacent().collect::<Vec<_>>(), []);
     assert_eq!(

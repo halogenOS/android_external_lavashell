@@ -14,7 +14,7 @@ use super::layers::BackdropFold;
 use super::leaves::{LeafClipInterior, LeafPiecesCursor, OpPieceSink, OpPieces};
 use super::needs::PieceNeeds;
 use super::outlines::{ClipRegion, PackedClip};
-use super::runs::{PieceSource, RunPiece};
+use super::runs::{PieceSource, PlacedDrawn, RunPiece};
 use super::{Packing, RangeId, instance_count, premultiplied_in};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
@@ -176,35 +176,53 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             .flatten()
             .and_then(|shape| shape.outer_geometry(shapes));
         for (range, piece) in op_pieces.iter() {
-            let (drawn, placement_needs) = match fast_interior {
-                Some((fast_placement, true)) => (
-                    piece.drawn.translated_by(fast_placement),
-                    PieceNeeds::default(),
-                ),
-                Some((fast_placement, false)) => {
-                    (piece.drawn.placed_by(fast_placement), PieceNeeds::default())
-                }
-                None => {
-                    let drawn = piece.drawn.placed_by(placement);
-                    let placement_needs =
-                        self.piece_placement_needs_at(placement, piece, &drawn, local_shape)?;
-                    (drawn, placement_needs)
-                }
-            };
-            let needs = piece.needs.and(placement_needs).shader_features();
-            sink.add_piece(
-                RunPiece {
-                    coverage: piece.coverage,
-                    blend: ramp_piece_blend(op, blend, piece, needs),
-                    source: piece_source(op.paint(), piece.mask, piece.image.clone()),
+            let mut add = |placement_needs, drawn: PlacedDrawn<'_>| {
+                let needs = piece.needs.and(placement_needs).shader_features();
+                sink.add_piece(
+                    RunPiece {
+                        coverage: piece.coverage,
+                        blend: ramp_piece_blend(op, blend, piece, needs),
+                        source: piece_source(op.paint(), piece.mask, piece.image.clone()),
+                        drawn_bounds: None,
+                        range,
+                        instances: piece.instances.clone(),
+                        needs,
+                    },
                     drawn,
-                    range,
-                    instances: piece.instances.clone(),
-                    needs,
-                },
-                self.extent,
-                written,
-            );
+                    written,
+                );
+            };
+            match fast_interior {
+                Some((fast_placement, encloses_box)) => add(
+                    PieceNeeds::default(),
+                    PlacedDrawn {
+                        quads: &piece.drawn,
+                        placement: fast_placement,
+                        encloses_box,
+                    },
+                ),
+                None if placement.clip().is_none() => add(
+                    PieceNeeds::default(),
+                    PlacedDrawn {
+                        quads: &piece.drawn,
+                        placement,
+                        encloses_box: true,
+                    },
+                ),
+                None => {
+                    let placed = piece.drawn.placed_by(placement);
+                    let placement_needs =
+                        self.piece_placement_needs_at(placement, piece, &placed, local_shape)?;
+                    add(
+                        placement_needs,
+                        PlacedDrawn {
+                            quads: &placed,
+                            placement: Placement::ROOT,
+                            encloses_box: true,
+                        },
+                    );
+                }
+            }
         }
         Ok(())
     }

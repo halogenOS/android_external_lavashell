@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::super::runs::{BatchId, PassPieces, RunPiece};
+use super::super::runs::{BatchId, PassPieces, PlacedDrawn, QueuedPixelBoxes, RunPiece};
 use super::super::{Packing, order_pieces};
 use crate::draw_clusters::DrawClusters;
 use crate::error::GpuDrawError;
@@ -24,19 +24,30 @@ struct QueuedBatch {
 struct ClusteredPiece<Sampling> {
     batch: QueuedBatchId,
     piece: RunPiece<Sampling>,
+    boxes_index: usize,
+}
+
+#[derive(Clone, Copy)]
+struct QueuedPass<'a> {
+    batches: &'a [QueuedBatch],
+    drawn_boxes: &'a QueuedPixelBoxes,
 }
 
 pub(in crate::packing) struct ClusteredPassPieces<Sampling> {
+    extent: PixelExtent,
     batches: Vec<QueuedBatch>,
+    drawn_boxes: QueuedPixelBoxes,
     clusters: DrawClusters<ClusteredPiece<Sampling>>,
     unplaced: Vec<ClusteredPiece<Sampling>>,
     runs: Vec<GeometryRun<Sampling>>,
 }
 
-impl<Sampling> Default for ClusteredPassPieces<Sampling> {
-    fn default() -> Self {
+impl<Sampling> ClusteredPassPieces<Sampling> {
+    fn new(extent: PixelExtent) -> Self {
         Self {
+            extent,
             batches: Vec::new(),
+            drawn_boxes: QueuedPixelBoxes::default(),
             clusters: DrawClusters::new(),
             unplaced: Vec::new(),
             runs: Vec::new(),
@@ -64,22 +75,31 @@ enum BatchSinkKind<'collector, Sampling> {
 
 pub(super) struct BatchSink<'collector, Sampling>(BatchSinkKind<'collector, Sampling>);
 
-fn take_pass_pieces<Sampling>(packing: &mut Packing<'_, Sampling>) -> Box<PassPieces<Sampling>> {
-    packing
-        .data
-        .pass_pieces
-        .take()
-        .unwrap_or_else(|| Box::new(PassPieces::default()))
+fn take_pass_pieces<Sampling: ExternalSamplingKey>(
+    packing: &mut Packing<'_, Sampling>,
+    extent: PixelExtent,
+) -> Box<PassPieces<Sampling>> {
+    match packing.data.pass_pieces.take() {
+        Some(mut pieces) => {
+            pieces.reset(extent);
+            pieces
+        }
+        None => Box::new(PassPieces::new(extent)),
+    }
 }
 
-fn take_clustered_pass_pieces<Sampling>(
+fn take_clustered_pass_pieces<Sampling: ExternalSamplingKey>(
     packing: &mut Packing<'_, Sampling>,
+    extent: PixelExtent,
+    backdrop_regions: Vec<PixelRange>,
 ) -> ClusteredPassPieces<Sampling> {
-    packing
+    let mut clustered = packing
         .data
         .clustered_pass_pieces
         .take()
-        .unwrap_or_default()
+        .unwrap_or_else(|| ClusteredPassPieces::new(extent));
+    clustered.reset(extent, backdrop_regions);
+    clustered
 }
 
 fn plan_pieces<Sampling: ExternalSamplingKey>(
@@ -99,7 +119,6 @@ fn plan_pieces_into<Sampling: ExternalSamplingKey>(
     runs: &mut Vec<GeometryRun<Sampling>>,
 ) -> Result<(), GpuDrawError> {
     pieces.plan_runs_into(
-        packing.extent,
         written,
         packing.dual_source,
         &mut packing.routing,
@@ -113,13 +132,12 @@ impl<Sampling: ExternalSamplingKey> PassPieceCollector<Sampling> {
         packing: &mut Packing<'_, Sampling>,
         backdrop_regions: Option<Vec<PixelRange>>,
     ) -> Self {
+        let extent = packing.extent;
         Self(match backdrop_regions {
             Some(regions) => {
-                let mut clustered = take_clustered_pass_pieces(packing);
-                clustered.reset(regions);
-                CollectorKind::Clustered(clustered)
+                CollectorKind::Clustered(take_clustered_pass_pieces(packing, extent, regions))
             }
-            None => CollectorKind::Single(take_pass_pieces(packing)),
+            None => CollectorKind::Single(take_pass_pieces(packing, extent)),
         })
     }
 
@@ -164,12 +182,16 @@ impl<Sampling: ExternalSamplingKey> BatchSink<'_, Sampling> {
     pub(super) fn add_piece(
         &mut self,
         piece: RunPiece<Sampling>,
-        extent: PixelExtent,
+        drawn: PlacedDrawn<'_>,
         written: &PixelRange,
     ) {
         match &mut self.0 {
-            BatchSinkKind::Single { pieces, batch } => pieces.add(*batch, piece),
-            BatchSinkKind::Clustered { pass, batch } => pass.add(*batch, piece, extent, written),
+            BatchSinkKind::Single { pieces, batch } => {
+                pieces.add_placed(*batch, piece, drawn);
+            }
+            BatchSinkKind::Clustered { pass, batch } => {
+                pass.add(*batch, piece, drawn, written);
+            }
         }
     }
 
@@ -192,13 +214,15 @@ impl<Sampling: ExternalSamplingKey> BatchSink<'_, Sampling> {
 impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
     fn clear(&mut self) {
         self.batches.clear();
+        self.drawn_boxes.clear();
         self.clusters.clear();
         self.unplaced.clear();
         self.runs.clear();
     }
 
-    fn reset(&mut self, backdrop_regions: Vec<PixelRange>) {
+    fn reset(&mut self, extent: PixelExtent, backdrop_regions: Vec<PixelRange>) {
         self.clear();
+        self.extent = extent;
         for region in backdrop_regions {
             self.clusters.seed_backdrop(region);
         }
@@ -212,16 +236,23 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
     fn add(
         &mut self,
         batch: QueuedBatchId,
-        piece: RunPiece<Sampling>,
-        extent: PixelExtent,
+        mut piece: RunPiece<Sampling>,
+        drawn: PlacedDrawn<'_>,
         written: &PixelRange,
     ) {
-        let visible = piece
-            .drawn
-            .bounds()
-            .and_then(|drawn| drawn.pixel_range(extent))
+        if piece.instances.is_empty() {
+            return;
+        }
+        let (drawn_bounds, boxes_index) = self.drawn_boxes.push_placed(drawn, self.extent);
+        piece.drawn_bounds = drawn_bounds;
+        let visible = drawn_bounds
+            .and_then(|bounds| bounds.pixel_range(self.extent))
             .and_then(|range| non_empty_overlap(&range, written));
-        let item = ClusteredPiece { batch, piece };
+        let item = ClusteredPiece {
+            batch,
+            piece,
+            boxes_index,
+        };
         match visible {
             Some(range) => self.clusters.push_following(item, range),
             None => self.unplaced.push(item),
@@ -240,7 +271,7 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
     }
 
     fn plan_group(
-        batches: &[QueuedBatch],
+        queued: QueuedPass<'_>,
         pieces: &mut PassPieces<Sampling>,
         items: impl IntoIterator<Item = ClusteredPiece<Sampling>>,
         packing: &mut Packing<'_, Sampling>,
@@ -254,12 +285,12 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
             {
                 batch_id
             } else {
-                let batch = &batches[item.batch.0];
+                let batch = &queued.batches[item.batch.0];
                 let batch_id = pieces.start_batch(batch.mode, batch.reads.clone());
                 current_batch = Some((item.batch, batch_id));
                 batch_id
             };
-            pieces.add(batch_id, item.piece);
+            pieces.add_from_queued(batch_id, item.piece, queued.drawn_boxes, item.boxes_index);
         }
         plan_pieces_into(pieces, packing, scissor, runs)
     }
@@ -269,9 +300,12 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
         packing: &mut Packing<'_, Sampling>,
         written: &PixelRange,
     ) -> Result<(), GpuDrawError> {
-        let mut pieces = take_pass_pieces(packing);
+        let mut pieces = take_pass_pieces(packing, self.extent);
         let result = self.flush_into(&mut pieces, packing, written);
         packing.data.pass_pieces = Some(pieces);
+        if result.is_err() {
+            self.clear();
+        }
         result
     }
 
@@ -281,14 +315,17 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
         packing: &mut Packing<'_, Sampling>,
         written: &PixelRange,
     ) -> Result<(), GpuDrawError> {
-        let batches = &self.batches;
+        let queued = QueuedPass {
+            batches: &self.batches,
+            drawn_boxes: &self.drawn_boxes,
+        };
         let runs = &mut self.runs;
         self.clusters.try_drain_items(|items| {
             if items.is_empty() {
                 return Ok(());
             }
             Self::plan_group(
-                batches,
+                queued,
                 pieces,
                 items.drain(..).map(|entry| entry.1),
                 packing,
@@ -298,8 +335,12 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
         })?;
         if !self.unplaced.is_empty() {
             if packing.routing.workload.is_some() {
+                let queued = QueuedPass {
+                    batches: &self.batches,
+                    drawn_boxes: &self.drawn_boxes,
+                };
                 Self::plan_group(
-                    &self.batches,
+                    queued,
                     pieces,
                     self.unplaced.drain(..),
                     packing,
@@ -310,6 +351,7 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
                 self.unplaced.clear();
             }
         }
+        self.drawn_boxes.clear();
         Ok(())
     }
 
@@ -318,10 +360,7 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
         packing: &mut Packing<'_, Sampling>,
         written: &PixelRange,
     ) -> Result<Vec<GeometryRun<Sampling>>, GpuDrawError> {
-        if let Err(error) = self.flush(packing, written) {
-            self.clear();
-            return Err(error);
-        }
+        self.flush(packing, written)?;
         self.batches.clear();
         Ok(std::mem::take(&mut self.runs))
     }

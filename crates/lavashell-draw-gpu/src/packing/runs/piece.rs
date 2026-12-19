@@ -4,11 +4,18 @@ use super::super::drawn_quads::DrawnQuads;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{ImageTexture, Shading};
-use lavashell_draw::ProgramId;
+use lavashell_draw::{PixelRect, Placement, ProgramId};
 use lavashell_draw_shaders::{
     Brushing, Coverage, ExternalBrushing, ProgramBrushing, ShaderFeatures, ShaderGroup,
 };
 use std::ops::Range;
+
+#[derive(Clone, Copy)]
+pub(in crate::packing) struct PlacedDrawn<'a> {
+    pub(in crate::packing) quads: &'a DrawnQuads,
+    pub(in crate::packing) placement: Placement,
+    pub(in crate::packing) encloses_box: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::packing) enum PieceBlend {
@@ -22,7 +29,7 @@ pub(in crate::packing) struct RunPiece<Sampling> {
     pub(in crate::packing) coverage: Coverage,
     pub(in crate::packing) blend: PieceBlend,
     pub(in crate::packing) source: PieceSource<Sampling>,
-    pub(in crate::packing) drawn: DrawnQuads,
+    pub(in crate::packing) drawn_bounds: Option<PixelRect>,
     pub(in crate::packing) range: RangeId,
     pub(in crate::packing) instances: Range<u32>,
     pub(in crate::packing) needs: ShaderFeatures,

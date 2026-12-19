@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::PlacedOp;
 use super::clustered::BatchSink;
+use super::{PlacedOp, piece_source};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::leaves::{
     LeafClipInterior, LeafPiecesCursor, OpPieceSink, OpPieces, leaf_clip_interior,
 };
-use crate::packing::runs::{PieceBlend, RunPiece};
+use crate::packing::runs::{PieceBlend, PlacedDrawn, RunPiece};
 use crate::packing::{Packing, RangeId};
 use crate::steps::PassStart;
 use lavashell_draw::{
@@ -216,31 +216,38 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             } = clip_interior
             && fast_placement == segment.placement
         {
-            let src_or_src_over = matches!(blend, BlendMode::SrcOver | BlendMode::Src);
-            for piece in &packed.cached_run_pieces {
-                let drawn = if encloses_box {
-                    piece.drawn.translated_by(segment.placement)
-                } else {
-                    piece.drawn.placed_by(segment.placement)
-                };
-                let piece_blend = if src_or_src_over && piece.overwrite_if_src_or_src_over {
-                    PieceBlend::Overwrite
-                } else {
-                    PieceBlend::Batch
-                };
-                ctx.sink.add_piece(
-                    RunPiece {
-                        coverage: piece.coverage,
-                        blend: piece_blend,
-                        source: piece.source.clone(),
-                        drawn,
-                        range,
-                        instances: piece.instances.clone(),
-                        needs: piece.needs,
-                    },
-                    self.extent,
-                    ctx.written,
-                );
+            let check_overwrite = matches!(blend, BlendMode::SrcOver | BlendMode::Src);
+            let mut piece_index = 0_usize;
+            for (op, op_pieces) in segment.leaf.ops().iter().zip(packed.pieces.iter()) {
+                for piece in op_pieces {
+                    let piece_blend = if check_overwrite
+                        && packed
+                            .overwrite_if_src_or_src_over
+                            .is_overwrite(piece_index)
+                    {
+                        PieceBlend::Overwrite
+                    } else {
+                        PieceBlend::Batch
+                    };
+                    piece_index += 1;
+                    ctx.sink.add_piece(
+                        RunPiece {
+                            coverage: piece.coverage,
+                            blend: piece_blend,
+                            source: piece_source(op.paint(), piece.mask, piece.image.clone()),
+                            drawn_bounds: None,
+                            range,
+                            instances: piece.instances.clone(),
+                            needs: piece.needs.shader_features(),
+                        },
+                        PlacedDrawn {
+                            quads: &piece.drawn,
+                            placement: segment.placement,
+                            encloses_box,
+                        },
+                        ctx.written,
+                    );
+                }
             }
             return Ok(());
         }

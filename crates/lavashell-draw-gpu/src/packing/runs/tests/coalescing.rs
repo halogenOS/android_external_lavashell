@@ -37,16 +37,19 @@ fn brushed_piece(
     image: Option<ImageTexture<StandInSampling>>,
     needs: ShaderFeatures,
     [left, top, right, bottom]: [u32; 4],
-) -> Result<RunPiece<StandInSampling>, DrawError> {
+) -> Result<TestPiece, DrawError> {
     let [left, top, right, bottom] = [left, top, right, bottom].map(f64::from);
-    Ok(RunPiece {
-        coverage: Coverage::Shared,
-        blend: PieceBlend::Batch,
-        source: PieceSource::Brushed { mask, image },
+    Ok(TestPiece {
+        piece: RunPiece {
+            coverage: Coverage::Shared,
+            blend: PieceBlend::Batch,
+            source: PieceSource::Brushed { mask, image },
+            drawn_bounds: None,
+            range: RangeId::Frame,
+            instances: id..id + 1,
+            needs,
+        },
         drawn: DrawnQuads::One(PixelRect::from_edges(left, top, right, bottom)?),
-        range: RangeId::Frame,
-        instances: id..id + 1,
-        needs,
     })
 }
 
@@ -58,7 +61,7 @@ fn planned_specialized(
         partition: &partition,
         workload: None,
     };
-    planned_by(pass, pass_extent()?, &mut routing)
+    planned_by(pass, &mut routing)
 }
 
 #[test]
@@ -67,14 +70,20 @@ fn solid_shape_partial_rects_and_axis_rounded_coalesce_in_either_order()
     let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
 
-    let mut partial_first = PassPieces::default();
+    let mut partial_first = default_pass()?;
     let batch = partial_first.start_batch(BlendMode::SrcOver, None);
-    partial_first.add(
+    add_piece(
+        &mut partial_first,
         batch,
         brushed_piece(0, None, None, partial, [0, 0, 100, 80])?,
     );
-    partial_first.add(batch, brushed_piece(1, None, None, axis, [0, 0, 100, 80])?);
-    partial_first.add(
+    add_piece(
+        &mut partial_first,
+        batch,
+        brushed_piece(1, None, None, axis, [0, 0, 100, 80])?,
+    );
+    add_piece(
+        &mut partial_first,
         batch,
         brushed_piece(2, None, None, partial, [10, 10, 90, 70])?,
     );
@@ -90,10 +99,15 @@ fn solid_shape_partial_rects_and_axis_rounded_coalesce_in_either_order()
     assert_eq!(runs[0].mask, None);
     assert_eq!(runs[0].image, None);
 
-    let mut axis_first = PassPieces::default();
+    let mut axis_first = default_pass()?;
     let batch = axis_first.start_batch(BlendMode::SrcOver, None);
-    axis_first.add(batch, brushed_piece(0, None, None, axis, [0, 0, 100, 80])?);
-    axis_first.add(
+    add_piece(
+        &mut axis_first,
+        batch,
+        brushed_piece(0, None, None, axis, [0, 0, 100, 80])?,
+    );
+    add_piece(
+        &mut axis_first,
         batch,
         brushed_piece(1, None, None, partial, [10, 10, 90, 70])?,
     );
@@ -114,18 +128,25 @@ fn full_cover_shape_rects_stay_in_rects_and_never_promote_into_axis_rounded()
     let plain = ShaderFeatures::default();
     let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 100, 80])?);
-    pass.add(
+    add_piece(
+        &mut pass,
+        batch,
+        brushed_piece(0, None, None, plain, [0, 0, 100, 80])?,
+    );
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(1, None, None, axis, [110, 0, 190, 80])?,
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(2, None, None, partial, [110, 0, 190, 80])?,
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(3, None, None, plain, [200, 0, 300, 80])?,
     );
@@ -160,12 +181,13 @@ fn ramp_glyph_and_glyph_ramp_stay_separate_from_shape_and_between_partial_rects_
         (Some(r8), Some(ramp), axis),
     ];
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
     for (index, (mask, image, needs)) in specs.into_iter().enumerate() {
         let id = u32::try_from(index)?;
         let left = id * 30;
-        pass.add(
+        add_piece(
+            &mut pass,
             batch,
             brushed_piece(id, mask, image, needs, [left, 0, left + 20, 20])?,
         );
@@ -199,12 +221,13 @@ fn different_mask_atlas_pages_never_coalesce_into_one_run() -> Result<(), RunTes
     let r8_second = page(AtlasFormat::R8, 1);
     let plain = ShaderFeatures::default();
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
     for (index, mask) in [r8, r16f, r8_second, r8].into_iter().enumerate() {
         let id = u32::try_from(index)?;
         let left = id * 30;
-        pass.add(
+        add_piece(
+            &mut pass,
             batch,
             brushed_piece(id, Some(mask), None, plain, [left, 0, left + 20, 20])?,
         );
@@ -230,18 +253,19 @@ fn analytical_gradient_never_coalesces_with_solid_shape_or_ramp_under_specialize
             [(None, gradient), (Some(ramp.clone()), plain)],
             [(Some(ramp.clone()), plain), (None, gradient)],
         ] {
-            let mut pass = PassPieces::default();
+            let mut pass = default_pass()?;
             let batch = pass.start_batch(BlendMode::SrcOver, None);
             for (index, (image, needs)) in order.into_iter().enumerate() {
                 let id = u32::try_from(index)?;
                 let left = id * 50;
-                pass.add(
+                add_piece(
+                    &mut pass,
                     batch,
                     brushed_piece(id, None, image, needs, [left, 0, left + 40, 40])?,
                 );
             }
             let planned_pass = if use_full {
-                planned(&mut pass, pass_extent()?)?
+                planned(&mut pass)?
             } else {
                 planned_specialized(&mut pass)?
             };
@@ -250,12 +274,13 @@ fn analytical_gradient_never_coalesces_with_solid_shape_or_ramp_under_specialize
     }
 
     let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
-    let mut solid_and_grad = PassPieces::default();
+    let mut solid_and_grad = default_pass()?;
     let batch = solid_and_grad.start_batch(BlendMode::SrcOver, None);
     for (index, needs) in [partial, gradient, axis].into_iter().enumerate() {
         let id = u32::try_from(index)?;
         let left = id * 50;
-        solid_and_grad.add(
+        add_piece(
+            &mut solid_and_grad,
             batch,
             brushed_piece(id, None, None, needs, [left, 0, left + 40, 40])?,
         );
@@ -293,33 +318,41 @@ fn uploaded_images_external_images_and_programs_never_coalesce_with_solid_shapes
         sampling: StandInSampling::Decoded,
     };
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(0, None, None, partial, [0, 0, 20, 20])?,
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(1, None, Some(uploaded), plain, [30, 0, 50, 20])?,
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(2, None, Some(external), plain, [60, 0, 80, 20])?,
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
-        RunPiece {
-            coverage: Coverage::Shared,
-            blend: PieceBlend::Batch,
-            source: PieceSource::Program(ProgramId::of::<CoalesceProgram>()),
+        TestPiece {
+            piece: RunPiece {
+                coverage: Coverage::Shared,
+                blend: PieceBlend::Batch,
+                source: PieceSource::Program(ProgramId::of::<CoalesceProgram>()),
+                drawn_bounds: None,
+                range: RangeId::Frame,
+                instances: 3..4,
+                needs: plain,
+            },
             drawn: DrawnQuads::One(PixelRect::from_edges(90.0, 0.0, 110.0, 20.0)?),
-            range: RangeId::Frame,
-            instances: 3..4,
-            needs: plain,
         },
     );
-    pass.add(
+    add_piece(
+        &mut pass,
         batch,
         brushed_piece(4, None, None, axis, [120, 0, 140, 20])?,
     );
@@ -348,7 +381,7 @@ fn overlapping_intervening_incompatible_runs_preserve_exact_painters_order()
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
     let paths = ShaderFeatures::new([ShaderFeature::Paths]);
 
-    let mut pass = PassPieces::default();
+    let mut pass = default_pass()?;
     let batch = pass.start_batch(BlendMode::SrcOver, None);
     let specs = [
         (None, partial, [0, 0, 80, 80]),
@@ -359,7 +392,8 @@ fn overlapping_intervening_incompatible_runs_preserve_exact_painters_order()
         (None, axis, [200, 0, 240, 40]),
     ];
     for (index, (mask, needs, bounds)) in specs.into_iter().enumerate() {
-        pass.add(
+        add_piece(
+            &mut pass,
             batch,
             brushed_piece(u32::try_from(index)?, mask, None, needs, bounds)?,
         );

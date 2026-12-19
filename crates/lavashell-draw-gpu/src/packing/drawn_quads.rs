@@ -199,7 +199,7 @@ impl DrawnQuads {
         }
     }
 
-    pub(super) fn translated_by(&self, placement: Placement) -> Self {
+    fn translated_by(&self, placement: Placement) -> Self {
         if placement.offset() == [0, 0] {
             return self.clone();
         }

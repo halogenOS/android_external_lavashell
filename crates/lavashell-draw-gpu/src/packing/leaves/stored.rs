@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::LeafOpPieces;
 use crate::error::GpuDrawError;
-use crate::frame_inputs::ExternalSamplingKey;
-use crate::packing::drawn_quads::DrawnQuads;
-use crate::packing::geometry::{piece_source, ramp_piece_blend};
-use crate::packing::runs::{PieceBlend, PieceSource};
 use lavashell_draw::{
-    BlendMode, DrawError, ExecutionPlan, LoweredLeafOps, Placement, PlanLeafOps, PlannedLeaf,
-    PrimitiveOp, ShapeArena,
+    DrawError, ExecutionPlan, LoweredLeafOps, Placement, PlanLeafOps, PlannedLeaf, PrimitiveOp,
+    ShapeArena,
 };
-use lavashell_draw_shaders::{Coverage, ShaderFeatures};
-use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub(super) enum StoredLeafOps {
@@ -133,37 +126,4 @@ impl<'plan> PlanLeafView<'plan> {
             }
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::packing) struct CachedLeafRunPiece<Sampling> {
-    pub(in crate::packing) coverage: Coverage,
-    pub(in crate::packing) overwrite_if_src_or_src_over: bool,
-    pub(in crate::packing) source: PieceSource<Sampling>,
-    pub(in crate::packing) drawn: DrawnQuads,
-    pub(in crate::packing) instances: Range<u32>,
-    pub(in crate::packing) needs: ShaderFeatures,
-}
-
-pub(super) fn build_cached_run_pieces<Sampling: ExternalSamplingKey>(
-    ops: &[PrimitiveOp],
-    pieces: &LeafOpPieces<Sampling>,
-) -> Box<[CachedLeafRunPiece<Sampling>]> {
-    let mut cached = Vec::with_capacity(pieces.total_pieces());
-    for (op, op_pieces) in ops.iter().zip(pieces.iter()) {
-        for piece in op_pieces {
-            let needs = piece.needs.shader_features();
-            let overwrite_if_src_or_src_over =
-                ramp_piece_blend(op, BlendMode::SrcOver, piece, needs) == PieceBlend::Overwrite;
-            cached.push(CachedLeafRunPiece {
-                coverage: piece.coverage,
-                overwrite_if_src_or_src_over,
-                source: piece_source(op.paint(), piece.mask, piece.image.clone()),
-                drawn: piece.drawn.clone(),
-                instances: piece.instances.clone(),
-                needs,
-            });
-        }
-    }
-    cached.into_boxed_slice()
 }

@@ -6,7 +6,7 @@ use super::{AxisRrectGeometry, Containment};
 use crate::packing::geometry::INSET_OF_THE_ARC_MIDPOINT_PER_RADIUS;
 use lavashell_draw::{DrawError, PixelRect};
 use std::f64::consts::SQRT_2;
-pub(super) use trim::{is_outside_both, is_strictly_outside, trim_outside};
+pub(super) use trim::{is_outside_both, is_strictly_outside, trim_outside, trim_outside_edges};
 
 const FRAGMENT_QUAD_SIDE: f64 = 2.0;
 
@@ -111,10 +111,7 @@ impl Splitter<'_> {
     }
 
     fn trim_edges(&self, edges: [f64; 4]) -> Result<Option<PixelRect>, DrawError> {
-        let Some(rect) = non_empty_rect(edges)? else {
-            return Ok(None);
-        };
-        trim_outside(self.narrowed, rect)
+        trim_outside_edges(self.narrowed, edges)
     }
 
     fn best_rim_split(&self, rect: PixelRect) -> Result<Option<RimSplit>, DrawError> {
