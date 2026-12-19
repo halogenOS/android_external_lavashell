@@ -154,7 +154,10 @@ impl<I: ImportHandBack> LatchedFrames<I> {
                     .waiting
                     .iter()
                     .rposition(|pending| pending.image.generation <= image.generation))?;
-                slots.waiting.remove(place)
+                for earlier in slots.waiting.drain(..place) {
+                    earlier.frame.release(None);
+                }
+                slots.waiting.pop_front()
             });
             let Some(pending) = taken else {
                 continue;
@@ -198,16 +201,9 @@ impl<I: ImportHandBack> LatchedFrames<I> {
         let image = self
             .frames
             .bind(&pending.image, pending.frame.crop(), color);
-        let generation = pending.image.generation;
         let slots = self.latched.entry(stream.clone()).or_default();
-        while let Some(earlier) = slots
-            .waiting
-            .pop_front_if(|earlier| earlier.image.generation < generation)
-        {
-            earlier.frame.release(None);
-        }
         Ok(slots.shown.replace(Shown {
-            generation,
+            generation: pending.image.generation,
             frame: pending.frame,
             import: BoundImport { image, import },
         }))

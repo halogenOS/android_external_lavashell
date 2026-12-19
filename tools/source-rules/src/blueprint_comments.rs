@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // https://pkg.go.dev/text/scanner
 
+#[cfg(test)]
+mod tests;
+
 const LINE_OPEN: &str = "//";
 const BLOCK_OPEN: &str = "/*";
 const BLOCK_CLOSE: &str = "*/";

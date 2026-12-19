@@ -60,11 +60,11 @@ fn a_resized_stream_shows_the_old_surface_until_the_new_one_delivers() -> Result
     assert_eq!(
         earlier.events(),
         [
-            Event::Imported(2),
             Event::Released {
                 id: 1,
                 fenced: true
             },
+            Event::Imported(2),
             Event::Acquired(2),
             Event::HandedBack(2),
             Event::ReaderDeleted,

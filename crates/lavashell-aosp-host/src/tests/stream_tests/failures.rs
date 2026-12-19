@@ -144,6 +144,74 @@ fn a_frame_that_fails_to_import_leaves_the_newer_frame_for_the_view() -> Result<
 }
 
 #[test]
+fn a_superseded_waiting_frame_is_released_when_a_newer_frame_fails_to_import()
+-> Result<(), TestError> {
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
+    let producer = renderer.producer(&stream)?;
+    producer.queue(Buffer::new(1, SURFACE_SIZE, RED));
+    let first = renderer.latched(&stream)?;
+    assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+    producer.clear_events();
+
+    producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
+    let second = renderer.latched(&stream)?;
+    assert!(second.generation > first.generation);
+    let mut unimportable = Buffer::new(3, SURFACE_SIZE, BLUE);
+    unimportable.fails_import = true;
+    producer.queue(unimportable);
+    let failed = renderer.latched(&stream)?;
+    assert!(failed.generation > second.generation);
+
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&failed)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, TRANSPARENT);
+    assert_eq!(reported(&logged, StreamRejection::ImportFailed), 1);
+    assert_eq!(
+        producer.events(),
+        [
+            Event::Released {
+                id: 2,
+                fenced: true,
+            },
+            Event::Released {
+                id: 3,
+                fenced: true,
+            },
+            Event::Acquired(1),
+            Event::HandedBack(1),
+        ]
+    );
+
+    producer.clear_events();
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&failed)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, TRANSPARENT);
+    assert_eq!(reported(&logged, StreamRejection::ImportFailed), 0);
+    assert_eq!(
+        producer.events(),
+        [Event::Acquired(1), Event::HandedBack(1)]
+    );
+
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, RED);
+    assert!(logged.is_empty(), "{logged:?}");
+
+    producer.queue(Buffer::new(4, SURFACE_SIZE, GREEN));
+    let fourth = renderer.latched(&stream)?;
+    assert_eq!(renderer.render(&fourth)?, FrameOutcome::Shown);
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, GREEN);
+    Ok(())
+}
+
+#[test]
 fn a_frame_drawn_without_a_release_fence_returns_once_the_gpu_finished() -> Result<(), TestError> {
     let mut renderer = Display::new()?;
     let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
