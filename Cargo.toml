@@ -304,5 +304,17 @@ zune-jpeg = "=0.5.5"
 [profile.dev]
 debug = 1
 
+[profile.dev.package]
+flate2 = { opt-level = 2 }
+harfrust = { opt-level = 2 }
+kurbo = { opt-level = 2 }
+lavashell-test-draw-glass-reference = { opt-level = 2 }
+lavashell-test-draw-reference = { opt-level = 2 }
+moxcms = { opt-level = 2 }
+naga = { opt-level = 2 }
+png = { opt-level = 2 }
+rspirv = { opt-level = 2 }
+skrifa = { opt-level = 2 }
+
 [profile.packaged]
 inherits = "release"
