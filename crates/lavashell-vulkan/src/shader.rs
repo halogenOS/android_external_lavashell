@@ -83,12 +83,17 @@ pub(crate) struct StageInterface<'shader> {
 }
 
 #[derive(Clone)]
-pub struct ValidatedShaderWords {
+struct ValidatedShaderData {
     words: Vec<u32>,
     stage: ShaderStage,
     entry_point: CString,
     interface: ShaderInterface,
     needs: Features,
+}
+
+#[derive(Clone)]
+pub struct ValidatedShaderWords {
+    data: Arc<ValidatedShaderData>,
 }
 
 pub struct ShaderModule {
@@ -145,45 +150,64 @@ impl ValidatedShaderWords {
         let words = spv::write_vec(module, &info, &spirv_options(), Some(&pipeline))
             .map_err(ShaderError::WriteSpirv)?;
         Ok(Self {
-            words,
-            stage,
-            entry_point: name,
-            needs: needed_features(module, 0, &interface),
-            interface,
+            data: Arc::new(ValidatedShaderData {
+                words,
+                stage,
+                entry_point: name,
+                needs: needed_features(module, 0, &interface),
+                interface,
+            }),
         })
     }
 
     #[must_use]
     pub fn words(&self) -> &[u32] {
-        &self.words
+        &self.data.words
     }
 
     pub(crate) fn stage_interface(&self) -> StageInterface<'_> {
         StageInterface {
-            stage: self.stage,
-            interface: &self.interface,
+            stage: self.data.stage,
+            interface: &self.data.interface,
         }
     }
 
-    pub fn combine_image_sampler(mut self, pair: ImageSamplerPair) -> Result<Self, ShaderError> {
+    pub fn combine_image_sampler(self, pair: ImageSamplerPair) -> Result<Self, ShaderError> {
         let combine = |error| ShaderError::CombineSampler(error);
-        self.interface.combine(pair).map_err(combine)?;
-        self.words = combined_sampler::combine_words(&self.words, pair).map_err(combine)?;
-        Ok(self)
+        let mut interface = self.data.interface.clone();
+        interface.combine(pair).map_err(combine)?;
+        let words = combined_sampler::combine_words(&self.data.words, pair).map_err(combine)?;
+        Ok(Self {
+            data: Arc::new(ValidatedShaderData {
+                words,
+                stage: self.data.stage,
+                entry_point: self.data.entry_point.clone(),
+                interface,
+                needs: self.data.needs,
+            }),
+        })
     }
 
-    pub fn with_precision(mut self, precision: ShaderPrecision) -> Result<Self, ShaderError> {
+    pub fn with_precision(self, precision: ShaderPrecision) -> Result<Self, ShaderError> {
         match precision {
             ShaderPrecision::Full => Ok(self),
             ShaderPrecision::RelaxedFragmentColor => {
-                if self.stage != ShaderStage::Fragment {
+                if self.data.stage != ShaderStage::Fragment {
                     return Err(ShaderError::RelaxPrecision(
                         RelaxPrecisionError::NotFragmentShader,
                     ));
                 }
-                self.words = relaxed_precision::relax_fragment_color_words(&self.words)
+                let words = relaxed_precision::relax_fragment_color_words(&self.data.words)
                     .map_err(ShaderError::RelaxPrecision)?;
-                Ok(self)
+                Ok(Self {
+                    data: Arc::new(ValidatedShaderData {
+                        words,
+                        stage: self.data.stage,
+                        entry_point: self.data.entry_point.clone(),
+                        interface: self.data.interface.clone(),
+                        needs: self.data.needs,
+                    }),
+                })
             }
         }
     }
@@ -196,13 +220,14 @@ impl ShaderModule {
             .require_version(vk::API_VERSION_1_1)?;
         let enabled = device.features();
         if let Some(feature) = shader
+            .data
             .needs
             .iter()
             .find(|feature| !enabled.contains(*feature))
         {
             return Err(Error::FeatureNotEnabled(feature));
         }
-        let info = vk::ShaderModuleCreateInfo::default().code(&shader.words);
+        let info = vk::ShaderModuleCreateInfo::default().code(&shader.data.words);
         // SAFETY: ash 0.38 offers vkCreateShaderModule only as an unsafe function. The device exists as long as its
         // `Arc` and offers Vulkan 1.1, which accepts SPIR-V 1.3. naga wrote the words as SPIR-V 1.3 from a module that
         // passed every validation of naga. `combine_image_sampler` changes them only where the one image of its pair
@@ -218,9 +243,9 @@ impl ShaderModule {
         Ok(Self {
             device: device.clone(),
             handle,
-            stage: shader.stage,
-            entry_point: shader.entry_point.clone(),
-            interface: shader.interface.clone(),
+            stage: shader.data.stage,
+            entry_point: shader.data.entry_point.clone(),
+            interface: shader.data.interface.clone(),
         })
     }
 

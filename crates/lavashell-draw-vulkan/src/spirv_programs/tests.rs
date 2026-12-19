@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::external_layouts::EXTERNAL_PAIR;
-use lavashell_draw::BlendMode;
+use lavashell_draw::{BlendMode, Program as DrawProgram, ProgramId, ProgramInput, ReadsCoverage};
 use lavashell_draw_shaders::{
-    BlendRoute, BlurOutput, BlurStep, Brushing, Coverage, DrawShaderError, DualSource,
-    ExternalBrushing, MenuGroup, ShaderTarget,
+    BlendRoute, BlurOutput, BlurStep, Brushing, COPY_ENTRY, COVER_VERTEX_ENTRY, Coverage,
+    DrawShaderError, DualSource, ExternalBrushing, MenuGroup, ProgramBrushing, ShaderTarget,
+    VS_INDEXED_ENTRY,
 };
 use lavashell_test_draw_programs::{ProgramsFailure, every_program};
 use lavashell_test_vulkan::{
@@ -288,6 +289,126 @@ fn relaxed_precision_blur_and_draw_fragments_pass_spirv_val_and_decorate_color_o
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn builtin_spirv_words_are_cached_across_base_precision_and_combined_variants()
+-> Result<(), EntryPointWordsFailure> {
+    let copy = Program::parse_copy(ShaderTarget::VULKAN)?;
+    let vertex_a = words(&copy, ShaderStage::Vertex, COVER_VERTEX_ENTRY)?;
+    let vertex_b = words(&copy, ShaderStage::Vertex, COVER_VERTEX_ENTRY)?;
+    assert!(std::ptr::eq(
+        vertex_a.words().as_ptr(),
+        vertex_b.words().as_ptr()
+    ));
+
+    let fragment_base = words(&copy, ShaderStage::Fragment, COPY_ENTRY)?;
+    let fragment_full = fragment_words(&copy, COPY_ENTRY, ShaderPrecision::Full)?;
+    assert!(std::ptr::eq(
+        fragment_base.words().as_ptr(),
+        fragment_full.words().as_ptr()
+    ));
+
+    let blur = Program::parse_blur(BlurOutput::Unorm8, ShaderTarget::VULKAN)?;
+    let blur_entry = BlurStep::Downsample.fragment_entry();
+    let blur_full = fragment_words(&blur, blur_entry, ShaderPrecision::Full)?;
+    let blur_relaxed_a = fragment_words(&blur, blur_entry, ShaderPrecision::RelaxedFragmentColor)?;
+    let blur_relaxed_b = fragment_words(&blur, blur_entry, ShaderPrecision::RelaxedFragmentColor)?;
+    assert!(!std::ptr::eq(
+        blur_full.words().as_ptr(),
+        blur_relaxed_a.words().as_ptr()
+    ));
+    assert!(std::ptr::eq(
+        blur_relaxed_a.words().as_ptr(),
+        blur_relaxed_b.words().as_ptr()
+    ));
+
+    let external = Program::parse_external(ShaderTarget::VULKAN)?;
+    let external_entry =
+        ExternalBrushing::Image.fragment_entry(BlendRoute::SingleSource(BlendMode::SrcOver));
+    let uncombined = words(&external, ShaderStage::Fragment, external_entry)?;
+    let combined_a = combined_words(&external, external_entry, EXTERNAL_PAIR)?;
+    let combined_b = combined_words(&external, external_entry, EXTERNAL_PAIR)?;
+    let combined_full = combining_fragment_words(
+        &external,
+        external_entry,
+        EXTERNAL_PAIR,
+        ShaderPrecision::Full,
+    )?;
+    let combined_relaxed_a = combining_fragment_words(
+        &external,
+        external_entry,
+        EXTERNAL_PAIR,
+        ShaderPrecision::RelaxedFragmentColor,
+    )?;
+    let combined_relaxed_b = combining_fragment_words(
+        &external,
+        external_entry,
+        EXTERNAL_PAIR,
+        ShaderPrecision::RelaxedFragmentColor,
+    )?;
+    assert!(!std::ptr::eq(
+        uncombined.words().as_ptr(),
+        combined_a.words().as_ptr()
+    ));
+    assert!(std::ptr::eq(
+        combined_a.words().as_ptr(),
+        combined_b.words().as_ptr()
+    ));
+    assert!(std::ptr::eq(
+        combined_a.words().as_ptr(),
+        combined_full.words().as_ptr()
+    ));
+    assert!(!std::ptr::eq(
+        combined_full.words().as_ptr(),
+        combined_relaxed_a.words().as_ptr()
+    ));
+    assert!(std::ptr::eq(
+        combined_relaxed_a.words().as_ptr(),
+        combined_relaxed_b.words().as_ptr()
+    ));
+    Ok(())
+}
+
+#[test]
+fn registered_spirv_words_are_not_cached_or_aliased_across_bodies()
+-> Result<(), EntryPointWordsFailure> {
+    struct SharedRegisteredProgram;
+
+    impl DrawProgram for SharedRegisteredProgram {
+        type Parameters = ();
+        type Element = ();
+        type Reads = ReadsCoverage;
+    }
+
+    let id = ProgramId::of::<SharedRegisteredProgram>();
+    let target = ShaderTarget::VULKAN;
+    let red_body =
+        "fn run_program(at: vec2<f32>) -> vec4<f32> { return vec4<f32>(1.0, at.x, 0.0, 1.0); }";
+    let blue_body =
+        "fn run_program(at: vec2<f32>) -> vec4<f32> { return vec4<f32>(0.0, at.y, 1.0, 1.0); }";
+
+    let red = Program::parse_registered(id, red_body, ProgramInput::Absent, target)?;
+    let blue = Program::parse_registered(id, blue_body, ProgramInput::Absent, target)?;
+    let entry = ProgramBrushing::Covered
+        .fragment_entry(ProgramBrushing::Covered.route(DualSource::Supported));
+
+    let vertex_a = words(&red, ShaderStage::Vertex, VS_INDEXED_ENTRY)?;
+    let vertex_b = words(&red, ShaderStage::Vertex, VS_INDEXED_ENTRY)?;
+    assert!(!std::ptr::eq(
+        vertex_a.words().as_ptr(),
+        vertex_b.words().as_ptr()
+    ));
+    assert_eq!(vertex_a.words(), vertex_b.words());
+
+    let red_words = fragment_words(&red, entry, ShaderPrecision::Full)?;
+    let blue_words = fragment_words(&blue, entry, ShaderPrecision::Full)?;
+    assert!(!std::ptr::eq(
+        red_words.words().as_ptr(),
+        blue_words.words().as_ptr()
+    ));
+    assert_ne!(red_words.words(), blue_words.words());
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod cache;
 mod entries;
 
 pub use entries::{
@@ -19,9 +20,11 @@ use crate::prelude::wgsl_prelude;
 use crate::shader_composer::draw_source;
 use crate::shader_groups::ShaderGroup;
 use crate::target::ShaderTarget;
+use cache::{BuiltinProgram, cached_module};
 use lavashell_draw::{ProgramId, ProgramInput};
 use naga::Module;
 use naga::front::wgsl;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShaderProgram {
@@ -117,107 +120,126 @@ impl ShaderProgram {
     }
 }
 
+#[derive(Clone)]
 pub struct Program {
     id: ShaderProgram,
     target: ShaderTarget,
-    module: Module,
+    module: Arc<Module>,
 }
 
 impl Program {
     pub fn parse_draw(group: ShaderGroup, target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(ShaderProgram::Draw(group), target, &[&draw_source(group)])
+        Self::cached(BuiltinProgram::Draw(group), target, || {
+            let source = draw_source(group);
+            parse_module(ShaderProgram::Draw(group), target, &[&source])
+        })
     }
 
     pub fn parse_external(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::External,
-            target,
-            &[
-                &draw_source(ShaderGroup::full()),
-                include_str!("shaders/pq_transfer.wgsl"),
-                include_str!("shaders/hlg_transfer.wgsl"),
-                include_str!("shaders/external.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::External, target, || {
+            let draw = draw_source(ShaderGroup::full());
+            parse_module(
+                ShaderProgram::External,
+                target,
+                &[
+                    &draw,
+                    include_str!("shaders/pq_transfer.wgsl"),
+                    include_str!("shaders/hlg_transfer.wgsl"),
+                    include_str!("shaders/external.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_blur(output: BlurOutput, target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        let finish = match output {
-            BlurOutput::Float16 => include_str!("shaders/blur_finish_f16.wgsl"),
-            BlurOutput::Unorm8 => include_str!("shaders/blur_finish_unorm8.wgsl"),
-        };
-        Self::parse(
-            ShaderProgram::Blur(output),
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                finish,
-                include_str!("shaders/blur.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::Blur(output), target, || {
+            let finish = match output {
+                BlurOutput::Float16 => include_str!("shaders/blur_finish_f16.wgsl"),
+                BlurOutput::Unorm8 => include_str!("shaders/blur_finish_unorm8.wgsl"),
+            };
+            parse_module(
+                ShaderProgram::Blur(output),
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    finish,
+                    include_str!("shaders/blur.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_encode(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::Encode,
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                include_str!("shaders/color.wgsl"),
-                include_str!("shaders/rows.wgsl"),
-                include_str!("shaders/pq_transfer.wgsl"),
-                include_str!("shaders/encode.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::Encode, target, || {
+            parse_module(
+                ShaderProgram::Encode,
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    include_str!("shaders/color.wgsl"),
+                    include_str!("shaders/rows.wgsl"),
+                    include_str!("shaders/pq_transfer.wgsl"),
+                    include_str!("shaders/encode.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_decode(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::Decode,
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                include_str!("shaders/color.wgsl"),
-                include_str!("shaders/rows.wgsl"),
-                include_str!("shaders/srgb_transfer.wgsl"),
-                include_str!("shaders/pq_transfer.wgsl"),
-                include_str!("shaders/decode.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::Decode, target, || {
+            parse_module(
+                ShaderProgram::Decode,
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    include_str!("shaders/color.wgsl"),
+                    include_str!("shaders/rows.wgsl"),
+                    include_str!("shaders/srgb_transfer.wgsl"),
+                    include_str!("shaders/pq_transfer.wgsl"),
+                    include_str!("shaders/decode.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_copy(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::Copy,
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                include_str!("shaders/copy.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::Copy, target, || {
+            parse_module(
+                ShaderProgram::Copy,
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    include_str!("shaders/copy.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_levels(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::Levels,
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                include_str!("shaders/levels.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::Levels, target, || {
+            parse_module(
+                ShaderProgram::Levels,
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    include_str!("shaders/levels.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_shadow_mask(target: ShaderTarget) -> Result<Self, DrawShaderError> {
-        Self::parse(
-            ShaderProgram::ShadowMask,
-            target,
-            &[
-                include_str!("shaders/cover.wgsl"),
-                include_str!("shaders/shadow_density.wgsl"),
-                include_str!("shaders/shadow_mask.wgsl"),
-            ],
-        )
+        Self::cached(BuiltinProgram::ShadowMask, target, || {
+            parse_module(
+                ShaderProgram::ShadowMask,
+                target,
+                &[
+                    include_str!("shaders/cover.wgsl"),
+                    include_str!("shaders/shadow_density.wgsl"),
+                    include_str!("shaders/shadow_mask.wgsl"),
+                ],
+            )
+        })
     }
 
     pub fn parse_registered(
@@ -230,8 +252,9 @@ impl Program {
             ProgramInput::Absent => include_str!("shaders/program_coverage.wgsl"),
             ProgramInput::Image => include_str!("shaders/program_image.wgsl"),
         };
-        Self::parse(
-            ShaderProgram::Registered(program),
+        let id = ShaderProgram::Registered(program);
+        let module = parse_module(
+            id,
             target,
             &[
                 &draw_source(ShaderGroup::full()),
@@ -239,29 +262,22 @@ impl Program {
                 reading,
                 body,
             ],
-        )
+        )?;
+        Ok(Self {
+            id,
+            target,
+            module: Arc::new(module),
+        })
     }
 
-    fn parse(
-        program: ShaderProgram,
+    fn cached(
+        program: BuiltinProgram,
         target: ShaderTarget,
-        sources: &[&str],
+        build: impl FnOnce() -> Result<Module, DrawShaderError>,
     ) -> Result<Self, DrawShaderError> {
-        let source = format!(
-            "{}\n{}\n{}\n{}",
-            sources.join("\n"),
-            target.frame_storage.declarations(program.frame_tables()),
-            image_declarations(program.images()),
-            wgsl_prelude(target)?
-        );
-        let mut module =
-            wgsl::parse_str(&source).map_err(|source| DrawShaderError::ParseProgram {
-                program,
-                source: Box::new(source),
-            })?;
-        target.adapt_module(&mut module);
+        let module = cached_module(program, target, build)?;
         Ok(Self {
-            id: program,
+            id: program.shader_program(),
             target,
             module,
         })
@@ -273,13 +289,38 @@ impl Program {
     }
 
     #[must_use]
-    pub const fn module(&self) -> &Module {
+    pub const fn target(&self) -> ShaderTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub fn module(&self) -> &Module {
         &self.module
     }
 
     pub fn entry_point(&self, entry_point: &str) -> Result<EntryPointModule, DrawShaderError> {
         EntryPointModule::compile(self.id, self.target, &self.module, entry_point)
     }
+}
+
+fn parse_module(
+    program: ShaderProgram,
+    target: ShaderTarget,
+    sources: &[&str],
+) -> Result<Module, DrawShaderError> {
+    let source = format!(
+        "{}\n{}\n{}\n{}",
+        sources.join("\n"),
+        target.frame_storage.declarations(program.frame_tables()),
+        image_declarations(program.images()),
+        wgsl_prelude(target)?
+    );
+    let mut module = wgsl::parse_str(&source).map_err(|source| DrawShaderError::ParseProgram {
+        program,
+        source: Box::new(source),
+    })?;
+    target.adapt_module(&mut module);
+    Ok(module)
 }
 
 #[cfg(test)]

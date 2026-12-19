@@ -98,7 +98,7 @@ fn a_combined_pair_passes_the_vulkan_validator() -> Result<(), TestError> {
 fn combining_makes_the_image_a_combined_image_sampler_and_drops_its_sampler()
 -> Result<(), TestError> {
     let combined = sampling_both_pairs()?.combine_image_sampler(PAIR)?;
-    let module = load_words(&combined.words).map_err(TestError::Read)?;
+    let module = load_words(combined.words()).map_err(TestError::Read)?;
     assert_eq!(type_at(&module, EXTERNAL_IMAGE), Some(Op::TypeSampledImage));
     assert_eq!(type_at(&module, EXTERNAL_SAMPLER), None);
     let combined_binding = ShaderBinding {
@@ -106,8 +106,9 @@ fn combining_makes_the_image_a_combined_image_sampler_and_drops_its_sampler()
         binding: EXTERNAL_IMAGE.binding,
         kind: DescriptorKind::CombinedImageSampler,
     };
-    assert!(combined.interface.bindings.contains(&combined_binding));
-    assert!(!(combined.interface.bindings.iter()).any(|used| {
+    let bindings = &combined.stage_interface().interface.bindings;
+    assert!(bindings.contains(&combined_binding));
+    assert!(!(bindings.iter()).any(|used| {
         (used.set, used.binding) == (EXTERNAL_SAMPLER.set, EXTERNAL_SAMPLER.binding)
     }));
     Ok(())
@@ -116,7 +117,7 @@ fn combining_makes_the_image_a_combined_image_sampler_and_drops_its_sampler()
 #[test]
 fn combining_leaves_every_other_image_and_sampler_separate() -> Result<(), TestError> {
     let combined = sampling_both_pairs()?.combine_image_sampler(PAIR)?;
-    let module = load_words(&combined.words).map_err(TestError::Read)?;
+    let module = load_words(combined.words()).map_err(TestError::Read)?;
     assert_eq!(type_at(&module, OTHER_IMAGE), Some(Op::TypeImage));
     assert_eq!(type_at(&module, OTHER_SAMPLER), Some(Op::TypeSampler));
     let separate = [
@@ -128,11 +129,8 @@ fn combining_leaves_every_other_image_and_sampler_separate() -> Result<(), TestE
         binding: slot.binding,
         kind,
     });
-    assert!(
-        separate
-            .iter()
-            .all(|used| combined.interface.bindings.contains(used))
-    );
+    let bindings = &combined.stage_interface().interface.bindings;
+    assert!(separate.iter().all(|used| bindings.contains(used)));
     Ok(())
 }
 

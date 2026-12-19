@@ -21,8 +21,8 @@ pub(crate) struct ValidatedProgram {
 
 #[derive(Clone)]
 pub(crate) enum ProgramWords {
-    Separate(Arc<Program>),
-    Combining(Arc<Program>, ImageSamplerPair),
+    Separate(Program),
+    Combining(Program, ImageSamplerPair),
     Validated(Arc<ValidatedProgram>),
 }
 
@@ -103,8 +103,7 @@ impl ProgramWords {
         registered: &FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     ) -> Result<Self, DrawError> {
         let target = ShaderTarget::VULKAN;
-        let parsed =
-            |program: Result<Program, _>| program.map(Arc::new).map_err(VulkanDrawError::Shaders);
+        let parsed = |program: Result<Program, _>| program.map_err(VulkanDrawError::Shaders);
         Ok(match program {
             ShaderProgram::Draw(group) => {
                 Self::Separate(parsed(Program::parse_draw(group, target))?)
