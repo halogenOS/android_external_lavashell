@@ -29,7 +29,7 @@ fn assert_slab_consistent(atlas: &GlyphAtlas) {
     );
 
     let mut by_use_count = 0_usize;
-    for (&format, by_use) in &atlas.by_last_use {
+    for (format, by_use) in atlas.by_last_use.iter() {
         for (&order, &cell) in by_use {
             by_use_count += 1;
             let entry = atlas.residents.get(cell.resident).and_then(Option::as_ref);

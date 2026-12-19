@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{RoundedShadow, SHADOW_REACH_SIGMAS, ShadowInterior};
+use super::{
+    INV_SQRT_2PI, RoundedShadow, SHADOW_REACH_SIGMAS, SHADOW_TAIL_SRGB_STEPS, ShadowInterior,
+    ShadowReachTarget, normal_tail, normal_tail_error, shadow_reach_sigmas, shadow_reach_target,
+    solve_normal_quantile_upper_bound,
+};
 use crate::DrawError;
 use crate::blend::BlendMode;
 use crate::color::{LinearRec2020, WorkingColor, linear_to_srgb};
@@ -131,5 +135,120 @@ fn non_src_over_blends_and_groups_keep_full_shadow_reach() -> Result<(), DrawErr
         reaches,
         [shadow.reach(BlendMode::SrcOver), full_reach, full_reach]
     );
+    Ok(())
+}
+
+fn bisect_normal_quantile(density_threshold: f64, residual: impl Fn(f64, f64) -> f64) -> f64 {
+    let mut low = 0.0;
+    let mut high = SHADOW_REACH_SIGMAS;
+    loop {
+        let mid = f64::midpoint(low, high);
+        if !(low < mid && mid < high) {
+            return high;
+        }
+        if residual(mid, density_threshold) > 0.0 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+}
+
+fn bisected_shadow_reach_sigmas(color: WorkingColor, residual: impl Fn(f64, f64) -> f64) -> f64 {
+    match shadow_reach_target(color) {
+        ShadowReachTarget::Fixed(reach) => reach,
+        ShadowReachTarget::DensityThreshold(density_threshold) => {
+            bisect_normal_quantile(density_threshold, residual)
+        }
+    }
+}
+
+#[test]
+fn fast_shadow_reach_matches_bisection_reference_within_two_ulps() -> Result<(), DrawError> {
+    let mut colors = Vec::new();
+    for channel_u8 in [0_u8, 1, 2, 4, 8, 16, 32, 64, 128, 192, 255] {
+        for alpha_u8 in 0_u8..=255 {
+            colors.push(WorkingColor::from_srgb_u8(
+                channel_u8, channel_u8, channel_u8, alpha_u8,
+            ));
+        }
+    }
+    let quarter_lsb = SHADOW_TAIL_SRGB_STEPS / f64::from(u8::MAX);
+    for factor in [
+        0.500_000_1,
+        0.499_999_9,
+        0.499_9,
+        0.45,
+        0.25,
+        0.05,
+        0.001,
+        1.0e-5,
+    ] {
+        let alpha = (quarter_lsb / factor).clamp(0.0, 1.0);
+        colors.push(WorkingColor::new(
+            LinearRec2020::BLACK,
+            UnitInterval::new(alpha)?,
+        ));
+    }
+    for color in colors {
+        let fast = shadow_reach_sigmas(color);
+        if let ShadowReachTarget::DensityThreshold(density_threshold) = shadow_reach_target(color) {
+            assert!(
+                normal_tail(fast) <= density_threshold,
+                "fast {fast} under-reached threshold {density_threshold} for {color:?}"
+            );
+        }
+        let exact_reference = bisected_shadow_reach_sigmas(color, normal_tail_error);
+        let erfc_reference =
+            bisected_shadow_reach_sigmas(color, |x, threshold| normal_tail(x) - threshold);
+        assert!(
+            fast >= exact_reference,
+            "fast {fast} fell below bisection {exact_reference} for {color:?}"
+        );
+        let ulp_diff = fast.to_bits().abs_diff(exact_reference.to_bits());
+        assert!(
+            ulp_diff <= 2
+                && (fast - exact_reference).abs() <= 1e-14
+                && (fast - erfc_reference).abs() <= 1e-14,
+            "fast {fast} differed from exact {exact_reference} ({ulp_diff} ULPs) or erfc {erfc_reference} for {color:?}"
+        );
+    }
+
+    let min_threshold = normal_tail(SHADOW_REACH_SIGMAS);
+    let transition = INV_SQRT_2PI * (-0.5_f64).exp();
+    let mut thresholds = vec![
+        min_threshold.next_up(),
+        min_threshold.next_up().next_up(),
+        transition.next_down(),
+        transition,
+        transition.next_up(),
+        0.25_f64.next_down(),
+        0.25,
+        0.25_f64.next_up(),
+        0.5_f64.next_down().next_down(),
+        0.5_f64.next_down(),
+    ];
+    for step in 1_u32..1000 {
+        let fraction = f64::from(step) / 1000.0;
+        thresholds.push(min_threshold * (0.5 / min_threshold).powf(fraction));
+        thresholds.push(0.5 - (0.5 - min_threshold) * 10.0_f64.powf(-12.0 * fraction));
+    }
+    for density_threshold in thresholds {
+        let fast = solve_normal_quantile_upper_bound(density_threshold);
+        assert!(
+            normal_tail(fast) <= density_threshold,
+            "fast {fast} under-reached threshold {density_threshold}"
+        );
+        let exact_reference = bisect_normal_quantile(density_threshold, normal_tail_error);
+        assert!(
+            fast >= exact_reference,
+            "fast {fast} fell below bisection {exact_reference} for threshold {density_threshold}"
+        );
+        let ulp_diff = fast.to_bits().abs_diff(exact_reference.to_bits());
+        assert!(
+            ulp_diff <= 2 && (fast - exact_reference).abs() <= 1e-14,
+            "fast {fast} differed from exact {exact_reference} ({ulp_diff} ULPs) for threshold {density_threshold}"
+        );
+    }
     Ok(())
 }

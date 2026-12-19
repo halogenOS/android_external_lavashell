@@ -4,7 +4,7 @@ use crate::draw::{DrawnFrame, SurfaceFrame};
 use crate::external_sampling::SampledBindings;
 use crate::frame_root::FrameRoot;
 use crate::output_encode::{OutputImage, SurfaceOutput, surface_encoding};
-use crate::surface_state::{ResidentRootSpace, SurfaceState};
+use crate::surface_state::{ResidentRoot, SurfaceState};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, FrameSlotReadiness, FrameTimings,
@@ -27,10 +27,14 @@ impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue> for Vul
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
         match self.renders.get(surface) {
-            Some(rendered) if rendered.state.root.space() != ResidentRootSpace::Empty => {
-                SurfaceHistory::Preserved
-            }
-            Some(_) | None => SurfaceHistory::Empty,
+            Some(rendered) => match rendered.state.root {
+                ResidentRoot::Rec2020(_) | ResidentRoot::DirectTarget(_) => {
+                    SurfaceHistory::Preserved
+                }
+                ResidentRoot::UnpreservedDirect => SurfaceHistory::Unpreserved,
+                ResidentRoot::Empty => SurfaceHistory::Empty,
+            },
+            None => SurfaceHistory::Empty,
         }
     }
 

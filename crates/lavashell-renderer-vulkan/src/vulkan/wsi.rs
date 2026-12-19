@@ -141,13 +141,20 @@ impl SurfaceTarget {
         size: PixelSize,
         backend: &PresentingBackend,
     ) -> Result<SurfaceContents, Error> {
-        let drawn_at_size = !self.stale
-            && (self.chain.as_ref()).is_some_and(|chain| {
-                chain.requested_size == size
-                    && backend.surface_history(&chain.key) == SurfaceHistory::Preserved
-            });
-        if drawn_at_size && self.extent_change()? == extent::ExtentChange::Kept {
-            Ok(SurfaceContents::Current)
+        let Some(chain) = (!self.stale)
+            .then_some(self.chain.as_ref())
+            .flatten()
+            .filter(|chain| chain.requested_size == size)
+        else {
+            return Ok(SurfaceContents::Outdated);
+        };
+        let contents = match backend.surface_history(&chain.key) {
+            SurfaceHistory::Preserved => SurfaceContents::Current,
+            SurfaceHistory::Unpreserved => SurfaceContents::Unpreserved,
+            SurfaceHistory::Empty => return Ok(SurfaceContents::Outdated),
+        };
+        if self.extent_change()? == extent::ExtentChange::Kept {
+            Ok(contents)
         } else {
             Ok(SurfaceContents::Outdated)
         }

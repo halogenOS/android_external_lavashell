@@ -6,11 +6,11 @@ use crate::DrawError;
 use crate::color::{
     InterpolationSpace, TransferFunction, WorkingPixel, linear_to_srgb, write_f16_texels,
 };
-use crate::fast_hash::FastHasher;
 use crate::geometry::PixelExtent;
 use crate::gradient::{CanonicalGradientStop, GradientStops, ValidatedSrgbStops};
 use crate::scalar::whole_number_at_or_below;
 use half::f16;
+use lavashell_ids::FastHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 

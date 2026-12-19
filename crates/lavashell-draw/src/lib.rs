@@ -9,7 +9,6 @@ mod color;
 mod coverage;
 mod error;
 mod external_color;
-mod fast_hash;
 mod field;
 mod frame_cache;
 mod frames_in_flight;
@@ -60,7 +59,6 @@ pub use color::{
 pub use coverage::{BranchSide, ConvexOutline, EdgeLine, EllipseBranch, OutlineEdge, OutlinePiece};
 pub use error::DrawError;
 pub use external_color::{ExternalAlpha, ExternalColor, ExternalToneMap, SampledTransfer};
-pub use fast_hash::FastHashBuilder;
 pub use field::{
     ContourField, ExactField, FieldArea, FieldBand, FieldMember, RoundedBox,
     SMOOTH_MIN_QUADRATIC_FACTOR, UnionField, union_blend_width,
@@ -89,6 +87,7 @@ pub use image_brush::{
     ExternalImageId, ImageBrush, ImageFilter, ImageHandle, ImageId, ImageSampling, ImageSource,
     WeakImageHandle, mip_level_of_detail,
 };
+pub use lavashell_ids::FastHashBuilder;
 pub use lavashell_thread_cpu_clock::{ThreadCpuClockError, ThreadCpuStamp};
 pub use paint::{Brush, Paint};
 pub use path::{

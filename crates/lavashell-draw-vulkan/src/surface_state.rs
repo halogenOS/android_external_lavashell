@@ -31,6 +31,7 @@ pub(crate) struct WorkingRoot {
 
 pub(crate) enum ResidentRoot {
     Empty,
+    UnpreservedDirect,
     Rec2020(WorkingRoot),
     DirectTarget(TargetFormat),
 }
@@ -239,7 +240,7 @@ impl WorkingRoot {
 impl ResidentRoot {
     pub(crate) const fn space(&self) -> ResidentRootSpace {
         match self {
-            Self::Empty => ResidentRootSpace::Empty,
+            Self::Empty | Self::UnpreservedDirect => ResidentRootSpace::Empty,
             Self::Rec2020(_) => ResidentRootSpace::Rec2020,
             Self::DirectTarget(format) => ResidentRootSpace::DirectTarget(*format),
         }

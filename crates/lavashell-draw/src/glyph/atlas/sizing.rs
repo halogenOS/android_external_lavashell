@@ -27,8 +27,7 @@ impl GlyphAtlas {
 
     fn minimum_page_side(&self, format: AtlasFormat) -> u32 {
         self.consolidated_side
-            .get(&format)
-            .copied()
+            .get(format)
             .unwrap_or(SIDE_HOLDING_MANY_GLYPHS)
     }
 

@@ -63,7 +63,7 @@ fn a_frame_at_a_non_square_scale_fills_exactly_the_scaled_buffer() -> Result<(),
 }
 
 #[test]
-fn an_opaque_direct_srgb_surface_reports_outdated_after_drawing_and_repaints_whole_frame_under_tracked_damage()
+fn an_opaque_direct_srgb_surface_reports_unpreserved_after_drawing_and_repaints_whole_frame_under_tracked_damage()
 -> Result<(), TestError> {
     let mut state: RendererState<NoControl> = RendererState::new(
         &HeadlessPresentation::with_surfaces(),
@@ -107,7 +107,18 @@ fn an_opaque_direct_srgb_surface_reports_outdated_after_drawing_and_repaints_who
     let total_pixels = u64::from(WIDE_BUFFER.width) * u64::from(WIDE_BUFFER.height);
     assert_eq!(first_drawn.outcome, FrameOutcome::Shown);
     assert_eq!(first_drawn.stats.damaged_pixels, total_pixels);
-    assert_eq!(state.contents(surface()?, wide)?, SurfaceContents::Outdated);
+    assert_eq!(
+        state.contents(surface()?, wide)?,
+        SurfaceContents::Unpreserved
+    );
+    let square_scale = ScaledViewport {
+        scale: PixelScale::SQUARE,
+        ..wide
+    };
+    assert_eq!(
+        state.contents(surface()?, square_scale)?,
+        SurfaceContents::Outdated
+    );
 
     let second_snapshot = tree_with_leaf([background, updated_patch])?.snapshot();
     let second_frame = PresentFrame {

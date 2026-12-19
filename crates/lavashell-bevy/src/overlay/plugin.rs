@@ -211,7 +211,7 @@ impl GpuOverlay {
             scene: None,
             streams,
         };
-        let replaced_by_the_host = || Ok::<_, Infallible>(SurfaceContents::Outdated);
+        let replaced_by_the_host = || Ok::<_, Infallible>(SurfaceContents::Unpreserved);
         let plan = (painter.plan_frame(paint, request, replaced_by_the_host))
             .map_err(Error::OverlayPlan)?;
         let completed = (gpu.draw(device_queue, image, color_space, image_count, plan))

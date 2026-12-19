@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AtlasMaskKey, GlyphMask, GlyphMaskKey, GlyphMaskPixels};
-use crate::fast_hash::FastHashBuilder;
 use crate::{FramesInFlight, PixelExtent};
 use lavashell_enum_values::enum_with_values;
+use lavashell_ids::FastHashBuilder;
 use std::collections::{BTreeMap, HashMap};
 use unsubmitted::UnsubmittedChanges;
 
@@ -65,28 +65,70 @@ pub trait GlyphAtlasHost {
     fn spare_memory_bytes(&self) -> Option<u64>;
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct FormatTable<T>([T; AtlasFormat::ALL.len()]);
+
+impl<T> FormatTable<T> {
+    pub(super) const fn get(&self, format: AtlasFormat) -> &T {
+        &self.0[format.index()]
+    }
+
+    pub(super) const fn get_mut(&mut self, format: AtlasFormat) -> &mut T {
+        &mut self.0[format.index()]
+    }
+
+    pub(super) fn clear(&mut self)
+    where
+        T: Default,
+    {
+        for slot in &mut self.0 {
+            *slot = T::default();
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (AtlasFormat, &T)> {
+        AtlasFormat::ALL
+            .into_iter()
+            .map(|format| (format, self.get(format)))
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (AtlasFormat, &mut T)> {
+        AtlasFormat::ALL.into_iter().zip(self.0.iter_mut())
+    }
+}
+
 #[derive(Debug)]
 pub struct GlyphAtlas {
     largest_page_side: u32,
     frames: FramesInFlight,
     last_submitted: Option<u64>,
     spare_memory_bytes: Option<u64>,
-    pages: HashMap<AtlasFormat, FormatPages>,
+    pages: FormatTable<FormatPages>,
     slots: HashMap<AtlasMaskKey, usize, FastHashBuilder>,
     residents: Vec<Option<ResidentEntry>>,
     free_residents: Vec<usize>,
     next_resident_version: u64,
-    by_last_use: HashMap<AtlasFormat, BTreeMap<UseOrder, UsedCell>>,
-    consolidated_side: HashMap<AtlasFormat, u32>,
-    format_generation: HashMap<AtlasFormat, u64>,
-    consolidation_checks: HashMap<AtlasFormat, ConsolidationCheck>,
-    current_frame_touches: HashMap<AtlasFormat, FrameTouches>,
-    last_frame_touches: HashMap<AtlasFormat, FrameTouches>,
-    kept_pages: HashMap<AtlasFormat, Vec<bool>>,
+    by_last_use: FormatTable<BTreeMap<UseOrder, UsedCell>>,
+    consolidated_side: FormatTable<Option<u32>>,
+    format_generation: FormatTable<u64>,
+    consolidation_checks: FormatTable<Option<ConsolidationCheck>>,
+    current_frame_touches: FormatTable<FrameTouches>,
+    last_frame_touches: FormatTable<FrameTouches>,
+    kept_pages: FormatTable<Vec<bool>>,
     unsubmitted: UnsubmittedChanges,
 }
 
 impl AtlasFormat {
+    const fn index(self) -> usize {
+        match self {
+            Self::R8 => 0,
+            Self::Rgba8 => 1,
+            Self::Rgba8Srgb => 2,
+            Self::R16F => 3,
+            Self::Rgba16F => 4,
+        }
+    }
+
     #[must_use]
     pub const fn of(pixels: &GlyphMaskPixels) -> Self {
         match pixels {
@@ -116,18 +158,18 @@ impl GlyphAtlas {
             frames: host.frames_in_flight(),
             last_submitted: None,
             spare_memory_bytes: host.spare_memory_bytes(),
-            pages: HashMap::new(),
+            pages: FormatTable::default(),
             slots: HashMap::with_hasher(FastHashBuilder::new()),
             residents: Vec::new(),
             free_residents: Vec::new(),
             next_resident_version: 0,
-            by_last_use: HashMap::new(),
-            consolidated_side: HashMap::new(),
-            format_generation: HashMap::new(),
-            consolidation_checks: HashMap::new(),
-            current_frame_touches: HashMap::new(),
-            last_frame_touches: HashMap::new(),
-            kept_pages: HashMap::new(),
+            by_last_use: FormatTable::default(),
+            consolidated_side: FormatTable::default(),
+            format_generation: FormatTable::default(),
+            consolidation_checks: FormatTable::default(),
+            current_frame_touches: FormatTable::default(),
+            last_frame_touches: FormatTable::default(),
+            kept_pages: FormatTable::default(),
             unsubmitted: UnsubmittedChanges::default(),
         }
     }
@@ -139,15 +181,17 @@ impl GlyphAtlas {
 
     #[must_use]
     pub fn page_count(&self, format: AtlasFormat) -> usize {
-        self.pages
-            .get(&format)
-            .map_or(0, |pages| pages.pages.iter().flatten().count())
+        self.pages.get(format).pages.iter().flatten().count()
     }
 
     #[must_use]
     pub fn page_side(&self, format: AtlasFormat, page: usize) -> Option<u32> {
-        let pages = self.pages.get(&format)?;
-        pages.pages.get(page)?.as_ref().map(|page| page.side)
+        self.pages
+            .get(format)
+            .pages
+            .get(page)?
+            .as_ref()
+            .map(|page| page.side)
     }
 
     pub fn start_frame(&mut self, host: &dyn GlyphAtlasHost) {
@@ -176,8 +220,8 @@ impl GlyphAtlas {
         self.trim_trailing_free_residents();
         for format in AtlasFormat::ALL {
             if self.page_count(format) <= 1 {
-                self.consolidated_side.retain(|&kept, _| kept != format);
-                self.consolidation_checks.retain(|&kept, _| kept != format);
+                *self.consolidated_side.get_mut(format) = None;
+                *self.consolidation_checks.get_mut(format) = None;
             }
         }
     }
@@ -217,8 +261,9 @@ impl GlyphAtlas {
         width: u32,
         height: u32,
     ) -> Option<Cell> {
-        (self.pages.get_mut(&format))
-            .and_then(|pages| pages.cell(width, height))
+        self.pages
+            .get_mut(format)
+            .cell(width, height)
             .or_else(|| self.idle_cell(format, width, height))
     }
 
@@ -233,14 +278,11 @@ impl GlyphAtlas {
             *spare_memory_bytes = spare_memory_bytes.saturating_sub(page_bytes(side, format));
         }
         self.mark_format_changed(format);
-        self.pages
-            .entry(format)
-            .or_default()
-            .new_page(side, width, height)
+        self.pages.get_mut(format).new_page(side, width, height)
     }
 
     pub(super) fn mark_format_changed(&mut self, format: AtlasFormat) {
-        *self.format_generation.entry(format).or_insert(0) += 1;
+        *self.format_generation.get_mut(format) += 1;
     }
 
     fn allocate_resident_index(&mut self) -> usize {
@@ -294,7 +336,7 @@ impl GlyphAtlas {
             version,
             mask: resident,
         });
-        self.by_last_use.entry(format).or_default().extend([(
+        self.by_last_use.get_mut(format).extend([(
             resident.use_order(),
             UsedCell {
                 resident: resident_index,

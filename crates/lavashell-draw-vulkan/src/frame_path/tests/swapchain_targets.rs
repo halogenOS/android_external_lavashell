@@ -108,6 +108,7 @@ fn transient_srgb_swapchain_target_requires_whole_clear_and_drops_resident_histo
             let active = plain_path.activate(&resident, device, pipelines, vk_extent())?;
             let commit = active.into_commit(false);
             resident.apply(commit);
+            assert!(matches!(resident, ResidentRoot::UnpreservedDirect));
             assert_eq!(resident.space(), ResidentRootSpace::Empty);
             assert_eq!(
                 prepare_frame_path(

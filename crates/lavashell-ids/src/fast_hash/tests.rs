@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{FastHashBuilder, FastHasher};
-use crate::DrawError;
-use crate::glyph::{AtlasMaskKey, GlyphFaceId, GlyphMaskKey, GlyphMaskKind, SubpixelOrigin};
-use crate::scalar::PositiveScalar;
+use crate::UniqueId;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 
@@ -57,8 +55,7 @@ fn fast_hasher_distinguishes_empty_short_tail_and_large_byte_slices() {
 }
 
 #[test]
-fn fast_hasher_handles_integer_widths_and_builder_distributes_glyph_keys() -> Result<(), DrawError>
-{
+fn fast_hasher_handles_integer_widths_and_builder_distributes_id_keys() {
     let mut width_hashes = HashSet::new();
     let mut record = |write: &dyn Fn(&mut FastHasher)| {
         let mut hasher = FastHasher::new();
@@ -78,22 +75,15 @@ fn fast_hasher_handles_integer_widths_and_builder_distributes_glyph_keys() -> Re
     record(&|hasher| hasher.write_i128(-5));
     record(&|hasher| hasher.write_isize(-6));
 
-    let face = GlyphFaceId::next().ok_or(DrawError::GeometryOverflow)?;
-    let size = PositiveScalar::new(12.0)?;
+    let owner = UniqueId::new();
     let builder = FastHashBuilder::new();
     let mut full_hashes = HashSet::new();
     let mut low_buckets = HashSet::new();
     let mut top_tags = HashSet::new();
-    for glyph in 0..256_u32 {
-        let mask_key = AtlasMaskKey::Glyph(GlyphMaskKey {
-            face,
-            glyph,
-            size,
-            subpixel: SubpixelOrigin::Zero,
-            kind: GlyphMaskKind::Grayscale,
-        });
-        let digest = builder.hash_one(&mask_key);
-        assert_eq!(digest, builder.hash_one(&mask_key));
+    for index in 0..256_u32 {
+        let composite_key = (owner.clone(), index, 12_u32);
+        let digest = builder.hash_one(&composite_key);
+        assert_eq!(digest, builder.hash_one(&composite_key));
         assert!(full_hashes.insert(digest));
         low_buckets.extend([digest & 0xff]);
         top_tags.extend([digest >> 57]);
@@ -104,5 +94,4 @@ fn fast_hasher_handles_integer_widths_and_builder_distributes_glyph_keys() -> Re
         low_buckets.len()
     );
     assert!(top_tags.len() > 80, "top tag spread: {}", top_tags.len());
-    Ok(())
 }

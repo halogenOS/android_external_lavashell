@@ -43,7 +43,7 @@ pub struct FastHasher {
 
 impl FastHasher {
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self::with_seed(HASH_INITIAL_STATE)
     }
 
@@ -65,6 +65,12 @@ impl FastHasher {
             bytes = rest;
         }
         bytes
+    }
+}
+
+impl Default for FastHasher {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

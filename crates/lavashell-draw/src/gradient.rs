@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
 use crate::color::{HuePath, InterpolationSpace, WorkingColor, WorkingPixel, interpolate_colors};
-use crate::fast_hash::FastHasher;
 use crate::geometry::VectorPoint;
 use crate::scalar::{
     FiniteScalar, NonNegativeScalar, PositiveScalar, UnitInterval, canonical_bits,
 };
 use lavashell_enum_values::enum_with_values;
+use lavashell_ids::FastHasher;
 use std::f64::consts::TAU;
 use std::hash::{Hash, Hasher};
 use std::iter;

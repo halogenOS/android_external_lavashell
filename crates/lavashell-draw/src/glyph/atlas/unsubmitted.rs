@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasFormat, FormatPages, GlyphAtlas, ResidentEntry, ResidentMask, UsedCell};
-use crate::fast_hash::FastHashBuilder;
+use super::{
+    AtlasFormat, FormatPages, FormatTable, GlyphAtlas, ResidentEntry, ResidentMask, UsedCell,
+};
 use crate::glyph::AtlasMaskKey;
+use lavashell_ids::FastHashBuilder;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -16,7 +18,7 @@ pub(super) struct UnsubmittedChanges {
     touches: Vec<(usize, u64)>,
     slots: HashMap<AtlasMaskKey, Option<EvictedResident>, FastHashBuilder>,
     freed_on_commit: Vec<usize>,
-    pages: HashMap<AtlasFormat, Option<FormatPages>>,
+    pages: FormatTable<Option<FormatPages>>,
 }
 
 impl UnsubmittedChanges {
@@ -24,7 +26,7 @@ impl UnsubmittedChanges {
         self.touches.is_empty()
             && self.slots.is_empty()
             && self.freed_on_commit.is_empty()
-            && self.pages.is_empty()
+            && self.pages.iter().all(|(_, pages)| pages.is_none())
     }
     pub(super) fn commit_into(&mut self, free_residents: &mut Vec<usize>) {
         free_residents.append(&mut self.freed_on_commit);
@@ -63,7 +65,7 @@ impl UnsubmittedChanges {
         }
     }
 
-    pub(super) fn merge_later(&mut self, later: Self) {
+    pub(super) fn merge_later(&mut self, mut later: Self) {
         self.touches.extend(later.touches);
         self.freed_on_commit.extend(later.freed_on_commit);
         for (key, slot) in later.slots {
@@ -71,9 +73,11 @@ impl UnsubmittedChanges {
                 self.slots.extend([(key, slot)]);
             }
         }
-        for (format, page) in later.pages {
-            if !self.pages.contains_key(&format) {
-                self.pages.extend([(format, page)]);
+        for (format, page) in later.pages.iter_mut() {
+            if let Some(page) = page.take()
+                && self.pages.get(format).is_none()
+            {
+                *self.pages.get_mut(format) = Some(page);
             }
         }
     }
@@ -81,20 +85,18 @@ impl UnsubmittedChanges {
 
 impl GlyphAtlas {
     pub(super) fn keep_pages_before_change(&mut self, format: AtlasFormat) {
-        if !self.unsubmitted.pages.contains_key(&format) {
-            self.unsubmitted
-                .pages
-                .extend([(format, self.pages.get(&format).cloned())]);
+        let slot = self.unsubmitted.pages.get_mut(format);
+        if slot.is_none() {
+            *slot = Some(self.pages.get(format).clone());
         }
     }
 
     pub(super) fn undo_unsubmitted_changes(&mut self) {
         let mut changed_formats = Vec::new();
-        for (format, before) in self.unsubmitted.pages.drain() {
-            changed_formats.push(format);
-            match before {
-                Some(before) => self.pages.extend([(format, before)]),
-                None => drop(self.pages.remove(&format)),
+        for (format, before) in self.unsubmitted.pages.iter_mut() {
+            if let Some(before) = before.take() {
+                changed_formats.push(format);
+                *self.pages.get_mut(format) = before;
             }
         }
         for (resident_index, previous_last_used) in self.unsubmitted.touches.drain(..).rev() {
@@ -107,9 +109,8 @@ impl GlyphAtlas {
                 changed_formats.push(format);
                 let current_order = entry.mask.use_order();
                 entry.mask.last_used = previous_last_used;
-                if let Some(by_use) = self.by_last_use.get_mut(&format)
-                    && let Some(cell) = by_use.remove(&current_order)
-                {
+                let by_use = self.by_last_use.get_mut(format);
+                if let Some(cell) = by_use.remove(&current_order) {
                     by_use.extend([(entry.mask.use_order(), cell)]);
                 }
             }
@@ -120,9 +121,12 @@ impl GlyphAtlas {
                 {
                     let format = changed.mask.slot.format;
                     changed_formats.push(format);
-                    if let Some(by_use) = self.by_last_use.get_mut(&format) {
-                        assert!(by_use.remove(&changed.mask.use_order()).is_some());
-                    }
+                    assert!(
+                        self.by_last_use
+                            .get_mut(format)
+                            .remove(&changed.mask.use_order())
+                            .is_some()
+                    );
                 }
                 self.free_residents.push(changed_index);
             }
@@ -134,8 +138,7 @@ impl GlyphAtlas {
                     room: evicted.mask.room,
                 };
                 self.by_last_use
-                    .entry(format)
-                    .or_default()
+                    .get_mut(format)
                     .extend([(evicted.mask.use_order(), used)]);
                 self.residents[evicted.index] = Some(ResidentEntry {
                     key: key.clone(),

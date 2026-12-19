@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod consolidation;
 mod consolidation_cache;
+mod format_table;
 mod lazy_eviction;
 mod optional_masks;
 mod resident_handle;

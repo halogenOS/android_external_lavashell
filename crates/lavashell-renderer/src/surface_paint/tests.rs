@@ -44,6 +44,10 @@ fn outdated() -> ReadContents {
     || Ok(SurfaceContents::Outdated)
 }
 
+fn unpreserved() -> ReadContents {
+    || Ok(SurfaceContents::Unpreserved)
+}
+
 fn unreadable() -> Result<SurfaceContents, TestError> {
     Err(TestError::Unexpected(
         "a repaint without a read of the target",
@@ -255,5 +259,115 @@ fn keeping_unpresented_damage_carries_partial_damage_across_a_skipped_frame()
         damage.area(next.at(Duration::ZERO), viewport(), &unchanged, current())?,
         None
     );
+    Ok(())
+}
+
+fn solid_leaf(rect: Rect) -> Result<Content, TestError> {
+    let fill = DrawCommand::Fill {
+        shape: rect.into(),
+        brush: Brush::Solid(Color::WHITE),
+    };
+    Ok(Content::Packet(Packet::new(Arc::from([fill]))?))
+}
+
+#[test]
+fn unpreserved_contents_skip_tracking_and_transition_cleanly_to_current() -> Result<(), TestError> {
+    let first_rect = Rect::new(10.dp(), 10.dp(), 10.dp(), 10.dp());
+    let second_rect = Rect::new(30.dp(), 10.dp(), 10.dp(), 10.dp());
+    let mut tree = tree_of_leaves([solid_leaf(first_rect)?, solid_leaf(second_rect)?])?;
+    let initial = tree.snapshot();
+    let unchanged = inputs(initial.lineage());
+    let mut damage = SurfaceDamage::default();
+
+    assert_eq!(
+        damage.area(
+            initial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            unpreserved()
+        )?,
+        Some(whole())
+    );
+    assert!(damage.described.is_none());
+    assert!(damage.unpresented.is_none());
+    damage.keep_unpresented();
+
+    assert_eq!(
+        damage.area(
+            initial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            unpreserved()
+        )?,
+        Some(whole())
+    );
+    assert!(damage.described.is_none());
+
+    assert_eq!(
+        damage.area(
+            initial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            current()
+        )?,
+        Some(whole())
+    );
+    assert_eq!(
+        damage.area(
+            initial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            current()
+        )?,
+        None
+    );
+
+    tree.apply_change(
+        SceneTree::ROOT,
+        Change::SetContent {
+            id: SceneNodeId(1),
+            content: solid_leaf(first_rect)?,
+        },
+    )?;
+    let partial = tree.snapshot();
+    assert_eq!(
+        damage.area(
+            partial.at(Duration::ZERO),
+            viewport(),
+            &unchanged,
+            current()
+        )?,
+        Some(Rect::new(9.dp(), 9.dp(), 12.dp(), 12.dp()))
+    );
+    Ok(())
+}
+
+#[test]
+fn dropping_from_current_to_unpreserved_clears_tracker_before_returning_to_current()
+-> Result<(), TestError> {
+    let snapshot = scene()?;
+    let shown = snapshot.at(Duration::ZERO);
+    let unchanged = inputs(snapshot.lineage());
+    let mut damage = SurfaceDamage::default();
+
+    assert_eq!(
+        damage.area(shown, viewport(), &unchanged, current())?,
+        Some(whole())
+    );
+    assert_eq!(damage.area(shown, viewport(), &unchanged, current())?, None);
+
+    assert_eq!(
+        damage.area(shown, viewport(), &unchanged, unpreserved())?,
+        Some(whole())
+    );
+    assert!(damage.described.is_none());
+    assert!(damage.unpresented.is_none());
+    damage.keep_unpresented();
+
+    assert_eq!(
+        damage.area(shown, viewport(), &unchanged, current())?,
+        Some(whole())
+    );
+    assert_eq!(damage.area(shown, viewport(), &unchanged, current())?, None);
     Ok(())
 }

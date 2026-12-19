@@ -74,6 +74,7 @@ pub trait CanvasBackend<Target>: Send {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceHistory {
     Preserved,
+    Unpreserved,
     Empty,
 }
 

@@ -56,10 +56,7 @@ impl GlyphAtlas {
             let previous = entry.mask.last_used;
             self.unsubmitted.record_touch(index, previous);
             entry.mask.last_used = drawing;
-            let touches = self
-                .current_frame_touches
-                .entry(entry.mask.slot.format)
-                .or_default();
+            let touches = self.current_frame_touches.get_mut(entry.mask.slot.format);
             if in_working_set_at(self.frames, self.last_submitted, previous) {
                 touches.working_set += 1;
             } else {
@@ -97,7 +94,7 @@ impl GlyphAtlas {
         height: u32,
     ) -> Option<(UseOrder, usize)> {
         let frames = self.frames;
-        let by_use = self.by_last_use.get_mut(&format)?;
+        let by_use = self.by_last_use.get_mut(format);
         let mut cursor = Bound::Unbounded;
         loop {
             let (&order, &used) = by_use.range((cursor, Bound::Unbounded)).next()?;
@@ -131,7 +128,7 @@ impl GlyphAtlas {
         order: UseOrder,
         resident_index: usize,
     ) -> Option<Cell> {
-        let by_use = self.by_last_use.get_mut(&format)?;
+        let by_use = self.by_last_use.get_mut(format);
         let Some(entry) = self
             .residents
             .get_mut(resident_index)

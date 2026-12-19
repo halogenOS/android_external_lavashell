@@ -26,7 +26,7 @@ pub use resident_image::ResidentImage;
 use resident_image::TrackedResident;
 pub(crate) use resident_image::{FOREIGN, Settled};
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use transition::{Access, Tracked};
@@ -375,13 +375,19 @@ impl Recorded {
         // all referenced resources alive until `fence` signals through `DeviceQueue` retirement or reclaim.
         unsafe { queue.submit(&info, &mut fence) }?;
         queue.apply_residents(&settles);
-        let held: HashSet<_> = self
+        self.resources
+            .buffers
+            .sort_unstable_by_key(|buffer| Arc::as_ptr(buffer).addr());
+        self.resources
+            .buffers
+            .dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let held = self
             .resources
             .buffers
             .iter()
             .map(|buffer| buffer.id().clone())
             .collect();
-        let holds = BufferHolds::new(queue, held.into_iter().collect());
+        let holds = BufferHolds::new(queue, held);
         Ok(Submitted {
             pending: Some(PendingCommands {
                 submission: Submission::new(fence),

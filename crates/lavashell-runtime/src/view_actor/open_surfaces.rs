@@ -345,7 +345,10 @@ impl OpenSurfaces {
             |(surface, scaled_viewport)| {
                 let size = scaled_viewport.viewport.size;
                 !surface.needs_visual_frame(view_needs_frame)
-                    && surface.contents(scaled_viewport) == SurfaceContents::Current
+                    && match surface.contents(scaled_viewport) {
+                        SurfaceContents::Current | SurfaceContents::Unpreserved => true,
+                        SurfaceContents::Outdated => false,
+                    }
                     && self.panels.resized(id, size).is_none()
             },
         );

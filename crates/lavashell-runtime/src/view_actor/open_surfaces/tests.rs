@@ -64,3 +64,62 @@ fn a_state_commit_that_awaits_a_frame_leaves_the_panel_requests_pending_and_asks
     assert_eq!(transactions, vec![(id, Transaction::NeedsFrame)]);
     Ok(())
 }
+
+#[test]
+fn an_unpreserved_drawn_panel_counts_as_current_panel_content() -> TestResult {
+    let (mut surfaces, id) = committing_panel()?;
+    assert!(
+        surfaces
+            .handle_event(
+                id,
+                SurfaceEvent::Configured {
+                    width: Some(500.dp()),
+                    height: Some(40.dp()),
+                    token: None,
+                    window: None,
+                },
+            )
+            .is_none()
+    );
+    let scaled_viewport = surfaces
+        .records
+        .open_scaled_viewport(id)
+        .ok_or(TestError::Missing("the configured viewport"))?;
+    let (view, viewport) = surfaces.open_view(id)?;
+    let mut scene = lavashell_test_fixtures::RecordedScene::default();
+    let failures = lavashell_core::view::frame_into(view, viewport, &mut NoText, &mut scene)?;
+    assert_eq!(failures.into_iter().count(), 0);
+
+    assert!(
+        surfaces
+            .rendered(
+                id,
+                scaled_viewport,
+                SurfaceContents::Outdated,
+                FrameTime::default(),
+                FrameOutcome::Shown,
+            )
+            .is_none()
+    );
+    assert_eq!(
+        surfaces.panel_content(id, Duration::ZERO),
+        ContentState::Stale
+    );
+
+    assert!(
+        surfaces
+            .rendered(
+                id,
+                scaled_viewport,
+                SurfaceContents::Unpreserved,
+                FrameTime::default(),
+                FrameOutcome::Shown,
+            )
+            .is_none()
+    );
+    assert_eq!(
+        surfaces.panel_content(id, Duration::ZERO),
+        ContentState::Current
+    );
+    Ok(())
+}

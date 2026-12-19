@@ -81,7 +81,9 @@ impl FramePath {
             Self::WorkingRec2020 => {
                 let working_root = match resident {
                     ResidentRoot::Rec2020(existing) => ActiveRoot::Existing(existing),
-                    ResidentRoot::Empty | ResidentRoot::DirectTarget(_) => {
+                    ResidentRoot::Empty
+                    | ResidentRoot::UnpreservedDirect
+                    | ResidentRoot::DirectTarget(_) => {
                         ActiveRoot::Created(WorkingRoot::new(device, pipelines, extent)?)
                     }
                 };
@@ -115,7 +117,7 @@ impl ActivePath<'_> {
             Self::DirectSrgb(format) => RootCommit::Replace(if keeps_target_pixels {
                 ResidentRoot::DirectTarget(format)
             } else {
-                ResidentRoot::Empty
+                ResidentRoot::UnpreservedDirect
             }),
             Self::WorkingRec2020(ActiveRoot::Existing(_)) => RootCommit::KeepRec2020,
             Self::WorkingRec2020(ActiveRoot::Created(root)) => {

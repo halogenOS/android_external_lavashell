@@ -6,10 +6,11 @@ use crate::geometry::{AffineTransform, NormalizedCornerRadii, PixelRect, Rounded
 use crate::scalar::{NonNegativeScalar, PositiveScalar};
 use crate::shape::RoundedRectShape;
 use lavashell_enum_values::enum_with_values;
-use std::f64::consts::SQRT_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, SQRT_2};
 
 pub const SHADOW_REACH_SIGMAS: f64 = 4.5;
 pub(crate) const SHADOW_TAIL_SRGB_STEPS: f64 = 0.25;
+const INV_SQRT_2PI: f64 = 0.5 * FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
 
 enum_with_values! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,35 +115,80 @@ impl ShadowParameters {
     }
 }
 
-fn shadow_reach_sigmas(color: WorkingColor) -> f64 {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ShadowReachTarget {
+    Fixed(f64),
+    DensityThreshold(f64),
+}
+
+pub(crate) fn shadow_reach_target(color: WorkingColor) -> ShadowReachTarget {
     let Some([red, green, blue, alpha]) = color.to_srgb_premultiplied() else {
-        return SHADOW_REACH_SIGMAS;
+        return ShadowReachTarget::Fixed(SHADOW_REACH_SIGMAS);
     };
     if alpha == 0.0 {
-        return 0.0;
+        return ShadowReachTarget::Fixed(0.0);
     }
     let max_channel = red.max(green).max(blue);
     let max_slope = (SRGB_LINEAR_SLOPE * max_channel).max(alpha);
     let quarter_lsb = SHADOW_TAIL_SRGB_STEPS / f64::from(u8::MAX);
     let density_threshold = quarter_lsb / max_slope;
     if density_threshold >= 0.5 {
-        return 0.0;
+        return ShadowReachTarget::Fixed(0.0);
     }
-    let tail_at_max = 0.5 * libm::erfc(SHADOW_REACH_SIGMAS / SQRT_2);
-    if density_threshold <= tail_at_max {
-        return SHADOW_REACH_SIGMAS;
+    if density_threshold <= normal_tail(SHADOW_REACH_SIGMAS) {
+        return ShadowReachTarget::Fixed(SHADOW_REACH_SIGMAS);
     }
-    let mut low = 0.0;
-    let mut high = SHADOW_REACH_SIGMAS;
-    loop {
-        let mid = f64::midpoint(low, high);
-        if !(low < mid && mid < high) {
-            return high;
-        }
-        if 0.5 * libm::erfc(mid / SQRT_2) > density_threshold {
-            low = mid;
-        } else {
-            high = mid;
+    ShadowReachTarget::DensityThreshold(density_threshold)
+}
+
+fn normal_tail(x: f64) -> f64 {
+    0.5 * libm::erfc(x / SQRT_2)
+}
+
+fn normal_tail_error(x: f64, density_threshold: f64) -> f64 {
+    if density_threshold > 0.25 {
+        (0.5 - density_threshold) - 0.5 * libm::erf(x / SQRT_2)
+    } else {
+        normal_tail(x) - density_threshold
+    }
+}
+
+fn initial_normal_quantile(tail_probability: f64) -> f64 {
+    let squared_scale = -2.0 * (tail_probability / INV_SQRT_2PI).ln();
+    let estimate = if squared_scale > 1.0 {
+        (squared_scale - squared_scale.ln()).sqrt()
+    } else {
+        (0.5 - tail_probability) / INV_SQRT_2PI
+    };
+    estimate.clamp(0.0, SHADOW_REACH_SIGMAS)
+}
+
+fn refine_normal_quantile(x: f64, density_threshold: f64) -> f64 {
+    let error = normal_tail_error(x, density_threshold);
+    let density = INV_SQRT_2PI * (-0.5 * x * x).exp();
+    let newton = error / density;
+    (x + newton / (1.0 - 0.5 * x * newton)).clamp(0.0, SHADOW_REACH_SIGMAS)
+}
+
+fn solve_normal_quantile_upper_bound(density_threshold: f64) -> f64 {
+    let initial = initial_normal_quantile(density_threshold);
+    let first = refine_normal_quantile(initial, density_threshold);
+    let second = refine_normal_quantile(first, density_threshold);
+    let mut reach = refine_normal_quantile(second, density_threshold);
+    while reach < SHADOW_REACH_SIGMAS
+        && (normal_tail_error(reach, density_threshold) > 0.0
+            || normal_tail(reach) > density_threshold)
+    {
+        reach = reach.next_up();
+    }
+    reach
+}
+
+fn shadow_reach_sigmas(color: WorkingColor) -> f64 {
+    match shadow_reach_target(color) {
+        ShadowReachTarget::Fixed(reach) => reach,
+        ShadowReachTarget::DensityThreshold(density_threshold) => {
+            solve_normal_quantile_upper_bound(density_threshold)
         }
     }
 }

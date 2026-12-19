@@ -22,8 +22,8 @@ impl GlyphAtlas {
 
     pub(super) fn drop_pages_outside_the_working_set(&mut self) {
         let mut unread_pages = 0_usize;
-        for (&format, pages) in &self.pages {
-            let marks = self.kept_pages.entry(format).or_default();
+        for (format, pages) in self.pages.iter() {
+            let marks = self.kept_pages.get_mut(format);
             marks.clear();
             marks.resize(pages.pages.len(), false);
             unread_pages += pages.pages.iter().flatten().count();
@@ -35,8 +35,10 @@ impl GlyphAtlas {
         let last_submitted = self.last_submitted;
         for entry in self.residents.iter().flatten() {
             if in_working_set_at(frames, last_submitted, entry.mask.last_used)
-                && let Some(marks) = self.kept_pages.get_mut(&entry.mask.slot.format)
-                && let Some(marked) = marks.get_mut(entry.mask.slot.page)
+                && let Some(marked) = self
+                    .kept_pages
+                    .get_mut(entry.mask.slot.format)
+                    .get_mut(entry.mask.slot.page)
                 && !*marked
             {
                 *marked = true;
@@ -47,13 +49,9 @@ impl GlyphAtlas {
             }
         }
         let mut dropped_formats = Vec::new();
-        for (&format, pages) in &mut self.pages {
-            let marks = self.kept_pages.get(&format);
-            if pages.keep_only(|page| {
-                marks
-                    .and_then(|marks| marks.get(page))
-                    .is_some_and(|&kept| kept)
-            }) {
+        for (format, pages) in self.pages.iter_mut() {
+            let marks = self.kept_pages.get(format);
+            if pages.keep_only(|page| marks.get(page).is_some_and(|&kept| kept)) {
                 dropped_formats.push(format);
             }
         }
@@ -63,11 +61,12 @@ impl GlyphAtlas {
         self.remove_residents_without_live_pages();
         let pages = &self.pages;
         let residents = &self.residents;
-        for (&format, by_use) in &mut self.by_last_use {
+        for (format, by_use) in self.by_last_use.iter_mut() {
             by_use.retain(|order, cell| {
                 let kept = pages
-                    .get(&format)
-                    .and_then(|pages| pages.pages.get(order.page))
+                    .get(format)
+                    .pages
+                    .get(order.page)
                     .is_some_and(Option::is_some);
                 assert_eq!(
                     residents.get(cell.resident).is_some_and(Option::is_some),
@@ -84,8 +83,9 @@ impl GlyphAtlas {
             if let Some(entry) = slot
                 && !self
                     .pages
-                    .get(&entry.mask.slot.format)
-                    .and_then(|pages| pages.pages.get(entry.mask.slot.page))
+                    .get(entry.mask.slot.format)
+                    .pages
+                    .get(entry.mask.slot.page)
                     .is_some_and(Option::is_some)
             {
                 assert_eq!(self.slots.remove(&entry.key), Some(index));

@@ -310,7 +310,7 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
                             };
                             let plan = painter
                                 .plan_frame(&mut attached.paint, request, || {
-                                    Ok::<_, Infallible>(SurfaceContents::Outdated)
+                                    Ok::<_, Infallible>(SurfaceContents::Unpreserved)
                                 })
                                 .map_err(DrawError::Plan)?;
                             let mut target = WebGpuRenderTarget::current_canvas_texture(
@@ -369,7 +369,7 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
             .buffer_size()
             .map_err(StateError::BufferSize)?;
         if attached.shown_size == Some(size) && attached.backing_matches(size) {
-            Ok(SurfaceContents::Current)
+            Ok(SurfaceContents::Unpreserved)
         } else {
             Ok(SurfaceContents::Outdated)
         }

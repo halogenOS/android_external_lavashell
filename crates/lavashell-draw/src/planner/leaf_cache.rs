@@ -6,7 +6,6 @@ mod summary;
 use super::{ExecutionPlan, LoweringIdentity, OpenPass};
 use crate::DrawError;
 use crate::blend::BlendMode;
-use crate::fast_hash::FastHashBuilder;
 use crate::geometry::AffineTransform;
 use crate::primitive::{
     LoweringScope, PathCache, normalized_matrix_bits, similarity_canonical_scale,
@@ -16,6 +15,7 @@ use crate::shape::LocalShapeArena;
 use emit::{
     EmittedOps, emit_lowered_leaf, emit_ops_with_lowering, emit_similarity_state, lower_leaf_into,
 };
+use lavashell_ids::FastHashBuilder;
 use similarity::{
     CachedSimilarityLeaf, SimilarityLeafKey, SimilarityLeafState, SimilarityReuse,
     build_similarity_leaf, is_similarity_path_leaf, lower_similarity_paths,

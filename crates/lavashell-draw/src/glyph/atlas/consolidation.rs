@@ -81,16 +81,12 @@ impl GlyphAtlas {
         format: AtlasFormat,
         remaining_spare: Option<u64>,
     ) -> bool {
-        let generation = self.format_generation.get(&format).copied().unwrap_or(0);
+        let generation = *self.format_generation.get(format);
         let first_unfinished = self.frames.first_unfinished();
         let last_submitted = self.last_submitted;
         let no_in_flight_reads = self.no_in_flight_reads();
-        let touches = self
-            .last_frame_touches
-            .get(&format)
-            .copied()
-            .unwrap_or_default();
-        let Some(check) = self.consolidation_checks.get_mut(&format) else {
+        let touches = *self.last_frame_touches.get(format);
+        let Some(check) = self.consolidation_checks.get_mut(format).as_mut() else {
             return false;
         };
         if check.generation != generation
@@ -122,10 +118,10 @@ impl GlyphAtlas {
             }
             match self.evaluate_consolidation(format, remaining_spare) {
                 ConsolidationOutcome::SingleOrEmpty => {
-                    self.consolidation_checks.retain(|&kept, _| kept != format);
+                    *self.consolidation_checks.get_mut(format) = None;
                 }
                 ConsolidationOutcome::Keep(check) => {
-                    self.consolidation_checks.extend([(format, check)]);
+                    *self.consolidation_checks.get_mut(format) = Some(check);
                 }
                 ConsolidationOutcome::Retire {
                     target_side,
@@ -150,9 +146,7 @@ impl GlyphAtlas {
         format: AtlasFormat,
         remaining_spare: Option<u64>,
     ) -> ConsolidationOutcome {
-        let Some(pages) = self.pages.get(&format) else {
-            return ConsolidationOutcome::SingleOrEmpty;
-        };
+        let pages = self.pages.get(format);
         let mut live_pages = 0_usize;
         let mut min_page_side = u32::MAX;
         let mut current_pages_bytes = 0_u64;
@@ -172,7 +166,7 @@ impl GlyphAtlas {
         };
         let (rooms, uniform_last_used) = self.working_set_rooms(format);
         let check = ConsolidationCheck {
-            generation: self.format_generation.get(&format).copied().unwrap_or(0),
+            generation: *self.format_generation.get(format),
             spare_memory_bytes: remaining_spare,
             first_unfinished: self.frames.first_unfinished(),
             checked_at_submitted: self.last_submitted,
@@ -214,7 +208,7 @@ impl GlyphAtlas {
         }
         let start_side =
             unclamped_side_for_area(working_area, max_mask_side, SIDE_HOLDING_MANY_GLYPHS)?;
-        let min_candidate = match self.consolidated_side.get(&format).copied() {
+        let min_candidate = match *self.consolidated_side.get(format) {
             Some(previous) => start_side.max(previous.checked_mul(2)?),
             None => start_side,
         };
@@ -247,11 +241,11 @@ impl GlyphAtlas {
     }
 
     fn retire_format_for_consolidation(&mut self, format: AtlasFormat, target_side: u32) {
-        drop(self.pages.remove(&format));
-        drop(self.by_last_use.remove(&format));
-        self.consolidation_checks.retain(|&kept, _| kept != format);
+        *self.pages.get_mut(format) = FormatPages::default();
+        self.by_last_use.get_mut(format).clear();
+        *self.consolidation_checks.get_mut(format) = None;
         self.remove_residents_without_live_pages();
-        self.consolidated_side.extend([(format, target_side)]);
+        *self.consolidated_side.get_mut(format) = Some(target_side);
         self.mark_format_changed(format);
     }
 }

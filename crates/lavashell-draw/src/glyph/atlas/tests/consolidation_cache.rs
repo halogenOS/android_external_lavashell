@@ -23,10 +23,7 @@ fn place_range_masks(
 }
 
 fn r8_check(atlas: &GlyphAtlas) -> Result<ConsolidationCheck, AtlasTestFailure> {
-    atlas
-        .consolidation_checks
-        .get(&AtlasFormat::R8)
-        .copied()
+    (*atlas.consolidation_checks.get(AtlasFormat::R8))
         .ok_or(AtlasTestFailure::Missing("cached consolidation check"))
 }
 
@@ -66,7 +63,7 @@ fn steady_state_two_page_atlas_reuses_consolidation_check_and_rechecks_on_budget
     host.drawing(5, 4)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
-    assert!(!atlas.consolidation_checks.contains_key(&AtlasFormat::R8));
+    assert!(atlas.consolidation_checks.get(AtlasFormat::R8).is_none());
     assert_eq!(place_range_masks(&mut atlas, face, 0..12, 200)?, (12, 0));
     atlas.commit_frame();
     assert_eq!(page_sides(&atlas), [1024]);
@@ -89,7 +86,7 @@ fn shrinking_working_set_invalidates_cached_consolidation_check() -> Result<(), 
         assert_eq!(place_range_masks(&mut atlas, face, 0..12, 320)?, (0, 12));
         atlas.commit_frame();
     }
-    assert!(atlas.consolidation_checks.contains_key(&AtlasFormat::R8));
+    assert!(atlas.consolidation_checks.get(AtlasFormat::R8).is_some());
 
     host.drawing(4, 3)?;
     atlas.start_frame(&host);
@@ -207,7 +204,8 @@ fn restarting_an_uncommitted_frame_rechecks_after_changes_or_retired_frames()
     assert!(
         shrinking
             .consolidation_checks
-            .contains_key(&AtlasFormat::R8)
+            .get(AtlasFormat::R8)
+            .is_some()
     );
 
     shrinking_host.drawing(2, 1)?;

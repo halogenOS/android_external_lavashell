@@ -5,7 +5,6 @@ use super::ramp_mask::RampMaskKey;
 use super::{GlyphMask, GlyphMaskKey, GlyphMaskPixels, coverage_byte};
 use crate::DrawError;
 use crate::color::{SRGB_LINEAR_SLOPE, WorkingColor, nearest_f16_bits};
-use crate::fast_hash::FastHasher;
 use crate::geometry::{
     AffineTransform, PixelExtent, PixelRect, pixel_at_or_above, pixel_at_or_below,
 };
@@ -16,6 +15,7 @@ use crate::shape::{
     CanonicalGeometry, CanonicalPath, PathShape, hash_shifted_segments, shifted_coordinate_bits,
 };
 use lavashell_enum_values::enum_with_values;
+use lavashell_ids::FastHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 

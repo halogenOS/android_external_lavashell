@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::hull::{convex_hull_of_segments, hull_transformed_bounds};
 use crate::DrawError;
-use crate::fast_hash::FastHasher;
 use crate::geometry::{AffineTransform, PixelRect, pixel_at_or_below};
 use crate::path::{FillRule, FlatSegment};
 use crate::scalar::{canonical_bits, require_finite};
+use lavashell_ids::FastHasher;
 use std::hash::Hasher;
 use std::sync::{Arc, OnceLock};
 

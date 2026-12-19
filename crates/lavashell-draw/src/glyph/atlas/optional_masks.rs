@@ -139,11 +139,7 @@ impl GlyphAtlas {
         if width > self.largest_page_side || height > self.largest_page_side {
             return None;
         }
-        if let Some(planned) = self
-            .pages
-            .get(&format)
-            .and_then(|pages| pages.plan_cell(width, height))
-        {
+        if let Some(planned) = self.pages.get(format).plan_cell(width, height) {
             return Some(OptionalCellPlan::ExistingPage(planned));
         }
         if let Some((order, resident)) = self.find_idle_resident(format, width, height) {
@@ -164,8 +160,8 @@ impl GlyphAtlas {
         match plan {
             OptionalCellPlan::ExistingPage(planned) => self
                 .pages
-                .get_mut(&format)
-                .and_then(|pages| pages.claim_cell(planned, width, height)),
+                .get_mut(format)
+                .claim_cell(planned, width, height),
             OptionalCellPlan::IdleResident { order, resident } => {
                 self.evict_idle_resident(format, order, resident)
             }

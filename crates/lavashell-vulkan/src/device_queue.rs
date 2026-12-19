@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod fence_waiter;
+mod held_buffers;
 pub(crate) mod retirement;
 
 pub use fence_waiter::{GpuProgress, SubmissionId};
@@ -13,6 +14,7 @@ use crate::{
 };
 use ash::vk;
 use fence_waiter::{FenceWaiter, WaiterEvent, WatchedFence};
+use held_buffers::HeldBuffers;
 use lavashell_actor::{DrainReceiver, Outlet};
 use lavashell_ids::UniqueId;
 use retirement::{
@@ -75,7 +77,7 @@ pub struct DeviceQueue {
     unsubmitted_semaphores: VecDeque<PendingSemaphore>,
     until_idle: Vec<Box<dyn Any + Send>>,
     rejected_present_fences: Vec<Fence>,
-    held_buffers: HashMap<UniqueId, usize>,
+    held_buffers: HeldBuffers,
     residents: HashMap<UniqueId, ImageState>,
     claims: HashMap<UniqueId, usize>,
     retired_swapchains: HashSet<UniqueId>,
@@ -108,7 +110,7 @@ impl DeviceQueue {
             unsubmitted_semaphores: VecDeque::new(),
             until_idle: Vec::new(),
             rejected_present_fences: Vec::new(),
-            held_buffers: HashMap::new(),
+            held_buffers: HeldBuffers::new(),
             residents: HashMap::new(),
             claims: HashMap::new(),
             retired_swapchains: HashSet::new(),
@@ -833,27 +835,15 @@ impl DeviceQueue {
     }
 
     pub(crate) fn hold_buffers(&mut self, buffers: &[UniqueId]) {
-        for buffer in buffers {
-            *self.held_buffers.entry(buffer.clone()).or_insert(0) += 1;
-        }
+        self.held_buffers.hold(buffers);
     }
 
     pub(crate) fn release_buffers(&mut self, buffers: &[UniqueId]) {
-        for buffer in buffers {
-            if let Entry::Occupied(mut entry) = self.held_buffers.entry(buffer.clone()) {
-                if *entry.get() <= 1 {
-                    drop(entry.remove_entry());
-                } else {
-                    *entry.get_mut() -= 1;
-                }
-            }
-        }
+        self.held_buffers.release(buffers);
     }
 
     pub(crate) fn holds_buffer(&self, buffer: &UniqueId) -> bool {
-        self.held_buffers
-            .get(buffer)
-            .is_some_and(|&holds| holds > 0)
+        self.held_buffers.contains(buffer)
     }
 
     pub(crate) fn resident_state(&self, resident: &ResidentImage) -> ImageState {

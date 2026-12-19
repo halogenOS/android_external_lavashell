@@ -19,6 +19,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceContents {
     Current,
+    Unpreserved,
     Outdated,
 }
 
@@ -175,10 +176,31 @@ impl SurfaceDamage {
         inputs: &PixelInputs,
         contents: impl FnOnce() -> Result<SurfaceContents, E>,
     ) -> Result<Option<Rect>, E> {
-        let described = Some((inputs.lineage.clone(), inputs.scene_generation));
-        if self.described != described || contents()? == SurfaceContents::Outdated {
-            self.invalidate();
-            self.described = described;
+        let described = (inputs.lineage.clone(), inputs.scene_generation);
+        match &self.described {
+            Some(previous) if *previous != described => {
+                self.invalidate();
+                self.described = Some(described);
+            }
+            Some(_) => match contents()? {
+                SurfaceContents::Current => {}
+                SurfaceContents::Outdated => {
+                    self.invalidate();
+                    self.described = Some(described);
+                }
+                SurfaceContents::Unpreserved => {
+                    self.invalidate();
+                    return Ok(Some(Rect::from_size(viewport.size)));
+                }
+            },
+            None => match contents()? {
+                SurfaceContents::Unpreserved => {
+                    return Ok(Some(Rect::from_size(viewport.size)));
+                }
+                SurfaceContents::Current | SurfaceContents::Outdated => {
+                    self.described = Some(described);
+                }
+            },
         }
         let damage = self.tracker.damage(shown, viewport);
         self.unpresented = damage;
