@@ -2,6 +2,7 @@
 use super::PipelineKey;
 use super::scoped::{PrepareConcurrency, try_map_with_workers};
 use super::shapes::DrawLayouts;
+use crate::FastHashMap;
 use crate::error::VulkanDrawError;
 use crate::program_modules::ValidatedProgram;
 use crate::spirv_programs::words;
@@ -10,7 +11,6 @@ use lavashell_draw_shaders::{
     DualSource, Program, ProgramBrushing, ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
 };
 use lavashell_vulkan::ShaderStage;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn validate_registered(
@@ -54,7 +54,7 @@ pub(super) fn validate_all_registered(
     dual_source: DualSource,
     programs: &ProgramLayer,
     concurrency: PrepareConcurrency,
-) -> Result<HashMap<ProgramId, Arc<ValidatedProgram>>, VulkanDrawError> {
+) -> Result<FastHashMap<ProgramId, Arc<ValidatedProgram>>, VulkanDrawError> {
     let entries: Vec<(ProgramId, &RegisteredProgram)> = programs.programs().collect();
     let workers = concurrency.workers_for(entries.len());
     let validated = try_map_with_workers(&entries, workers, |&(id, registered)| {

@@ -384,7 +384,7 @@ fn calibrated_costs_arriving_while_draining_are_published_and_reaped()
                 run: ProbeRun::Active,
             }),
             reaping_probe: None,
-            workloads: HashMap::new(),
+            workloads: crate::FastHashMap::default(),
             app_frame_pace: AppFramePace::default(),
             frames_since_evaluation: 0,
         }),

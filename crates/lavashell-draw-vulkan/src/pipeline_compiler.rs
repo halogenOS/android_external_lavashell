@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::pipelines::{PipelineKey, Pipelines};
 use crate::program_modules::ProgramModules;
+use crate::{FastHashMap, FastHashSet};
 use lavashell_actor::{
     Actor, Closed, Flow, JoinAttempt, Merge, MergeEffect, Receiver, Sender, Spawned, mailbox,
     spawn_background,
@@ -9,7 +10,7 @@ use lavashell_draw::DrawError;
 use lavashell_draw_shaders::ShaderProgram;
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::{GraphicsPipeline, WorkerPipelineCache};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,13 +52,13 @@ enum CompileFailure {
 
 struct PipelineCompiler {
     pipelines: Pipelines<Arc<WorkerPipelineCache>>,
-    modules: HashMap<ShaderProgram, ProgramModules>,
+    modules: FastHashMap<ShaderProgram, ProgramModules>,
     worker_cache: Arc<WorkerPipelineCache>,
     commands: Receiver<CompileCommand>,
     replies: Sender<CompileReply>,
     live: VecDeque<PipelineKey>,
     prebuild: VecDeque<PipelineKey>,
-    already_built: HashSet<PipelineKey>,
+    already_built: FastHashSet<PipelineKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +70,7 @@ enum CompilerRun {
 
 pub(crate) struct AsyncCompiler {
     worker: Option<CompilerLink>,
-    in_flight: HashMap<PipelineKey, CompilePriority>,
+    in_flight: FastHashMap<PipelineKey, CompilePriority>,
 }
 
 struct CompilerLink {
@@ -114,13 +115,13 @@ impl PipelineCompiler {
     ) -> Self {
         Self {
             pipelines,
-            modules: HashMap::new(),
+            modules: FastHashMap::default(),
             worker_cache,
             commands,
             replies,
             live: VecDeque::new(),
             prebuild: VecDeque::new(),
-            already_built: HashSet::new(),
+            already_built: FastHashSet::default(),
         }
     }
 
@@ -146,7 +147,7 @@ impl PipelineCompiler {
 
     fn prune_queue(
         queue: &mut VecDeque<PipelineKey>,
-        already_built: &HashSet<PipelineKey>,
+        already_built: &FastHashSet<PipelineKey>,
         pipelines: &Pipelines<Arc<WorkerPipelineCache>>,
     ) {
         queue.retain(|key| !already_built.contains(key) && !pipelines.is_built(*key));
@@ -253,7 +254,7 @@ impl AsyncCompiler {
     pub(crate) fn new() -> Self {
         Self {
             worker: None,
-            in_flight: HashMap::new(),
+            in_flight: FastHashMap::default(),
         }
     }
 
@@ -310,7 +311,7 @@ impl AsyncCompiler {
         if arrived.is_empty() {
             return Some(self);
         }
-        let mut completed = HashSet::new();
+        let mut completed = FastHashSet::with_hasher(*self.in_flight.hasher());
         let mut adopted = Vec::new();
         let mut built_count = 0_u64;
         let mut stopped_cache = None;

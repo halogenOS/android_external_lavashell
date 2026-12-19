@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod codes;
 
+use crate::FastHashSet;
 use crate::device_record::{DeviceRecordKey, RecordReader, Truncated};
 use crate::output_encode::OutputTexels;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
@@ -14,7 +15,6 @@ use lavashell_draw::MaskPrecision;
 use lavashell_draw_shaders::{BlendRoute, BlurStep, Brushing, Partition, ShaderGroup};
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::RecordedDrawnPipelines;
-use std::collections::HashSet;
 use std::mem;
 use std::num::TryFromIntError;
 
@@ -88,7 +88,7 @@ pub(crate) struct DrawnPipelinesStore {
     key: DeviceRecordKey,
     recorded: RecordedDrawnPipelines,
     observed_order: Vec<PersistablePipelineKey>,
-    observed: HashSet<PersistablePipelineKey>,
+    observed: FastHashSet<PersistablePipelineKey>,
     pending_prebuild: Vec<PersistablePipelineKey>,
     dirty: bool,
 }
@@ -243,7 +243,7 @@ pub(crate) fn decode_manifest(
     }
     let count = reader.u32_le()?;
     let mut keys = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     for _ in 0..count {
         let key = read_key(&mut reader)?;
         if !seen.insert(key) {

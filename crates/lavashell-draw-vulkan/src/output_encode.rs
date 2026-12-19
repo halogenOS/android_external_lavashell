@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::FastHashMap;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::{PipelineKey, Pipelines, SINGLE_IMAGE_BINDING, TargetFormat, render_pass};
 use crate::recorder::written_area;
@@ -14,7 +15,6 @@ use lavashell_vulkan::{
     AttachmentLoad, ColorFormat, DescriptorPool, DescriptorSet, Device, ImageFormat, Recording,
     RenderPass, RenderTarget, RenderTargetFramebuffer, SampledLayout, ShaderStage,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -233,7 +233,7 @@ pub(crate) struct SurfaceOutput {
 }
 
 #[derive(Default)]
-struct EncodePasses(HashMap<(OutputTexels, TargetPixels), Arc<RenderPass>>);
+struct EncodePasses(FastHashMap<(OutputTexels, TargetPixels), Arc<RenderPass>>);
 
 impl EncodePasses {
     fn pass(

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::FastHashSet;
 use crate::error::VulkanDrawError;
 use crate::frame_root::FrameRoot;
 use crate::output_encode::OutputImage;
@@ -15,8 +16,8 @@ use lavashell_draw::{
 };
 use lavashell_draw_gpu::{BlurJob, PassClear, RootStart, WorkingImages, WorkingSpace};
 use lavashell_draw_shaders::{Coverage, DualSource, MenuGroup, ShaderGroup};
+use lavashell_ids::FastHashBuilder;
 use lavashell_vulkan::{Device, Recording, RenderTarget};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,7 +366,7 @@ pub(crate) fn fall_back_unbuilt_specialized(
     pipelines: &Pipelines,
 ) -> Vec<PipelineKey> {
     let mut missing = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::with_hasher(FastHashBuilder::new());
     for step in steps {
         for run in step.runs_mut() {
             let Shading::Built(brushing, group) = run.shading else {

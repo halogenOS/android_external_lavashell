@@ -302,7 +302,7 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
     assert!(!wakes_rx.take_arrived()?.is_empty());
 
     let mut worker_pipelines = pipelines.sharing_shapes(worker_cache);
-    let mut modules = HashMap::new();
+    let mut modules = crate::FastHashMap::default();
     let curves_pipeline = worker_pipelines.prepare_with_modules(curves, &mut modules)?;
     replies_tx.deliver(CompileReply::Built(curves, curves_pipeline))?;
     let compiler = compiler
@@ -458,7 +458,7 @@ fn delivery_failure_drains_and_merges_already_arrived_replies() -> Result<(), Co
         Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let worker_cache = pipelines.worker_cache()?;
     let mut worker_pipelines = pipelines.sharing_shapes(Arc::clone(&worker_cache));
-    let mut modules = HashMap::new();
+    let mut modules = crate::FastHashMap::default();
     let rects_pipeline = worker_pipelines.prepare_with_modules(rects, &mut modules)?;
     let ControlledCompiler {
         compiler,

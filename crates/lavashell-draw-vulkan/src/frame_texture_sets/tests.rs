@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{FrameTextureSets, ReservedTextureSets, TextureLayout, TextureViews};
+use super::{
+    FrameTextureSets, ReservedTextureSets, TextureLayout, TextureViews, WrittenTextureSets,
+};
+use crate::FastHashMap;
 use crate::blank_texture::BlankTexture;
 use crate::error::VulkanDrawError;
 use crate::pipelines::{SetLayouts, WORKING_FORMAT};
@@ -7,7 +10,6 @@ use crate::resources::SetPool;
 use crate::test_device::{DeviceTestFailure, open_test_device};
 use ash::vk;
 use lavashell_vulkan::{DescriptorSet, Device, Image, ImageDescription, ImageView, Sampler};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const TEXTURES: TextureLayout = TextureLayout::Textures;
@@ -28,6 +30,7 @@ fn sampled_view(device: &Arc<Device>) -> Result<Arc<ImageView>, DeviceTestFailur
 struct TestPools {
     textures: SetPool,
     single_image: SetPool,
+    written: WrittenTextureSets,
     blank: BlankTexture,
     linear_sampler: Arc<Sampler>,
 }
@@ -38,6 +41,7 @@ impl TestPools {
         Ok(Self {
             textures: SetPool::new(Arc::clone(&layouts.textures)),
             single_image: SetPool::new(Arc::clone(&layouts.single_image)),
+            written: WrittenTextureSets::default(),
             blank: BlankTexture::new(device)?,
             linear_sampler: Sampler::linear_clamp(device).map_err(lavashell_vulkan::Error::from)?,
         })
@@ -47,12 +51,13 @@ impl TestPools {
         let reserved = ReservedTextureSets {
             textures: self.textures.reserve(sets)?,
             single_image: self.single_image.reserve(sets)?,
-            external: HashMap::new(),
+            external: FastHashMap::default(),
         };
         Ok(FrameTextureSets::new(
             Arc::clone(self.blank.view()),
             Arc::clone(&self.linear_sampler),
             reserved,
+            &mut self.written,
         ))
     }
 }
@@ -179,6 +184,32 @@ fn a_view_made_after_an_earlier_view_was_dropped_never_shares_the_set_of_the_ear
         written.push(sets.set(TEXTURES, &mask_of(&page))?);
     }
     assert_distinct(&written);
+    Ok(())
+}
+
+#[test]
+fn dropping_frame_texture_sets_clears_entries_and_preserves_capacity_for_the_next_frame()
+-> Result<(), DeviceTestFailure> {
+    let device = open_test_device()?;
+    let page = sampled_view(&device)?;
+    let mut pools = TestPools::new(&device)?;
+    {
+        let mut sets = pools.reserving(4)?;
+        let first = sets.set(TEXTURES, &mask_of(&page))?;
+        let repeated = sets.set(TEXTURES, &mask_of(&page))?;
+        assert!(Arc::ptr_eq(&first, &repeated));
+    }
+    assert!(pools.written.entries.is_empty());
+    let retained = pools.written.entries.capacity();
+    assert!(retained >= 8);
+    {
+        let mut sets = pools.reserving(4)?;
+        let first = sets.set(TEXTURES, &mask_of(&page))?;
+        let repeated = sets.set(TEXTURES, &mask_of(&page))?;
+        assert!(Arc::ptr_eq(&first, &repeated));
+        assert_eq!(sets.written.entries.capacity(), retained);
+    }
+    assert!(pools.written.entries.is_empty());
     Ok(())
 }
 

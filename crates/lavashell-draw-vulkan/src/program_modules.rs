@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::FastHashMap;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::external_layouts::EXTERNAL_PAIR;
 use crate::spirv_programs::{combining_fragment_module, fragment_module, stage_module};
@@ -8,7 +9,6 @@ use lavashell_vulkan::{
     Blend, Device, GraphicsPipeline, GraphicsPipelineSpec, ImageSamplerPair, PipelineCacheRef,
     PipelineLayout, RenderPass, ShaderModule, ShaderPrecision, ShaderStage, ValidatedShaderWords,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ pub(crate) struct ValidatedProgram {
     program: ShaderProgram,
     vertex_entry: &'static str,
     vertex: ValidatedShaderWords,
-    fragments: HashMap<&'static str, ValidatedShaderWords>,
+    fragments: FastHashMap<&'static str, ValidatedShaderWords>,
 }
 
 #[derive(Clone)]
@@ -38,8 +38,8 @@ pub(crate) struct PipelineShape<'shape> {
 
 pub(crate) struct ProgramModules {
     words: ProgramWords,
-    vertices: HashMap<&'static str, ShaderModule>,
-    fragments: HashMap<(&'static str, ShaderPrecision), ShaderModule>,
+    vertices: FastHashMap<&'static str, ShaderModule>,
+    fragments: FastHashMap<(&'static str, ShaderPrecision), ShaderModule>,
 }
 
 impl ValidatedProgram {
@@ -47,7 +47,7 @@ impl ValidatedProgram {
         program: ShaderProgram,
         vertex_entry: &'static str,
         vertex: ValidatedShaderWords,
-        fragments: HashMap<&'static str, ValidatedShaderWords>,
+        fragments: FastHashMap<&'static str, ValidatedShaderWords>,
     ) -> Self {
         Self {
             program,
@@ -100,7 +100,7 @@ impl ValidatedProgram {
 impl ProgramWords {
     pub(crate) fn of(
         program: ShaderProgram,
-        registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
+        registered: &FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     ) -> Result<Self, DrawError> {
         let target = ShaderTarget::VULKAN;
         let parsed =
@@ -179,8 +179,8 @@ impl ProgramModules {
     pub(crate) fn new(words: ProgramWords) -> Self {
         Self {
             words,
-            vertices: HashMap::new(),
-            fragments: HashMap::new(),
+            vertices: FastHashMap::default(),
+            fragments: FastHashMap::default(),
         }
     }
 

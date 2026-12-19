@@ -11,6 +11,7 @@ use crate::external_layouts::{ExternalBuild, ExternalLayouts, ExternalRoute};
 use crate::output_encode::OutputTexels;
 use crate::program_modules::{PipelineShape, ProgramModules, ProgramWords, ValidatedProgram};
 use crate::steps::Shading;
+use crate::{FastHashMap, FastHashSet};
 use lavashell_draw::{DrawError, MaskPrecision, ProgramId, ProgramLayer};
 use lavashell_draw_gpu::ProgramSupport;
 use lavashell_draw_shaders::{
@@ -30,7 +31,6 @@ pub(crate) use shapes::{
     WORKING_FORMAT, placed_set_layouts, render_pass,
 };
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -70,8 +70,8 @@ pub(crate) struct Pipelines<C = PipelineCache> {
     built_count: u64,
     shapes: Arc<PipelineShapes>,
     external: ExternalLayouts,
-    registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
-    built: HashMap<PipelineKey, Arc<GraphicsPipeline>>,
+    registered: FastHashMap<ProgramId, Arc<ValidatedProgram>>,
+    built: FastHashMap<PipelineKey, Arc<GraphicsPipeline>>,
 }
 
 impl PipelineKey {
@@ -184,7 +184,7 @@ impl Pipelines<PipelineCache> {
             cache,
             PrepareConcurrency::Sequential,
             Arc::clone(&self.shapes),
-            HashMap::new(),
+            FastHashMap::with_hasher(*self.registered.hasher()),
         )
     }
 
@@ -261,7 +261,7 @@ impl Pipelines<PipelineCache> {
         &mut self,
         keys: impl IntoIterator<Item = PipelineKey>,
     ) -> (Vec<ResolvedPipeline>, Option<DrawError>) {
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::with_hasher(*self.built.hasher());
         let mut resolved = Vec::new();
         for key in keys {
             if self.built.contains_key(&key) || !seen.insert(key) {
@@ -280,7 +280,7 @@ impl Pipelines<Arc<WorkerPipelineCache>> {
     pub(crate) fn prepare_with_modules(
         &mut self,
         key: PipelineKey,
-        modules: &mut HashMap<ShaderProgram, ProgramModules>,
+        modules: &mut FastHashMap<ShaderProgram, ProgramModules>,
     ) -> Result<Arc<GraphicsPipeline>, DrawError> {
         if let Some(existing) = self.built.get(&key) {
             return Ok(Arc::clone(existing));
@@ -313,7 +313,7 @@ impl<C: PipelineCacheHandle> Pipelines<C> {
         cache: C,
         concurrency: PrepareConcurrency,
         shapes: Arc<PipelineShapes>,
-        registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
+        registered: FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     ) -> Self {
         Self {
             cache,
@@ -322,7 +322,7 @@ impl<C: PipelineCacheHandle> Pipelines<C> {
             shapes,
             external: ExternalLayouts::default(),
             registered,
-            built: HashMap::new(),
+            built: FastHashMap::default(),
         }
     }
 

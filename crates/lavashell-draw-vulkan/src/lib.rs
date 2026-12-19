@@ -47,16 +47,19 @@ use drawn_pipelines::DrawnPipelinesStore;
 use lavashell_actor::Outlet;
 use lavashell_draw::ProgramLayer;
 use lavashell_draw_shaders::Partition;
-use lavashell_ids::SurfaceKey;
+use lavashell_ids::{FastHashBuilder, SurfaceKey};
 use lavashell_vulkan::{PipelineCache, ShaderProbes};
 use pipelines::Pipelines;
 use render_target::RenderSurface;
 use shader_calibration::CalibrationStore;
 use shader_routing::ShaderRouting;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const BACKEND_NAME: &str = "vulkan";
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastHashBuilder>;
+pub(crate) type FastHashSet<T> = HashSet<T, FastHashBuilder>;
 
 #[derive(Default)]
 pub(crate) struct BackendStores<'a> {
@@ -67,7 +70,7 @@ pub(crate) struct BackendStores<'a> {
 
 pub struct VulkanDrawBackend {
     resources: DrawResources,
-    renders: HashMap<SurfaceKey, RenderSurface>,
+    renders: FastHashMap<SurfaceKey, RenderSurface>,
 }
 
 impl VulkanDrawBackend {
@@ -103,7 +106,7 @@ impl VulkanDrawBackend {
     ) -> Result<Self, VulkanDrawError> {
         Ok(Self {
             resources: DrawResources::new(pipelines, routing, pipeline_cache)?,
-            renders: HashMap::new(),
+            renders: FastHashMap::default(),
         })
     }
 

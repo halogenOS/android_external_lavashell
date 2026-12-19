@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::BACKEND_NAME;
 use crate::blank_texture::BlankTexture;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::frame_path::{
@@ -23,6 +22,7 @@ use crate::staged_uploads::{SpaceWrites, StagedUploads};
 use crate::steps::FrameData;
 use crate::surface_state::{ResidentRoot, RootCommit, SurfaceImages, WorkingRoot};
 use crate::uploaded_images::{FrameImages, UploadedImages};
+use crate::{BACKEND_NAME, FastHashMap};
 use lavashell_actor::Outlet;
 use lavashell_draw::{
     CompletedFrame, DrawError, ExecutionPlan, ExternalImageId, FrameId, FrameMetrics,
@@ -34,13 +34,12 @@ use lavashell_draw_gpu::{
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_error_chain::message_chain;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
-use lavashell_ids::IdCounter;
+use lavashell_ids::{FastHashBuilder, IdCounter};
 use lavashell_vulkan::ExternalSampling;
 use lavashell_vulkan::{
     BoundExternalImage, Commands, Device, DeviceQueue, ExternalBindings, GpuTimer, Recorded,
     Recording, SpanEdge, SubmissionId, TimestampClock,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,7 +65,7 @@ pub(crate) struct SurfaceFrame<'surface> {
     pub(crate) path_tiles: &'surface mut PathTileCache,
 }
 
-pub(crate) type FrameExternals = HashMap<ExternalImageId, BoundExternalImage>;
+pub(crate) type FrameExternals = FastHashMap<ExternalImageId, BoundExternalImage>;
 
 struct RecordingInputs<'frame> {
     commands: Commands,
@@ -539,6 +538,7 @@ impl DrawResources {
         }
         let recorder = walker.recorder();
         let (step_passes, step_draws) = (recorder.passes, recorder.draws);
+        drop(walker);
         let (end_passes, end_draws) =
             path.finish_output(&mut recording, &self.pipelines, root, plan)?;
         if let Some(frame_timer) = &timer
@@ -594,13 +594,14 @@ fn bound_externals(
     bindings: &ExternalBindings,
     uses: &[ExternalImageId],
 ) -> Result<FrameExternals, DrawError> {
-    (uses.iter())
-        .map(|image| {
-            let bound = (bindings.get(image))
-                .ok_or_else(|| DrawError::UnboundExternalImage(image.clone()))?;
-            Ok((image.clone(), bound.clone()))
-        })
-        .collect()
+    let mut externals =
+        FrameExternals::with_capacity_and_hasher(uses.len(), FastHashBuilder::new());
+    for image in uses {
+        let bound =
+            (bindings.get(image)).ok_or_else(|| DrawError::UnboundExternalImage(image.clone()))?;
+        externals.extend([(image.clone(), bound.clone())]);
+    }
+    Ok(externals)
 }
 
 fn stamp_spans(

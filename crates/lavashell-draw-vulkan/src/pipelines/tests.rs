@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{PipelineKey, Pipelines, ResolvedPipeline, TargetFormat};
+use crate::FastHashMap;
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
     DeviceTestFailure, create_render_target, open_test_device_and_queue, open_test_device_with,
@@ -17,7 +18,7 @@ use lavashell_draw_shaders::{
 use lavashell_enum_values::FlagSet;
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::{DeviceFeature, Features, PipelineCache, ShaderPrecision};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -285,7 +286,7 @@ fn sharing_shapes_shares_pipeline_shapes_and_drops_shader_modules_after_prepare(
     let device_refs_before = Arc::strong_count(shared.device());
     let worker_key =
         PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba8Srgb);
-    let mut modules = HashMap::new();
+    let mut modules = FastHashMap::default();
     let built_pipeline = shared.prepare_with_modules(worker_key, &mut modules)?;
     assert!(Arc::ptr_eq(&built_pipeline, shared.pipeline(worker_key)?));
     drop(modules);

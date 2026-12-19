@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::PipelineKey;
 use super::scoped::{map_with_workers, run_cache_chunks};
+use crate::FastHashMap;
 use crate::error::VulkanDrawError;
 use crate::program_modules::{ProgramWords, ValidatedProgram, create_pipeline};
 use lavashell_draw::{DrawError, ProgramId};
@@ -9,7 +10,6 @@ use lavashell_vulkan::{
     Blend, Device, GraphicsPipeline, PipelineCache, PipelineCacheRef, PipelineLayout, RenderPass,
     ShaderModule, ShaderPrecision,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -64,7 +64,7 @@ struct CompiledBatch {
 }
 
 fn intern_slot<K: Eq + Hash, V>(
-    slots: &mut HashMap<K, usize>,
+    slots: &mut FastHashMap<K, usize>,
     items: &mut Vec<V>,
     key: K,
     value: V,
@@ -81,9 +81,9 @@ fn intern_slot<K: Eq + Hash, V>(
 
 fn plan_batch(resolved: &[ResolvedPipeline], dual_source: DualSource) -> BatchPlan {
     let mut programs = Vec::new();
-    let mut program_slots = HashMap::new();
+    let mut program_slots = FastHashMap::default();
     let mut stages = Vec::new();
-    let mut stage_slots = HashMap::new();
+    let mut stage_slots = FastHashMap::default();
     let mut pipeline_stages = Vec::with_capacity(resolved.len());
     for target in resolved {
         let program = target.key.program();
@@ -147,7 +147,7 @@ fn compile_stage(
 fn compile_batch_modules(
     device: &Arc<Device>,
     dual_source: DualSource,
-    registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
+    registered: &FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     resolved: &[ResolvedPipeline],
     workers: NonZeroUsize,
 ) -> CompiledBatch {
@@ -224,7 +224,7 @@ fn build_chunk(
 pub(super) fn prepare_batch(
     cache: &mut PipelineCache,
     dual_source: DualSource,
-    registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
+    registered: &FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     resolved: &[ResolvedPipeline],
     workers: NonZeroUsize,
 ) -> BatchBuild {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::FastHashMap;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::external_layouts::EXTERNAL_BINDING;
 use crate::pipelines::SINGLE_IMAGE_BINDING;
@@ -8,7 +9,6 @@ use lavashell_draw_shaders::{ShaderResource, TextureSlot};
 use lavashell_vulkan::{
     DescriptorSet, ExternalSampling, ImageView, RenderTarget, SampledLayout, Sampler,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ pub(crate) struct TextureViews<View> {
 pub(crate) struct ReservedTextureSets<'pool> {
     pub(crate) textures: ReservedSets<'pool>,
     pub(crate) single_image: ReservedSets<'pool>,
-    pub(crate) external: HashMap<ExternalSampling, ReservedSets<'pool>>,
+    pub(crate) external: FastHashMap<ExternalSampling, ReservedSets<'pool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,11 +44,28 @@ enum WrittenSet {
     SingleImage(usize),
 }
 
+#[derive(Default)]
+pub(crate) struct WrittenTextureSets {
+    entries: FastHashMap<WrittenSet, Arc<DescriptorSet>>,
+}
+
 pub(crate) struct FrameTextureSets<'pool> {
     blank: Arc<ImageView>,
     linear_sampler: Arc<Sampler>,
     reserved: ReservedTextureSets<'pool>,
-    written: HashMap<WrittenSet, Arc<DescriptorSet>>,
+    written: &'pool mut WrittenTextureSets,
+}
+
+impl ReservedTextureSets<'_> {
+    fn total_sets(&self) -> usize {
+        self.textures.remaining()
+            + self.single_image.remaining()
+            + self
+                .external
+                .values()
+                .map(ReservedSets::remaining)
+                .sum::<usize>()
+    }
 }
 
 impl TextureLayout {
@@ -104,12 +121,15 @@ impl<'pool> FrameTextureSets<'pool> {
         blank: Arc<ImageView>,
         linear_sampler: Arc<Sampler>,
         reserved: ReservedTextureSets<'pool>,
+        written: &'pool mut WrittenTextureSets,
     ) -> Self {
+        written.entries.clear();
+        written.entries.reserve(reserved.total_sets());
         Self {
             blank,
             linear_sampler,
             reserved,
-            written: HashMap::new(),
+            written,
         }
     }
 
@@ -119,7 +139,7 @@ impl<'pool> FrameTextureSets<'pool> {
         views: &TextureViews<&Arc<ImageView>>,
     ) -> Result<Arc<DescriptorSet>, VulkanDrawError> {
         let written = WrittenSet::Draw(layout, views.map(|view| Arc::as_ptr(view).addr()));
-        let missing = match self.written.entry(written) {
+        let missing = match self.written.entries.entry(written) {
             Entry::Occupied(written) => return Ok(Arc::clone(written.get())),
             Entry::Vacant(missing) => missing,
         };
@@ -154,6 +174,7 @@ impl<'pool> FrameTextureSets<'pool> {
     ) -> Result<Arc<DescriptorSet>, VulkanDrawError> {
         let missing = match self
             .written
+            .entries
             .entry(WrittenSet::SingleImage(Arc::as_ptr(view).addr()))
         {
             Entry::Occupied(written) => return Ok(Arc::clone(written.get())),
@@ -173,6 +194,12 @@ impl<'pool> FrameTextureSets<'pool> {
         (set.write_render_target(SINGLE_IMAGE_BINDING, target, SampledLayout::ShaderReadOnly))
             .map_err(VulkanDrawError::at(BackendStep::BindFrameData))?;
         Ok(Arc::new(set))
+    }
+}
+
+impl Drop for FrameTextureSets<'_> {
+    fn drop(&mut self) {
+        self.written.entries.clear();
     }
 }
 

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{BackendStep, VulkanDrawError};
-use crate::frame_texture_sets::{FrameTextureSets, ReservedTextureSets, TextureLayout};
+use crate::frame_texture_sets::{
+    FrameTextureSets, ReservedTextureSets, TextureLayout, WrittenTextureSets,
+};
 use crate::pipelines::{Pipelines, SetLayouts};
 use crate::resources::{GrowingBuffer, ReservedSets, SetPool};
-use crate::steps::{FrameData, Step};
+use crate::steps::{FrameData, ImageTexture, Step};
+use crate::{FastHashMap, FastHashSet};
 use lavashell_draw::{
     DrawError, FrameId, FrameSlotReadiness, FrameTimings, FramesInFlight, PassTiming, TimingLabel,
 };
-use lavashell_draw_gpu::{BufferGrowth, CountedValue, TimedSpan};
+use lavashell_draw_gpu::{AtlasPage, BufferGrowth, CountedValue, TimedSpan};
 use lavashell_draw_shaders::ShaderResource;
 use lavashell_vulkan::{
     Buffer, Commands, DescriptorSet, Device, DeviceQueue, ExternalSampling, GpuTimer, ImageView,
     SpanTime, Status, Submitted, TimestampClock,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,12 +34,19 @@ pub(crate) struct FrameBindings<'pool> {
     pub(crate) blur: ReservedSets<'pool>,
 }
 
-#[derive(Default)]
 struct SetCounts {
     textures: usize,
     single_image: usize,
-    external: HashMap<ExternalSampling, usize>,
+    external: FastHashMap<ExternalSampling, usize>,
     blur: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct NoLayerRun {
+    layout: TextureLayout,
+    mask: Option<AtlasPage>,
+    image: Option<ImageTexture>,
+    reads_destination: bool,
 }
 
 struct BoundFrameSet {
@@ -54,7 +64,7 @@ struct SetPools {
     frame: SetPool,
     textures: SetPool,
     single_image: SetPool,
-    external: HashMap<ExternalSampling, SetPool>,
+    external: FastHashMap<ExternalSampling, SetPool>,
     blur: SetPool,
 }
 
@@ -79,6 +89,8 @@ struct SlotTimes {
 pub(crate) struct FrameSlot {
     buffers: FrameBuffers,
     pools: SetPools,
+    written_sets: WrittenTextureSets,
+    no_layer_runs: FastHashSet<NoLayerRun>,
     timer: Option<Arc<GpuTimer>>,
     times: Option<SlotTimes>,
     frame: u64,
@@ -99,9 +111,14 @@ pub(crate) struct FrameSlots {
 }
 
 impl SetCounts {
-    fn of(steps: &[Step]) -> Self {
-        let mut counts = Self::default();
-        let mut over_no_layer = HashSet::new();
+    fn of(steps: &[Step], over_no_layer: &mut FastHashSet<NoLayerRun>) -> Self {
+        over_no_layer.clear();
+        let mut counts = Self {
+            textures: 0,
+            single_image: 0,
+            external: FastHashMap::with_hasher(*over_no_layer.hasher()),
+            blur: 0,
+        };
         for step in steps {
             for run in step.runs() {
                 let Some(layout) = TextureLayout::of(run) else {
@@ -109,7 +126,12 @@ impl SetCounts {
                 };
                 let reads_destination = run.route.reads_destination();
                 if run.shading.samples_a_layer()
-                    || over_no_layer.insert((layout, run.mask, &run.image, reads_destination))
+                    || over_no_layer.insert(NoLayerRun {
+                        layout,
+                        mask: run.mask,
+                        image: run.image.clone(),
+                        reads_destination,
+                    })
                 {
                     counts.add(layout);
                 }
@@ -119,6 +141,7 @@ impl SetCounts {
                 .map(|job| job.pass_sequence().len())
                 .sum::<usize>();
         }
+        over_no_layer.clear();
         counts
     }
 
@@ -158,9 +181,11 @@ impl FrameSlot {
                 frame: pool(&sets.frame),
                 textures: pool(&sets.textures),
                 single_image: pool(&sets.single_image),
-                external: HashMap::new(),
+                external: FastHashMap::default(),
                 blur: pool(&sets.blur),
             },
+            written_sets: WrittenTextureSets::default(),
+            no_layer_runs: FastHashSet::default(),
             timer: None,
             times: None,
             frame: 0,
@@ -328,7 +353,7 @@ impl FrameSlot {
         Ok(PreparedBindings {
             frame_set,
             words: Arc::clone(space),
-            counts: SetCounts::of(&frame.steps),
+            counts: SetCounts::of(&frame.steps, &mut self.no_layer_runs),
         })
     }
 
@@ -351,12 +376,15 @@ impl FrameSlot {
             })
             .collect::<Result<_, VulkanDrawError>>()?;
         self.pools.external.extend(missing);
-        let external = (self.pools.external.iter_mut())
-            .filter_map(|(&sampling, pool)| {
-                let sets = *counts.external.get(&sampling)?;
-                Some(pool.reserve(sets).map(|reserved| (sampling, reserved)))
-            })
-            .collect::<Result<_, VulkanDrawError>>()?;
+        let mut external = FastHashMap::with_capacity_and_hasher(
+            counts.external.len(),
+            *self.pools.external.hasher(),
+        );
+        for (&sampling, pool) in &mut self.pools.external {
+            if let Some(&sets) = counts.external.get(&sampling) {
+                external.extend([(sampling, pool.reserve(sets)?)]);
+            }
+        }
         let reserved = ReservedTextureSets {
             textures: self.pools.textures.reserve(counts.textures)?,
             single_image: self.pools.single_image.reserve(counts.single_image)?,
@@ -369,6 +397,7 @@ impl FrameSlot {
                 Arc::clone(blank),
                 Arc::clone(&pipelines.shapes().linear_sampler),
                 reserved,
+                &mut self.written_sets,
             ),
             blur: self.pools.blur.reserve(counts.blur)?,
         })

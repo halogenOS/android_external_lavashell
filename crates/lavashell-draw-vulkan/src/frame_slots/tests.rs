@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{FrameSlots, SetCounts, SlotAvailability};
+use crate::FastHashSet;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::SetLayouts;
-use crate::steps::{DrawRun, ImageTexture, Shading};
+use crate::steps::{DrawRun, ImageTexture, Shading, Step};
 use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
 use lavashell_draw::{
     AtlasFormat, ExternalImageId, FrameId, ImageHandle, PixelExtent, TimingLabel, WorkingImage,
@@ -127,6 +128,13 @@ fn reclaim_finished_removes_a_completed_slot_when_reading_its_timings_fails()
     Ok(())
 }
 
+fn counts_of(steps: &[Step]) -> SetCounts {
+    let mut scratch = FastHashSet::default();
+    let counts = SetCounts::of(steps, &mut scratch);
+    assert!(scratch.is_empty());
+    counts
+}
+
 #[test]
 fn a_frame_reserves_a_single_image_set_for_every_copy_pass_beside_the_texture_sets_of_its_runs() {
     let steps = [
@@ -134,7 +142,7 @@ fn a_frame_reserves_a_single_image_set_for_every_copy_pass_beside_the_texture_se
         backdrop(fades([reading(), blended()]), blended()),
         composite(Some(blended()), reading()),
     ];
-    let counts = SetCounts::of(&steps);
+    let counts = counts_of(&steps);
     let copies = 1 + (2 + 1) + (1 + 1);
     let blended_runs = 1 + 1 + 1;
     let reading_runs = 1 + 1;
@@ -178,7 +186,20 @@ fn glyph_runs_reserve_one_set_for_each_atlas_page_they_sample_across_steps() {
         geometry(drawn([0, 1, 2, 0, 1, 2, 2, 0].map(glyphs_on))),
         geometry(drawn([1, 0, 3].map(glyphs_on))),
     ];
-    assert_eq!(SetCounts::of(&steps).textures, 4);
+    assert_eq!(counts_of(&steps).textures, 4);
+}
+
+#[test]
+fn counting_runs_reuses_no_layer_scratch_without_retaining_entries() {
+    let steps = [geometry(drawn([0, 1, 2, 3].map(glyphs_on)))];
+    let mut scratch = FastHashSet::default();
+    assert_eq!(SetCounts::of(&steps, &mut scratch).textures, 4);
+    assert!(scratch.is_empty());
+    let retained = scratch.capacity();
+    assert!(retained >= 4);
+    assert_eq!(SetCounts::of(&steps, &mut scratch).textures, 4);
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.capacity(), retained);
 }
 
 #[test]
@@ -207,7 +228,7 @@ fn image_runs_reserve_one_set_for_each_image_and_page_they_sample_together()
     ]))];
     let images = 2;
     let pages_with_images = 3;
-    assert_eq!(SetCounts::of(&steps).textures, images + pages_with_images);
+    assert_eq!(counts_of(&steps).textures, images + pages_with_images);
     Ok(())
 }
 
@@ -227,7 +248,7 @@ fn external_runs_reserve_one_set_for_each_external_image_they_sample() {
         geometry(drawn([external(&first), external(&second)])),
         geometry(drawn([external(&first)])),
     ];
-    assert_eq!(SetCounts::of(&steps).external.get(&sampled), Some(&2));
+    assert_eq!(counts_of(&steps).external.get(&sampled), Some(&2));
 }
 
 #[test]
@@ -235,7 +256,7 @@ fn runs_reading_their_destination_share_sets_per_page_and_reserve_a_single_image
     let steps = [geometry(drawn(
         [0, 0, 1, 0].map(|index| reading_its_destination(glyphs_on(index))),
     ))];
-    let counts = SetCounts::of(&steps);
+    let counts = counts_of(&steps);
     assert_eq!(counts.textures, 2);
     assert_eq!(counts.single_image, 4);
 }
@@ -247,7 +268,7 @@ fn one_atlas_page_sampled_with_and_without_the_destination_reserves_a_set_for_ea
         reading_its_destination(glyphs_on(0)),
         glyphs_on(0),
     ]))];
-    assert_eq!(SetCounts::of(&steps).textures, 2);
+    assert_eq!(counts_of(&steps).textures, 2);
 }
 
 #[test]
@@ -257,7 +278,7 @@ fn every_run_over_a_layer_reserves_a_set_of_its_own_even_beside_identical_runs()
         runs: vec![blended(), blended()],
     };
     let steps = [geometry([program])];
-    let counts = SetCounts::of(&steps);
+    let counts = counts_of(&steps);
     let over_a_layer = 1 + 1 + 2;
     let copied_view_below = 1;
     assert_eq!(counts.textures, over_a_layer);

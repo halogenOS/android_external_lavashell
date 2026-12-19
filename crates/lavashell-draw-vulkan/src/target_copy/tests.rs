@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::CopyPass;
+use crate::FastHashMap;
 use crate::blank_texture::BlankTexture;
 use crate::error::VulkanDrawError;
-use crate::frame_texture_sets::{FrameTextureSets, ReservedTextureSets};
+use crate::frame_texture_sets::{FrameTextureSets, ReservedTextureSets, WrittenTextureSets};
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat, WORKING_FORMAT};
 use crate::recorder::DrawTarget;
 use crate::recorder::rect_of;
@@ -23,7 +24,6 @@ use lavashell_vulkan::{
     Commands, CopyExtent, CopyRegion, Device, DeviceQueue, Features, HeldImage, PipelineCache,
     Recording, Sampler,
 };
-use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -105,6 +105,7 @@ fn copy_pipelines(device: &Arc<Device>) -> Result<Pipelines, DeviceTestFailure> 
 struct CopyPools {
     textures: SetPool,
     single_image: SetPool,
+    written: WrittenTextureSets,
     blank: BlankTexture,
     linear_sampler: Arc<Sampler>,
 }
@@ -115,6 +116,7 @@ impl CopyPools {
         Ok(Self {
             textures: SetPool::new(Arc::clone(&sets.textures)),
             single_image: SetPool::new(Arc::clone(&sets.single_image)),
+            written: WrittenTextureSets::default(),
             blank: BlankTexture::new(pipelines.device())?,
             linear_sampler: Arc::clone(&pipelines.shapes().linear_sampler),
         })
@@ -124,12 +126,13 @@ impl CopyPools {
         let reserved = ReservedTextureSets {
             textures: self.textures.reserve(0)?,
             single_image: self.single_image.reserve(1)?,
-            external: HashMap::new(),
+            external: FastHashMap::default(),
         };
         Ok(FrameTextureSets::new(
             Arc::clone(self.blank.view()),
             Arc::clone(&self.linear_sampler),
             reserved,
+            &mut self.written,
         ))
     }
 }

@@ -119,7 +119,7 @@ fn manifest_round_trips_every_persistable_pipeline_key_variant() -> Result<(), M
     }
 
     let mut unique = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     for key in keys {
         if seen.insert(key) {
             unique.push(key);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::FastHashMap;
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::placed_set_layouts;
 use crate::texture_slots::texture_layout_bindings;
@@ -10,7 +11,6 @@ use lavashell_vulkan::{
     DescriptorSetLayout, Device, ExternalSampler, ExternalSampling, ImageSamplerPair,
     PipelineLayout, PushConstantRange, ResourceSlot, ShaderStage, ShaderStages,
 };
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
@@ -43,7 +43,7 @@ struct SampledThrough {
 
 #[derive(Default)]
 pub(crate) struct ExternalLayouts {
-    sets: HashMap<ExternalSampling, SampledThrough>,
+    sets: FastHashMap<ExternalSampling, SampledThrough>,
 }
 
 impl SampledThrough {

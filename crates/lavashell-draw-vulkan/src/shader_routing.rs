@@ -5,11 +5,11 @@ use crate::drawn_pipelines::DrawnPipelinesStore;
 use crate::pipeline_compiler::AsyncCompiler;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
 use crate::shader_calibration::{CalibrationStore, ProbeReply, ProbeRequest, StoredCalibration};
+use crate::{FastHashMap, FastHashSet};
 use lavashell_draw_gpu::{CostTable, PieceRouting, WorkloadTracker};
 use lavashell_draw_shaders::Partition;
 use lavashell_vulkan::ShaderProbes;
 use probe_link::{ProbeLink, merge_probe_cache};
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ struct Calibration {
     store: CalibrationStore,
     state: CalibrationState,
     reaping_probe: Option<ProbeLink>,
-    workloads: HashMap<TargetFormat, WorkloadTracker>,
+    workloads: FastHashMap<TargetFormat, WorkloadTracker>,
     app_frame_pace: AppFramePace,
     frames_since_evaluation: u32,
 }
@@ -54,7 +54,7 @@ struct AppFramePace {
 
 struct PendingPartitionSwitch {
     partition: Arc<Partition>,
-    keys: HashSet<PipelineKey>,
+    keys: FastHashSet<PipelineKey>,
 }
 
 enum CalibrationState {
@@ -181,7 +181,7 @@ impl ShaderRouting {
                     pending_switch: None,
                 },
                 reaping_probe: None,
-                workloads: HashMap::new(),
+                workloads: FastHashMap::default(),
                 app_frame_pace: AppFramePace::default(),
                 frames_since_evaluation: 0,
             }),
@@ -189,7 +189,7 @@ impl ShaderRouting {
                 store,
                 state: CalibrationState::BeforeAFinishedFrame,
                 reaping_probe: None,
-                workloads: HashMap::new(),
+                workloads: FastHashMap::default(),
                 app_frame_pace: AppFramePace::default(),
                 frames_since_evaluation: 0,
             }),
@@ -565,7 +565,7 @@ impl CalibrationState {
         self,
         pipelines: &mut Pipelines,
         partition: &Partition,
-        workloads: &HashMap<TargetFormat, WorkloadTracker>,
+        workloads: &FastHashMap<TargetFormat, WorkloadTracker>,
         compiler: &mut Option<AsyncCompiler>,
         progress: FrameProgress,
         app_frame_pace: &AppFramePace,
@@ -601,7 +601,7 @@ impl CalibrationState {
                         pending_switch: None,
                     });
                 };
-                let mut required = HashSet::new();
+                let mut required = FastHashSet::with_hasher(*workloads.hasher());
                 let mut to_prebuild = Vec::new();
                 for (&format, workload) in workloads {
                     for drawn in workload.drawn() {

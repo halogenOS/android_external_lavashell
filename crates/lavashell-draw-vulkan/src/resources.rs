@@ -151,6 +151,13 @@ impl SetPool {
 }
 
 impl ReservedSets<'_> {
+    pub(crate) const fn remaining(&self) -> usize {
+        match &self.unallocated {
+            Some((_, left)) => left.get(),
+            None => 0,
+        }
+    }
+
     pub(crate) fn allocate(&mut self) -> Result<DescriptorSet, VulkanDrawError> {
         let (pool, left) =
             (self.unallocated.as_mut()).ok_or(VulkanDrawError::UnreservedDescriptorSet)?;
