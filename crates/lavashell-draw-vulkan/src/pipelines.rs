@@ -19,8 +19,8 @@ use lavashell_draw_shaders::{
     ShaderGroup, ShaderProgram, VS_INDEXED_ENTRY,
 };
 use lavashell_vulkan::{
-    AttachmentLoad, Device, GraphicsPipeline, PipelineCache, PipelineCacheMerge, PipelineCacheRef,
-    ShaderPrecision, WorkerPipelineCache,
+    AttachmentLoad, Device, GraphicsPipeline, PipelineCache, PipelineCacheMerge, ShaderPrecision,
+    WorkerPipelineCache,
 };
 use prepare::{ResolvedPipeline, prepare_batch};
 use registered::validate_all_registered;
@@ -50,26 +50,17 @@ pub(crate) enum PipelineKey {
 
 pub(crate) trait PipelineCacheHandle {
     fn device(&self) -> &Arc<Device>;
-    fn cache_ref(&self) -> PipelineCacheRef<'_>;
 }
 
 impl PipelineCacheHandle for PipelineCache {
     fn device(&self) -> &Arc<Device> {
         Self::device(self)
     }
-
-    fn cache_ref(&self) -> PipelineCacheRef<'_> {
-        Self::cache_ref(self)
-    }
 }
 
 impl PipelineCacheHandle for Arc<WorkerPipelineCache> {
     fn device(&self) -> &Arc<Device> {
         WorkerPipelineCache::device(self)
-    }
-
-    fn cache_ref(&self) -> PipelineCacheRef<'_> {
-        WorkerPipelineCache::cache_ref(self)
     }
 }
 
