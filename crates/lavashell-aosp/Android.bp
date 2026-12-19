@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library {
+    name: "liblavashell_aosp",
+    crate_name: "lavashell_aosp",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "libash_0_38",
+        "libjni_0_22",
+        "liblavashell_actor",
+        "liblavashell_aosp_host",
+        "liblavashell_core",
+        "liblavashell_draw",
+        "liblavashell_draw_fonts",
+        "liblavashell_error_chain",
+        "liblavashell_platform",
+        "liblavashell_renderer",
+        "liblavashell_renderer_vulkan",
+        "liblavashell_store",
+        "liblavashell_vulkan",
+        "liblog_rust",
+        "libndk",
+        "libndk_sys_0_6",
+        "libnum_traits",
+        "librustix",
+        "libthiserror",
+    ],
+    apex_available: ["//apex_available:platform"],
+    min_sdk_version: "29",
+}

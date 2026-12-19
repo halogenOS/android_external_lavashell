@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library_host {
+    name: "liblavashell_keyboard_layout_generator",
+    crate_name: "lavashell_keyboard_layout_generator",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "libcsv",
+        "libicu_casemap_2_3",
+        "libicu_experimental_icu23",
+        "libicu_locale_core_2_3",
+        "libicu_normalizer_2_3",
+        "libicu_provider_2_3",
+        "liblavashell_build_script",
+        "liblavashell_enum_values",
+        "liblavashell_keyboard_layout",
+        "libproc_macro2",
+        "libquote",
+        "libroxmltree",
+        "libserde",
+        "libthiserror",
+        "libwinnow",
+    ],
+    compile_multilib: "first",
+}
+
+rust_binary_host {
+    name: "lavashell-keyboard-layout-generator",
+    crate_name: "lavashell_keyboard_layout_generator",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/main.rs",
+    edition: "2024",
+    rustlibs: [
+        "liblavashell_build_script",
+        "liblavashell_keyboard_layout_generator",
+        "libthiserror",
+    ],
+    compile_multilib: "first",
+}

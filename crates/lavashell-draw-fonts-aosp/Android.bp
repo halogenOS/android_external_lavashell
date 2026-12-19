@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library {
+    name: "liblavashell_draw_fonts_aosp",
+    crate_name: "lavashell_draw_fonts_aosp",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "liblavashell_draw_fonts",
+        "liblavashell_draw_fonts_aosp_matching",
+        "liblavashell_store",
+        "libndk",
+    ],
+    apex_available: ["//apex_available:platform"],
+    min_sdk_version: "29",
+}

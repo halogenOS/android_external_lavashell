@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod attributes;
+mod blueprint_comments;
 mod calloop_errors;
 mod checks;
 mod clippy_config;

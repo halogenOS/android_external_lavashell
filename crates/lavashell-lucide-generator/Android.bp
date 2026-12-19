@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library_host {
+    name: "liblavashell_lucide_generator",
+    crate_name: "lavashell_lucide_generator",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "libkurbo",
+        "liblavashell_build_script",
+        "liblavashell_enum_values",
+        "libproc_macro2",
+        "libquote",
+        "libroxmltree",
+        "libsvgtypes",
+        "libthiserror",
+    ],
+    compile_multilib: "first",
+}
+
+rust_binary_host {
+    name: "lavashell-lucide-generator",
+    crate_name: "lavashell_lucide_generator",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/main.rs",
+    edition: "2024",
+    rustlibs: [
+        "liblavashell_build_script",
+        "liblavashell_lucide_generator",
+        "libthiserror",
+    ],
+}

@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+license {
+    name: "external_lavashell_license",
+    visibility: [":__subpackages__"],
+    license_kinds: ["SPDX-license-identifier-GPL-3.0-only"],
+    license_text: ["COPYING"],
+}
+
+genrule {
+    name: "lavashell_registrations",
+    tools: ["lavashell-registrations-generator"],
+    srcs: [
+        "Cargo.toml",
+        "crates/*/Cargo.toml",
+        "crates/*/src/register.rs",
+    ],
+    out: ["registrations.rs"],
+    cmd: "CARGO_MANIFEST_DIR=$$(dirname $(location Cargo.toml))/crates/lavashell " +
+        "CARGO_CFG_TARGET_OS=android CARGO_CFG_TARGET_FAMILY=unix CARGO_CFG_UNIX= " +
+        "OUT_DIR=$(genDir) $(location lavashell-registrations-generator) > /dev/null",
+}

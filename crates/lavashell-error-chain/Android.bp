@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library {
+    name: "liblavashell_error_chain",
+    host_supported: true,
+    crate_name: "lavashell_error_chain",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: ["liblavashell_enum_values"],
+    apex_available: ["//apex_available:platform"],
+    min_sdk_version: "29",
+}

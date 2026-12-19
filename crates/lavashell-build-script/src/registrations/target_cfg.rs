@@ -34,7 +34,7 @@ pub(super) struct CargoBuildConfiguration;
 
 impl BuildConfiguration for CargoBuildConfiguration {
     fn values(&self, name: &str) -> Option<Vec<String>> {
-        build_rs::input::cargo_cfg(name)
+        crate::cargo::cargo_cfg(name)
     }
 }
 

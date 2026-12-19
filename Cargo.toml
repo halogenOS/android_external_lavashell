@@ -99,6 +99,7 @@ license = "GPL-3.0-only"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 unused_results = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(soong)"] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

@@ -8,11 +8,12 @@ use std::{env, fs, io};
 
 use lavashell_error_chain::message_chain;
 
+mod cargo;
 mod code;
 mod identifiers;
 mod registrations;
 
-pub use code::write_code;
+pub use code::{replace_with_code, write_code};
 pub use identifiers::constant_identifier;
 pub use registrations::{RegistrationError, TargetCfgError, generate_registrations};
 
@@ -31,6 +32,16 @@ pub enum BuildScriptError {
     PathNotWatchable(PathBuf),
     #[error("cannot write {}", .file.display())]
     Write { file: PathBuf, source: io::Error },
+    #[error("{} names no file to write the code into", .0.display())]
+    OutputNotFile(PathBuf),
+    #[error("cannot move the written code into {}", .file.display())]
+    Replace { file: PathBuf, source: io::Error },
+    #[error("cannot remove {} after writing failed: {removal}", .staging.display())]
+    StagingLeft {
+        staging: PathBuf,
+        removal: io::Error,
+        source: Box<BuildScriptError>,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +58,7 @@ impl PackageVariable {
     }
 
     pub fn rerun_if_variable_changed(self) {
-        build_rs::output::rerun_if_env_changed(self.name);
+        cargo::rerun_if_env_changed(self.name);
     }
 }
 
@@ -66,7 +77,7 @@ pub fn manifest_directory() -> Result<PathBuf, BuildScriptError> {
 pub fn rerun_if_changed(path: &Path) -> Result<(), BuildScriptError> {
     match path.to_str() {
         Some(text) if !text.contains('\n') => {
-            build_rs::output::rerun_if_changed(text);
+            cargo::rerun_if_changed(text);
             Ok(())
         }
         _ => Err(BuildScriptError::PathNotWatchable(path.to_owned())),

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library {
+    name: "liblavashell_draw_shaders",
+    crate_name: "lavashell_draw_shaders",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    srcs: [
+        "src/**/*.rs",
+        "src/shaders/**/*.wgsl",
+    ],
+    edition: "2024",
+    rustlibs: [
+        "libbytemuck",
+        "liblavashell_draw",
+        "liblavashell_enum_values",
+        "libnaga",
+        "libthiserror",
+    ],
+    apex_available: ["//apex_available:platform"],
+    min_sdk_version: "29",
+}

@@ -15,7 +15,8 @@ use std::path::Path;
 use proc_macro2::TokenStream;
 use thiserror::Error;
 
-use abbreviations::{Abbreviations, AbbreviationsError};
+use abbreviations::AbbreviationsError;
+pub use abbreviations::NameAliasSource;
 use code::{CodeError, quote_shipped_layouts};
 use latinime::{LatinIme, ReadError};
 use shipping::{ShippingError, shipped_layouts};
@@ -34,9 +35,9 @@ pub enum GenerateError {
 
 pub fn shipped_layouts_code(
     latinime: &Path,
-    name_aliases: &Path,
+    name_aliases: NameAliasSource<'_>,
 ) -> Result<TokenStream, GenerateError> {
-    let abbreviations = Abbreviations::read(name_aliases)?;
+    let abbreviations = name_aliases.read()?;
     let latinime = LatinIme::read(latinime, &abbreviations)?;
     Ok(quote_shipped_layouts(&shipped_layouts(&latinime)?)?)
 }

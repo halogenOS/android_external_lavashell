@@ -85,6 +85,8 @@ enum LintSetting {
 struct DetailedLintSetting {
     level: LintLevel,
     priority: Option<i64>,
+    #[serde(rename = "check-cfg")]
+    check_cfg: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, PartialEq)]

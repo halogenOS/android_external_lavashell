@@ -91,7 +91,8 @@ fn read_file_text(file: &RepositoryFile) -> Result<std::borrow::Cow<'_, str>, Er
     match &file.kind {
         Some(FileKind::Source { text, .. }) => Ok(std::borrow::Cow::Borrowed(text.as_str())),
         Some(
-            FileKind::Shader { .. }
+            FileKind::Blueprint { .. }
+            | FileKind::Shader { .. }
             | FileKind::Patch { .. }
             | FileKind::PatternList { .. }
             | FileKind::Document

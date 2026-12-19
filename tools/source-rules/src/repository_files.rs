@@ -15,6 +15,7 @@ enum FileMatch {
 #[derive(Clone, Copy)]
 enum KnownKind {
     Source(&'static Language),
+    Blueprint,
     Shader,
     Patch,
     PatternList,
@@ -39,6 +40,7 @@ static FILE_KINDS: &[(FileMatch, KnownKind)] = &[
     (FileMatch::Extension("jpg"), KnownKind::Data),
     (FileMatch::Extension("pdf"), KnownKind::Data),
     (FileMatch::Extension("patch"), KnownKind::Patch),
+    (FileMatch::Extension("bp"), KnownKind::Blueprint),
     (FileMatch::Extension("sh"), KnownKind::Source(&BASH)),
     (FileMatch::Extension("cpp"), KnownKind::Source(&CPP)),
     (FileMatch::Extension("h"), KnownKind::Source(&CPP)),
@@ -74,7 +76,8 @@ fn known_kind(path: &Path) -> Option<KnownKind> {
 pub fn language_of_path(path: &Path) -> Option<&'static Language> {
     match known_kind(path)? {
         KnownKind::Source(language) => Some(language),
-        KnownKind::Shader
+        KnownKind::Blueprint
+        | KnownKind::Shader
         | KnownKind::Patch
         | KnownKind::PatternList
         | KnownKind::Document
@@ -85,6 +88,9 @@ pub fn language_of_path(path: &Path) -> Option<&'static Language> {
 pub enum FileKind {
     Source {
         language: &'static Language,
+        text: String,
+    },
+    Blueprint {
         text: String,
     },
     Shader {
@@ -119,6 +125,9 @@ fn kind_of(path: &Path) -> Result<Option<FileKind>, Error> {
     Ok(Some(match kind {
         KnownKind::Source(language) => FileKind::Source {
             language,
+            text: read_text(path)?,
+        },
+        KnownKind::Blueprint => FileKind::Blueprint {
             text: read_text(path)?,
         },
         KnownKind::Shader => FileKind::Shader {

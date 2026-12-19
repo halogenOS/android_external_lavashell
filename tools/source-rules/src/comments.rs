@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::blueprint_comments::blueprint_comments;
 use crate::error::Error;
 use crate::findings::{Finding, Report, Rule};
 use crate::grammar::{Grammar, Grammars, source_of};
@@ -103,15 +104,29 @@ fn pattern_list_comment_lines(text: &str) -> Vec<(usize, Rule)> {
         .collect()
 }
 
-fn shader_comment_lines(text: &str) -> Vec<(usize, Rule)> {
-    shader_comments(text)
+fn slash_comment_lines<'text>(
+    comments: impl IntoIterator<Item = (usize, &'text str)>,
+) -> Vec<(usize, Rule)> {
+    comments
         .into_iter()
-        .filter(|comment| {
-            let license_header = comment.row == 0 && declares_spdx_license(comment.text, SLASHES);
-            !license_header && !is_link(comment.text, SLASHES)
+        .filter(|(row, text)| {
+            let license_header = *row == 0 && declares_spdx_license(text, SLASHES);
+            !license_header && !is_link(text, SLASHES)
         })
-        .map(|comment| (comment.row + 1, Rule::Comment))
+        .map(|(row, _)| (row + 1, Rule::Comment))
         .collect()
+}
+
+fn shader_comment_lines(text: &str) -> Vec<(usize, Rule)> {
+    slash_comment_lines(
+        (shader_comments(text).into_iter()).map(|comment| (comment.row, comment.text)),
+    )
+}
+
+fn blueprint_comment_lines(text: &str) -> Vec<(usize, Rule)> {
+    slash_comment_lines(
+        (blueprint_comments(text).into_iter()).map(|comment| (comment.row, comment.text)),
+    )
 }
 
 fn patch_comment_lines(
@@ -147,6 +162,7 @@ pub fn comment_report(files: &[RepositoryFile]) -> Result<Report, Error> {
                 source_comment_lines(grammars.of(language)?, &file.path, text)?
             }
             Some(FileKind::Patch { text }) => patch_comment_lines(&mut grammars, &file.path, text)?,
+            Some(FileKind::Blueprint { text }) => blueprint_comment_lines(text),
             Some(FileKind::Shader { text }) => shader_comment_lines(text),
             Some(FileKind::PatternList { text }) => pattern_list_comment_lines(text),
             Some(FileKind::Document | FileKind::Data) | None => continue,

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+genrule {
+    name: "lavashell_keyboard_layouts",
+    tools: ["lavashell-keyboard-layout-generator"],
+    srcs: [
+        "//packages/inputmethods/LatinIME:latinime_keyboard_layout_res",
+        "//external/icu:icu_ppucd",
+    ],
+    out: ["layouts.rs"],
+    cmd: "set -- $(locations //packages/inputmethods/LatinIME:latinime_keyboard_layout_res) && " +
+        "$(location lavashell-keyboard-layout-generator) --ppucd $${1%/java/res/*} " +
+        "$(location //external/icu:icu_ppucd) $(out)",
+}
+
+rust_library {
+    name: "liblavashell_keyboard",
+    crate_name: "lavashell_keyboard",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    srcs: [":lavashell_keyboard_layouts"],
+    edition: "2024",
+    rustlibs: [
+        "libicu_locale_core_2_3",
+        "liblavashell_core",
+        "liblavashell_ids",
+        "liblavashell_keyboard_layout",
+        "libthiserror",
+    ],
+    apex_available: ["//apex_available:platform"],
+    min_sdk_version: "29",
+}

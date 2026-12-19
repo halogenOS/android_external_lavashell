@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["external_lavashell_license"],
+}
+
+rust_library_host {
+    name: "liblavashell_build_script",
+    crate_name: "lavashell_build_script",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.1.0",
+    crate_root: "src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "liblavashell_enum_values",
+        "liblavashell_error_chain",
+        "libproc_macro2",
+        "libquote",
+        "libserde",
+        "libsyn_3",
+        "libthiserror",
+        "libtoml",
+    ],
+    compile_multilib: "first",
+}
