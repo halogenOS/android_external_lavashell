@@ -103,7 +103,11 @@ impl StagedBytes {
     }
 
     pub(crate) fn clear(&mut self) {
+        let used = self.storage.len();
         self.storage.clear();
+        if self.storage.capacity() / 4 > used {
+            self.storage.shrink_to(used.saturating_mul(2));
+        }
         self.len = 0;
     }
 

@@ -194,3 +194,77 @@ fn staging_texels_that_do_not_fill_their_region_fails_without_staging_them()
     assert_eq!(staged.len(), 0);
     Ok(())
 }
+
+fn stage_u64s(staged: &mut StagedBytes, count: usize) -> Result<(), StagingTestFailure> {
+    let width = u32::try_from(count).map_err(GpuDrawError::range(CountedValue::BufferBytes))?;
+    let alignment = staging(size_of::<u64>(), size_of::<u64>())?;
+    let (staged_texels, texels) = staged.reserve_texels::<u64>(alignment, [width, 1])?;
+    assert_eq!(staged_texels.offset, 0);
+    assert_eq!(texels.len(), count);
+    Ok(())
+}
+
+#[test]
+fn clearing_after_a_spike_shrinks_below_a_quarter_and_keeps_steady_capacity()
+-> Result<(), StagingTestFailure> {
+    let spike_u64s = 65_536;
+    let steady_u64s = 1_024;
+    let mut staged = StagedBytes::new();
+
+    stage_u64s(&mut staged, spike_u64s)?;
+    let spike_capacity = staged.storage.capacity();
+    let spike_ptr = staged.storage.as_ptr();
+    assert!(spike_capacity >= spike_u64s);
+
+    staged.clear();
+    assert_eq!(staged.len(), 0);
+    assert_eq!(staged.storage.capacity(), spike_capacity);
+    assert_eq!(staged.storage.as_ptr(), spike_ptr);
+
+    stage_u64s(&mut staged, steady_u64s)?;
+    assert_eq!(staged.storage.capacity(), spike_capacity);
+    assert_eq!(staged.storage.as_ptr(), spike_ptr);
+
+    staged.clear();
+    let steady_capacity = staged.storage.capacity();
+    let steady_ptr = staged.storage.as_ptr();
+    assert!(steady_capacity < spike_capacity);
+    assert!(steady_capacity >= steady_u64s * 2);
+    assert!(steady_capacity / 4 <= steady_u64s);
+
+    for demand in [steady_u64s, steady_u64s + steady_u64s / 2, steady_u64s] {
+        stage_u64s(&mut staged, demand)?;
+        assert_eq!(staged.storage.capacity(), steady_capacity);
+        assert_eq!(staged.storage.as_ptr(), steady_ptr);
+        staged.clear();
+        assert_eq!(staged.storage.capacity(), steady_capacity);
+        assert_eq!(staged.storage.as_ptr(), steady_ptr);
+    }
+
+    staged.clear();
+    assert_eq!(staged.len(), 0);
+    assert_eq!(staged.storage.capacity(), 0);
+    Ok(())
+}
+
+#[test]
+fn clearing_keeps_capacity_while_at_least_a_quarter_is_used() -> Result<(), StagingTestFailure> {
+    let mut staged = StagedBytes::new();
+    stage_u64s(&mut staged, 4_096)?;
+    let capacity = staged.storage.capacity();
+    let ptr = staged.storage.as_ptr();
+    staged.clear();
+
+    let quarter_u64s = capacity / 4;
+    stage_u64s(&mut staged, quarter_u64s)?;
+    staged.clear();
+    assert_eq!(staged.storage.capacity(), capacity);
+    assert_eq!(staged.storage.as_ptr(), ptr);
+
+    let below_quarter_u64s = quarter_u64s - 1;
+    stage_u64s(&mut staged, below_quarter_u64s)?;
+    staged.clear();
+    assert!(staged.storage.capacity() < capacity);
+    assert!(staged.storage.capacity() >= below_quarter_u64s * 2);
+    Ok(())
+}
