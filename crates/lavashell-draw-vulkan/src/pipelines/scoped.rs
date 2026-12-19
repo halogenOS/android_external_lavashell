@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_error_chain::message_chain;
-use lavashell_vulkan::{PipelineCache, PipelineCacheRef, WorkerPipelineCache};
+use lavashell_vulkan::{PipelineCache, PipelineCacheRef};
 use std::num::NonZeroUsize;
 use std::thread::{Builder, ScopedJoinHandle};
 
@@ -175,57 +174,26 @@ where
     Ok(output)
 }
 
-fn merge_worker_cache(cache: &mut PipelineCache, source: &WorkerPipelineCache) {
-    if let Err(failure) = cache.merge_from(source)
-        && !failure.is_device_lost()
-    {
-        log::warn!(
-            "the draw backend does not keep parallel-built pipelines in its pipeline cache; the \
-             cause: {}",
-            message_chain(&failure)
-        );
-    }
-}
-
 pub(super) fn run_cache_chunks<T, R>(
-    cache: &mut PipelineCache,
+    cache: &PipelineCache,
     items: &[T],
     workers: NonZeroUsize,
     build: impl Fn(&[T], PipelineCacheRef<'_>) -> R + Sync,
-    has_work: impl Fn(&R) -> bool,
 ) -> (R, Vec<R>)
 where
     T: Sync,
     R: Send,
 {
+    let cache_ref = cache.cache_ref();
     let (first_chunk, rest_chunks) = split_chunks(items, workers);
-    let Some(extra_workers) = NonZeroUsize::new(rest_chunks.len()) else {
-        return (build(first_chunk, cache.cache_ref()), Vec::new());
-    };
-    let worker_caches = match cache.worker_copies(extra_workers) {
-        Ok(caches) => caches,
-        Err(failure) => {
-            if !failure.is_device_lost() {
-                log::warn!(
-                    "the draw backend builds batch pipelines sequentially, since worker pipeline \
-                     caches cannot be created; the cause: {}",
-                    message_chain(&failure)
-                );
-            }
-            return (build(items, cache.cache_ref()), Vec::new());
-        }
-    };
-    let build = &build;
-    let (first_batch, rest_batches) = run_scoped(
-        PIPELINE_WORKER_NAME,
-        rest_chunks.iter().copied().zip(worker_caches.iter()),
-        || build(first_chunk, cache.cache_ref()),
-        |(chunk, worker_cache)| build(chunk, worker_cache.cache_ref()),
-    );
-    for (batch, worker_cache) in rest_batches.iter().zip(&worker_caches) {
-        if has_work(batch) {
-            merge_worker_cache(cache, worker_cache);
-        }
+    if rest_chunks.is_empty() {
+        return (build(first_chunk, cache_ref), Vec::new());
     }
-    (first_batch, rest_batches)
+    let build = &build;
+    run_scoped(
+        PIPELINE_WORKER_NAME,
+        rest_chunks,
+        || build(first_chunk, cache_ref),
+        |chunk| build(chunk, cache_ref),
+    )
 }

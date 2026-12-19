@@ -222,7 +222,7 @@ fn build_chunk(
 }
 
 pub(super) fn prepare_batch(
-    cache: &mut PipelineCache,
+    cache: &PipelineCache,
     dual_source: DualSource,
     registered: &FastHashMap<ProgramId, Arc<ValidatedProgram>>,
     resolved: &[ResolvedPipeline],
@@ -241,13 +241,10 @@ pub(super) fn prepare_batch(
         .map(|(target, stages)| PipelineJob { target, stages })
         .collect();
     let modules_ref = compiled.modules.as_slice();
-    let (first_batch, rest_batches) = run_cache_chunks(
-        cache,
-        &jobs,
-        workers,
-        |chunk, cache_ref| build_chunk(chunk, modules_ref, cache_ref),
-        |batch| !batch.built.is_empty(),
-    );
+    let (first_batch, rest_batches) =
+        run_cache_chunks(cache, &jobs, workers, |chunk, cache_ref| {
+            build_chunk(chunk, modules_ref, cache_ref)
+        });
     drop(compiled.modules);
 
     let mut built = Vec::with_capacity(jobs.len());

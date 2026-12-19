@@ -2,15 +2,11 @@
 use crate::{Device, Error};
 use ash::vk;
 use lavashell_actor::Outlet;
-use std::cell::Cell;
-use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub struct PipelineCache {
     device: Arc<Device>,
     handle: vk::PipelineCache,
-    _unshared: PhantomData<Cell<()>>,
 }
 
 pub struct WorkerPipelineCache {
@@ -54,34 +50,21 @@ impl PipelineCache {
         Ok(Self {
             device: Arc::clone(device),
             handle,
-            _unshared: PhantomData,
         })
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>, Error> {
-        // SAFETY: ash 0.38 offers vkGetPipelineCacheData only as an unsafe function. The cache belongs to the live
-        // device and is single-owner (`!Sync`), so no concurrent `&mut self` merge into `self.handle` can run.
+        // SAFETY: ash 0.38 offers vkGetPipelineCacheData only as an unsafe function. The cache
+        // belongs to the live device and was created without `EXTERNALLY_SYNCHRONIZED`, so the
+        // driver synchronizes concurrent reads and pipeline builds on `self.handle`. The shared
+        // `&self` borrow prevents any concurrent `&mut self` merge into or drop of `self.handle`.
         unsafe { self.device.ash().get_pipeline_cache_data(self.handle) }
             .map_err(Error::PipelineCacheData)
     }
 
-    fn worker_copy_from_bytes(&self, bytes: &[u8]) -> Result<Arc<WorkerPipelineCache>, Error> {
-        WorkerPipelineCache::new(&self.device, Some(bytes))
-    }
-
     pub fn worker_copy(&self) -> Result<Arc<WorkerPipelineCache>, Error> {
         let bytes = self.bytes()?;
-        self.worker_copy_from_bytes(&bytes)
-    }
-
-    pub fn worker_copies(
-        &self,
-        count: NonZeroUsize,
-    ) -> Result<Vec<Arc<WorkerPipelineCache>>, Error> {
-        let bytes = self.bytes()?;
-        std::iter::repeat_with(|| self.worker_copy_from_bytes(&bytes))
-            .take(count.get())
-            .collect()
+        WorkerPipelineCache::new(&self.device, Some(&bytes))
     }
 
     pub fn merge_from(&mut self, source: &WorkerPipelineCache) -> Result<(), Error> {

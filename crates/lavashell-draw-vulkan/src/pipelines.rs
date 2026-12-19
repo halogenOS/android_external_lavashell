@@ -247,7 +247,7 @@ impl Pipelines<PipelineCache> {
         workers: NonZeroUsize,
     ) -> Result<(), DrawError> {
         let outcome = prepare_batch(
-            &mut self.cache,
+            &self.cache,
             self.shapes.dual_source,
             &self.registered,
             resolved,

@@ -4,7 +4,8 @@ use super::*;
 use crate::pipeline::require_descriptor_limits;
 use crate::pipeline_cache::written_for;
 use lavashell_enum_values::FlagSet;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
+use std::sync::Barrier;
 
 const DUAL_SOURCE_SHADER: &str = "
 enable dual_source_blending;
@@ -459,58 +460,78 @@ fn a_worker_pipeline_cache_merges_into_the_owned_cache() -> Result<(), TestError
 }
 
 #[test]
-fn worker_copies_creates_independent_caches_whose_distinct_pipelines_merge_into_owned_cache()
+fn scoped_workers_build_distinct_pipelines_concurrently_into_one_shared_pipeline_cache()
 -> Result<(), TestError> {
-    let mut fixture = fixture()?;
-    let workers = fixture
-        .cache
-        .worker_copies(NonZeroUsize::MIN.saturating_add(1))?;
-    assert_eq!(workers.len(), 2);
-    assert!(!Arc::ptr_eq(&workers[0], &workers[1]));
-    assert_ne!(
-        workers[0].cache_ref().handle(),
-        workers[1].cache_ref().handle()
-    );
-
-    let owned_pipeline = fixture.masked_into(fixture.cache.cache_ref())?;
-    assert_ne!(owned_pipeline.handle(), vk::Pipeline::null());
-    let owned_only_bytes = fixture.cache.bytes()?;
-
-    let last_color_layout = fixture.set_layout(&[(3, DescriptorKind::StorageBuffer)])?;
-    let worker_zero_pipeline = fixture.pipeline_into(
-        workers[0].cache_ref(),
-        &fixture.pass,
-        vec![last_color_layout],
+    let fixture = fixture()?;
+    let empty_bytes = fixture.cache.bytes()?;
+    let vertex = fixture.shader(ShaderStage::Vertex, "top_half")?;
+    let masked_layout = masked_layout(&fixture)?;
+    let masked_fragment = fixture.shader(ShaderStage::Fragment, "masked")?;
+    let last_color_layout = PipelineLayout::new(
+        &fixture.device,
+        vec![fixture.set_layout(&[(3, DescriptorKind::StorageBuffer)])?],
         Vec::new(),
-        "last_color",
     )?;
-    assert_ne!(worker_zero_pipeline.handle(), vk::Pipeline::null());
-
-    let sampled_layout = fixture.set_layout(&[
-        (1, DescriptorKind::SampledImage),
-        (2, DescriptorKind::Sampler),
-    ])?;
-    let worker_one_pipeline = fixture.pipeline_into(
-        workers[1].cache_ref(),
-        &fixture.pass,
-        vec![sampled_layout],
+    let last_color_fragment = fixture.shader(ShaderStage::Fragment, "last_color")?;
+    let sampled_layout = PipelineLayout::new(
+        &fixture.device,
+        vec![fixture.set_layout(&[
+            (1, DescriptorKind::SampledImage),
+            (2, DescriptorKind::Sampler),
+        ])?],
         Vec::new(),
-        "sampled",
     )?;
-    assert_ne!(worker_one_pipeline.handle(), vk::Pipeline::null());
+    let sampled_fragment = fixture.shader(ShaderStage::Fragment, "sampled")?;
+
+    let jobs = [
+        (&masked_layout, &masked_fragment),
+        (&last_color_layout, &last_color_fragment),
+        (&sampled_layout, &sampled_fragment),
+    ];
+    let barrier = Barrier::new(jobs.len());
+    let cache = &fixture.cache;
+    let pass = &fixture.pass;
+    let vertex = &vertex;
+    let built = std::thread::scope(|scope| {
+        let handles = jobs
+            .into_iter()
+            .map(|(layout, fragment)| {
+                scope.spawn(|| {
+                    let leader = barrier.wait().is_leader();
+                    let spec = GraphicsPipelineSpec {
+                        cache: cache.cache_ref(),
+                        vertex,
+                        fragment,
+                        blend: None,
+                    };
+                    GraphicsPipeline::new(pass, layout, spec).map(|pipeline| (leader, pipeline))
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect::<Result<Vec<_>, Error>>()
+    })?;
+
+    assert_eq!(built.len(), 3);
+    assert_eq!(built.iter().filter(|(leader, _)| *leader).count(), 1);
+    for (_, pipeline) in &built {
+        assert_ne!(pipeline.handle(), vk::Pipeline::null());
+        assert!(Arc::ptr_eq(pipeline.render_pass(), &fixture.pass));
+    }
 
     let properties = fixture.device.physical_device().properties();
-    fixture.cache.merge_from(&workers[0])?;
-    let after_first_merge = fixture.cache.bytes()?;
-    assert!(written_for(&after_first_merge, &properties));
-    assert_ne!(after_first_merge, owned_only_bytes);
-    assert!(after_first_merge.len() > owned_only_bytes.len());
-
-    fixture.cache.merge_from(&workers[1])?;
-    let after_second_merge = fixture.cache.bytes()?;
-    assert!(written_for(&after_second_merge, &properties));
-    assert_ne!(after_second_merge, after_first_merge);
-    assert!(after_second_merge.len() > after_first_merge.len());
+    let cached_bytes = fixture.cache.bytes()?;
+    assert!(written_for(&cached_bytes, &properties));
+    assert_ne!(cached_bytes, empty_bytes);
+    assert!(cached_bytes.len() > empty_bytes.len());
+    let restored = PipelineCache::new(&fixture.device, Some(&cached_bytes))?;
+    assert!(written_for(&restored.bytes()?, &properties));
     Ok(())
 }
 
