@@ -47,7 +47,7 @@ pub use shaders::Shaders;
 pub use stream::{
     BoundImport, BufferQueue, CompletionStatus, Completions, FrameDevice, FrameImporter,
     FrameSampler, FrameSource, ImportHandBack, Latch, LatchAccess, LatchedFrames, ProducedFrame,
-    Sampling, Stream, StreamBackend, Taken,
+    Sampling, Stream, StreamBackend, Taken, UNBOUND_FRAMES,
 };
 pub use surface_cells::CellExtentError;
 pub use surface_paint::{FramePlanError, FrameRequest, SceneFrame, SurfaceContents, SurfacePaint};

@@ -3,7 +3,7 @@
 mod latched;
 mod release;
 
-pub use latched::LatchedFrames;
+pub use latched::{LatchedFrames, UNBOUND_FRAMES};
 
 use crate::error::MultipleFailures;
 use crate::{Painter, StreamFrames, StreamRejection};

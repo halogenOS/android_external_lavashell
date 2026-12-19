@@ -7,7 +7,7 @@ use lavashell_actor::Latest;
 use lavashell_core::prelude::PixelSize;
 use lavashell_draw::{ColorPrimaries, ExternalColor, PixelRange, SampledTransfer};
 use lavashell_renderer::{
-    BufferQueue, FrameSource, LatchAccess, ProducedFrame, StreamRejection, Taken,
+    BufferQueue, FrameSource, LatchAccess, ProducedFrame, StreamRejection, Taken, UNBOUND_FRAMES,
 };
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::rc::{Rc, Weak};
@@ -22,10 +22,10 @@ pub enum StreamFormat {
 const READER_PRIMARIES: ColorPrimaries = ColorPrimaries::Srgb;
 const READER_TRANSFER: SampledTransfer = SampledTransfer::Srgb;
 
-const IMAGES_ACQUIRED_AT_ONCE: i32 = SHOWN + WAITING_FOR_PRODUCER + ACQUIRED_DURING_ONE_LATCH;
-const SHOWN: i32 = 1;
-const WAITING_FOR_PRODUCER: i32 = 1;
-const ACQUIRED_DURING_ONE_LATCH: i32 = 2;
+const IMAGES_ACQUIRED_AT_ONCE: u8 = HELD + WAITING_FOR_PRODUCER + ACQUIRED_DURING_ONE_LATCH;
+const HELD: u8 = 1 + UNBOUND_FRAMES;
+const WAITING_FOR_PRODUCER: u8 = 1;
+const ACQUIRED_DURING_ONE_LATCH: u8 = 2;
 
 type Wake = Box<dyn Fn() + Send + Sync>;
 type WakeSlot = Arc<Latest<Wake>>;
@@ -184,8 +184,12 @@ impl BufferQueue for ReaderToken {
 
 impl<P: ForeignImports> Reader<P> {
     fn new(sizes: BufferSizes, format: StreamFormat, wake: &WakeSlot) -> Result<Self, Error<P>> {
-        let mut reader = P::create_reader(sizes.default_lengths(), format, IMAGES_ACQUIRED_AT_ONCE)
-            .map_err(Error::CreateReader)?;
+        let mut reader = P::create_reader(
+            sizes.default_lengths(),
+            format,
+            i32::from(IMAGES_ACQUIRED_AT_ONCE),
+        )
+        .map_err(Error::CreateReader)?;
         let (removals, removed) = mpsc::channel();
         let removed_listener = Box::new(move |id: std::io::Result<u64>| {
             let _stream_dropped_so_nobody_reads_removals = removals.send(id.map(BufferId));

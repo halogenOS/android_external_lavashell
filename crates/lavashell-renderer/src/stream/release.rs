@@ -29,9 +29,11 @@ struct Held<C, F> {
     frame: Option<F>,
 }
 
-impl<C, F> Held<C, F> {
+impl<C, F: ProducedFrame> Held<C, F> {
     fn finish(self) {
-        drop(self.frame);
+        if let Some(frame) = self.frame {
+            frame.release(None);
+        }
     }
 }
 

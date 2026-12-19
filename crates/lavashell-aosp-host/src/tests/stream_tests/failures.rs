@@ -120,6 +120,30 @@ fn a_frame_that_fails_to_import_leaves_out_only_its_stream() -> Result<(), TestE
 }
 
 #[test]
+fn a_frame_that_fails_to_import_leaves_the_newer_frame_for_the_view() -> Result<(), TestError> {
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
+    let producer = renderer.producer(&stream)?;
+    let mut unimportable = Buffer::new(1, SURFACE_SIZE, RED);
+    unimportable.fails_import = true;
+    producer.queue(unimportable);
+    let failed = renderer.latched(&stream)?;
+    producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
+    let newer = renderer.latched(&stream)?;
+
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&failed)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, TRANSPARENT);
+    assert_eq!(reported(&logged, StreamRejection::ImportFailed), 1);
+
+    assert_eq!(renderer.render(&newer)?, FrameOutcome::Shown);
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, BLUE);
+    Ok(())
+}
+
+#[test]
 fn a_frame_drawn_without_a_release_fence_returns_once_the_gpu_finished() -> Result<(), TestError> {
     let mut renderer = Display::new()?;
     let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
@@ -137,17 +161,21 @@ fn a_frame_drawn_without_a_release_fence_returns_once_the_gpu_finished() -> Resu
 
     producer.clear_events();
     producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
-    assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
+    let second = renderer.latched(&stream)?;
     assert_eq!(producer.events(), []);
+    assert_eq!(renderer.render(&second)?, FrameOutcome::Shown);
+    let held = [Event::Imported(2), Event::Acquired(2), Event::HandedBack(2)];
+    assert_eq!(producer.events(), held);
     renderer.device().busy.set(false);
     assert_eq!(renderer.latch(&stream)?, Latch::Unchanged);
-    assert_eq!(
-        producer.events(),
-        [Event::Released {
+    let returned = held
+        .into_iter()
+        .chain([Event::Released {
             id: 1,
-            fenced: false
-        }]
-    );
+            fenced: true,
+        }])
+        .collect::<Vec<_>>();
+    assert_eq!(producer.events(), returned);
     Ok(())
 }
 
@@ -186,7 +214,7 @@ fn a_detach_whose_release_fence_cannot_be_copied_fails_the_next_draw_and_returns
             Event::ImportDropped(1),
             Event::Released {
                 id: 1,
-                fenced: false
+                fenced: true
             },
         ]
     );
@@ -211,9 +239,10 @@ fn a_frame_drawn_when_no_fence_can_be_submitted_returns_at_teardown() -> Result<
 
     producer.clear_events();
     producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
-    assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
+    let second = renderer.latched(&stream)?;
     producer.queue(Buffer::new(3, SURFACE_SIZE, BLUE));
     assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
+    assert_eq!(renderer.render(&second)?, FrameOutcome::Shown);
     let released = Event::Released {
         id: 1,
         fenced: false,
@@ -302,7 +331,7 @@ fn when_every_image_is_held_for_the_gpu_the_newest_frame_waits() -> Result<(), T
     let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
     let producer = renderer.producer(&stream)?;
     renderer.device().busy.set(true);
-    for id in 1..=3 {
+    for id in 1..=6 {
         producer.queue(Buffer::new(id, SURFACE_SIZE, RED));
         let image = renderer.latched(&stream)?;
         renderer.device().fails_release.set(true);
@@ -311,9 +340,7 @@ fn when_every_image_is_held_for_the_gpu_the_newest_frame_waits() -> Result<(), T
             Err(TestError::Adapter(Error::HandBack(_)))
         ));
     }
-    producer.queue(Buffer::new(4, SURFACE_SIZE, RED));
-    assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
-    producer.queue(Buffer::new(5, SURFACE_SIZE, BLUE));
+    producer.queue(Buffer::new(7, SURFACE_SIZE, BLUE));
     assert_eq!(renderer.latch(&stream)?, Latch::Unchanged);
     renderer.device().busy.set(false);
     let newest = renderer.latched(&stream)?;

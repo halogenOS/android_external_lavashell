@@ -3,6 +3,40 @@ use super::*;
 use crate::tests::simulated::{Buffer, StreamEvent as Event, Writing};
 
 #[test]
+fn the_frame_the_view_shows_stays_drawn_until_the_view_shows_a_newer_one() -> Result<(), TestError>
+{
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
+    let producer = renderer.producer(&stream)?;
+    producer.queue(Buffer::new(1, SURFACE_SIZE, RED));
+    let first = renderer.latched(&stream)?;
+    assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, RED);
+
+    producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
+    let second = renderer.latched(&stream)?;
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, RED);
+    assert!(logged.is_empty(), "{logged:?}");
+
+    producer.queue(Buffer::new(3, SURFACE_SIZE, GREEN));
+    let third = renderer.latched(&stream)?;
+    let logged = warnings(|| {
+        assert_eq!(renderer.render(&second)?, FrameOutcome::Shown);
+        Ok(())
+    })?;
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, BLUE);
+    assert!(logged.is_empty(), "{logged:?}");
+
+    assert_eq!(renderer.render(&third)?, FrameOutcome::Shown);
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, GREEN);
+    Ok(())
+}
+
+#[test]
 fn a_frame_is_imported_when_a_render_draws_it_and_returned_after_it() -> Result<(), TestError> {
     let mut renderer = Display::new()?;
     let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
@@ -31,15 +65,21 @@ fn a_frame_is_imported_when_a_render_draws_it_and_returned_after_it() -> Result<
     producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
     let second = renderer.latched(&stream)?;
     assert_eq!(second.generation, first.generation + 1);
-    assert_eq!(
-        producer.events(),
-        [Event::Released {
-            id: 1,
-            fenced: true
-        }]
-    );
+    assert_eq!(producer.events(), []);
     assert_eq!(renderer.render(&second)?, FrameOutcome::Shown);
     assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, BLUE);
+    assert_eq!(
+        producer.events(),
+        [
+            Event::Imported(2),
+            Event::Released {
+                id: 1,
+                fenced: true
+            },
+            Event::Acquired(2),
+            Event::HandedBack(2),
+        ]
+    );
     let logged = warnings(|| {
         assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
         Ok(())
@@ -85,11 +125,11 @@ fn a_frame_waits_in_the_stream_until_its_producer_has_written_it() -> Result<(),
             },
             Event::Acquired(1),
             Event::HandedBack(1),
+            Event::Imported(3),
             Event::Released {
                 id: 1,
                 fenced: true
             },
-            Event::Imported(3),
             Event::Acquired(3),
             Event::HandedBack(3),
         ]
@@ -136,6 +176,8 @@ fn an_undrawn_stream_returns_its_frames_with_their_own_fences() -> Result<(), Te
     assert!(renderer.latched(&stream)?.generation > newest.generation);
     producer.queue(Buffer::new(5, SURFACE_SIZE, RED));
     assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
+    producer.queue(Buffer::new(6, SURFACE_SIZE, RED));
+    assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
     assert_eq!(
         producer.events(),
         [
@@ -176,5 +218,68 @@ fn a_frame_latched_over_an_older_frame_returns_with_a_fence_of_its_own() -> Resu
     producer.queue(Buffer::new(4, SURFACE_SIZE, RED));
     assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
     assert_eq!(producer.broken_fences()?, []);
+    Ok(())
+}
+
+#[test]
+fn a_frame_the_view_never_shows_is_returned_at_once() -> Result<(), TestError> {
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
+    let producer = renderer.producer(&stream)?;
+    producer.queue(Buffer::new(1, SURFACE_SIZE, RED));
+    let first = renderer.latched(&stream)?;
+    assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+    producer.clear_events();
+    producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
+    let second = renderer.latched(&stream)?;
+    assert!(second.generation > first.generation);
+    producer.queue(Buffer::new(3, SURFACE_SIZE, GREEN));
+    let third = renderer.latched(&stream)?;
+    assert!(third.generation > second.generation);
+    producer.clear_events();
+    producer.queue(Buffer::new(4, SURFACE_SIZE, RED));
+    let fourth = renderer.latched(&stream)?;
+    assert!(fourth.generation > third.generation);
+    assert_eq!(
+        producer.events(),
+        [Event::Released {
+            id: 2,
+            fenced: true
+        }]
+    );
+    assert_eq!(renderer.render(&fourth)?, FrameOutcome::Shown);
+    assert_eq!(renderer.pixel(MIDDLE, MIDDLE)?, RED);
+    Ok(())
+}
+
+#[test]
+fn a_detach_returns_the_frame_the_view_has_not_shown_yet() -> Result<(), TestError> {
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Rgba8888)?;
+    let producer = renderer.producer(&stream)?;
+    producer.queue(Buffer::new(1, SURFACE_SIZE, RED));
+    let first = renderer.latched(&stream)?;
+    assert_eq!(renderer.render(&first)?, FrameOutcome::Shown);
+    producer.queue(Buffer::new(2, SURFACE_SIZE, BLUE));
+    let second = renderer.latched(&stream)?;
+    assert!(second.generation > first.generation);
+    producer.clear_events();
+
+    let detached = renderer.streams.detach(&stream);
+    assert!(detached.is_some());
+    assert_eq!(
+        producer.events(),
+        [
+            Event::Released {
+                id: 2,
+                fenced: true
+            },
+            Event::Released {
+                id: 1,
+                fenced: true
+            },
+            Event::ImportDropped(1),
+        ]
+    );
     Ok(())
 }
