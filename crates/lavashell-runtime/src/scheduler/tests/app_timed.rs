@@ -126,6 +126,52 @@ fn an_app_timed_surface_stays_wanted_until_the_deadline_of_its_view() -> TestRes
 }
 
 #[test]
+fn an_app_timed_surface_stays_wanted_and_ready_when_its_view_deadline_arrives() -> TestResult {
+    let (mut script, first) = drawn_at_10(on_change())?;
+    assert!(
+        script
+            .at(10, wants(ViewState::Unchanged, Some(ms(40)))?)
+            .is_empty()
+    );
+    assert!(script.at(11, shown(first, ms(1))?).is_empty());
+    let announced = script.demands.len();
+    assert!(script.at(40, display_ready()?).is_empty());
+    assert_eq!(script.demands.len(), announced);
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Wanted));
+    let second = script.compose_at(40, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(40));
+    Ok(())
+}
+
+#[test]
+fn an_app_timed_surface_becomes_idle_when_its_view_reports_unchanged_at_a_past_deadline()
+-> TestResult {
+    let (mut script, first) = drawn_at_10(on_change())?;
+    assert!(
+        script
+            .at(10, wants(ViewState::Unchanged, Some(ms(40)))?)
+            .is_empty()
+    );
+    assert!(script.at(11, shown(first, ms(1))?).is_empty());
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Wanted));
+    assert!(script.at(40, display_ready()?).is_empty());
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Wanted));
+    assert!(
+        script
+            .at(40, wants(ViewState::Unchanged, Some(ms(40)))?)
+            .is_empty()
+    );
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Idle));
+    assert!(
+        script
+            .at(50, wants(ViewState::Unchanged, Some(ms(40)))?)
+            .is_empty()
+    );
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Idle));
+    Ok(())
+}
+
+#[test]
 fn an_app_timed_surface_is_idle_without_a_window_and_wanted_once_it_draws() -> TestResult {
     let (mut script, _first) = drawn_at_10(on_change())?;
     assert!(

@@ -55,6 +55,12 @@ enum Trigger {
     ViewChange,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Wanted {
+    view: ViewState,
+    at: Duration,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Pacing {
     clock: FrameClock,
@@ -65,7 +71,7 @@ pub(super) struct Pacing {
     display_lead: Duration,
     stage: Stage,
     deadline: Option<Duration>,
-    wanted: Option<ViewState>,
+    wanted: Option<Wanted>,
     next_change: Option<Duration>,
     undrawn: bool,
     uncommitted: bool,
@@ -82,7 +88,7 @@ impl Pacing {
         now: Duration,
     ) -> Option<(FrameKind, FrameTime)> {
         self.deadline = deadline;
-        self.wanted = Some(view);
+        self.wanted = Some(Wanted { view, at: now });
         self.start_wanted(redraw, now)
     }
 
@@ -403,7 +409,7 @@ impl Pacing {
             } => {
                 let kind = self
                     .wanted
-                    .and_then(|view| self.kind_wanted(view, surface_redraw, now));
+                    .and_then(|wanted| self.kind_wanted(wanted.view, surface_redraw, now));
                 return match kind {
                     Some(kind @ (FrameKind::Compose | FrameKind::Slots))
                         if self.clock.is_due(now) =>
@@ -421,13 +427,14 @@ impl Pacing {
                 next_refresh: Some(next_refresh),
             } => (surface_redraw, !self.uncommitted && next_refresh <= now),
         };
-        let Some(view) = self.wanted else {
+        let Some(wanted) = self.wanted else {
             return NextFrame::Nothing;
         };
-        match self.kind_wanted(view, trigger, now) {
+        let deadline_pending = self.deadline.is_some_and(|deadline| deadline > wanted.at);
+        match self.kind_wanted(wanted.view, trigger, now) {
             Some(kind) if free && self.clock.is_due(now) => NextFrame::Start(kind),
             Some(_) => NextFrame::Later,
-            None if self.wake(now).is_some() => NextFrame::Later,
+            None if self.wake(now).is_some() || deadline_pending => NextFrame::Later,
             None => NextFrame::Nothing,
         }
     }
