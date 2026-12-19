@@ -94,7 +94,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn plan_affine_op_update(
-        &self,
+        &mut self,
         packed: &PackedLeaf<Sampling>,
         old_header: &[Placement],
         op_index: usize,

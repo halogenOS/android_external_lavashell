@@ -22,7 +22,10 @@ fn verify_exact_partition(
     let split = split_axis_quads(&geometry, &narrowed, &[quad])?;
     let mut all = Vec::with_capacity(split.interior.len() + split.rim.len());
     for &rect in &split.interior {
-        assert_eq!(geometry.contains_rect(rect)?, Containment::Enclosed);
+        assert_eq!(
+            geometry.contains_rect_with_narrowed(&narrowed, rect)?,
+            Containment::Enclosed
+        );
         assert_eq!(rect.min_x().fract(), 0.0);
         assert_eq!(rect.min_y().fract(), 0.0);
         assert_eq!(rect.max_x().fract(), 0.0);

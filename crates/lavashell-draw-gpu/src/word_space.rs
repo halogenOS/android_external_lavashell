@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{CountedValue, GpuDrawError};
 use bytemuck::Pod;
-use lavashell_draw::{DrawError, PixelRect, narrow_f64_to_f32};
+use lavashell_draw::{DrawError, PixelRect, ScalarError, narrow_f64_to_f32};
 use lavashell_draw_shaders::records::Words;
 
 pub(crate) fn word_index(length: usize) -> Result<u32, GpuDrawError> {
@@ -120,7 +120,7 @@ fn words_of_record<Record: Pod>(record: &Record) -> impl Iterator<Item = Words> 
         .copied()
 }
 
-pub fn narrow_to_f32(values: [f64; 4]) -> Result<[f32; 4], DrawError> {
+pub(crate) fn narrow_to_f32_scalar(values: [f64; 4]) -> Result<[f32; 4], ScalarError> {
     let [a, b, c, d] = values;
     Ok([
         narrow_f64_to_f32(a)?,
@@ -128,6 +128,10 @@ pub fn narrow_to_f32(values: [f64; 4]) -> Result<[f32; 4], DrawError> {
         narrow_f64_to_f32(c)?,
         narrow_f64_to_f32(d)?,
     ])
+}
+
+pub fn narrow_to_f32(values: [f64; 4]) -> Result<[f32; 4], DrawError> {
+    narrow_to_f32_scalar(values).map_err(DrawError::from)
 }
 
 pub(crate) fn rect_edges(rect: PixelRect) -> [f64; 4] {

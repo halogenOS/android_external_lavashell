@@ -34,19 +34,20 @@ use lavashell_draw::{
     AtlasMaskKey, AtlasPlacement, AtlasSlot, BlurKernelKey, ExecutionPlan, ExternalImageId,
     FastHashBuilder, FrameCache, FramesInFlight, GlyphAtlas, GlyphMask, GlyphMaskKey,
     GlyphMaskPixels, OutputColorSpace, PassKind, PixelExtent, PixelRange, PixelRect, Placement,
-    RampMaskKey, ShapeArena, TimingLabel,
+    RampMaskKey, ShapeArena, ShapeId, TimingLabel,
 };
 use lavashell_draw_shaders::DualSource;
 use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use leaf_inputs::LeafInput;
 pub(crate) use leaves::PackedLeaf;
 use leaves::{LeafOpPiecesScratch, PlacedLeaf};
+use outlines::RoundedClipGeometry;
 pub use path_tile_cache::PathTileCache;
 pub(crate) use range::HEADER_RECORDS;
 use range::RangePack;
 use runs::PassPieces;
 pub use runs::PieceRouting;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 pub use working_space::WorkingSpace;
@@ -77,6 +78,7 @@ pub struct FrameData<Sampling> {
     leaf_headers_scratch: Vec<LeafHeaderRecords>,
     order: Vec<OrderEntry>,
     filtered_clip_scratch: Vec<u32>,
+    rounded_clip_geometries: HashMap<ShapeId, RoundedClipGeometry, FastHashBuilder>,
     clip_holes_scratch: Vec<PixelRect>,
     axis_quad_split_scratch: SplitAxisQuads,
     radial_disk_cover_scratch: Vec<PixelRect>,
@@ -141,6 +143,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             leaf_headers_scratch: Vec::new(),
             order: Vec::new(),
             filtered_clip_scratch: Vec::new(),
+            rounded_clip_geometries: HashMap::with_hasher(FastHashBuilder::new()),
             clip_holes_scratch: Vec::new(),
             axis_quad_split_scratch: SplitAxisQuads::default(),
             radial_disk_cover_scratch: Vec::new(),
@@ -253,6 +256,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
     ) -> Result<(), GpuDrawError> {
         self.leaves.clear();
         self.order.clear();
+        self.rounded_clip_geometries.clear();
         self.instance_order.clear();
         self.steps.clear();
         self.staged_bytes.clear();

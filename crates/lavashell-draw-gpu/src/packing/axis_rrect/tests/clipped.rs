@@ -209,7 +209,7 @@ fn assert_clipped_pixels_exact(
             if hits == 0 {
                 let in_hole = hole_geo
                     .as_ref()
-                    .map(|inner| inner.contains_rect(pixel))
+                    .map(|inner| super::contains_rect(inner, pixel))
                     .transpose()?
                     == Some(Containment::Enclosed);
                 assert!(

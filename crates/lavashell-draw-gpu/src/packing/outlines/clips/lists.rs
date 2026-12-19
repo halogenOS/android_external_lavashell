@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::super::{encloses, encloses_any};
 use crate::error::GpuDrawError;
-use crate::packing::axis_rrect::{AxisRrectGeometry, Containment};
+use crate::packing::axis_rrect::{AxisRrectGeometry, Containment, PrecomputedNarrowed};
 use crate::packing::entry_count;
 use crate::packing::needs::PieceNeeds;
 use crate::word_space::{narrow_to_f32, rect_edges};
-use lavashell_draw::{ClipStack, DrawError, PixelRect, Placement};
+use lavashell_draw::{ClipStack, DrawError, PixelRect, Placement, RoundedRectShape};
 use lavashell_draw_shaders::ShaderFeature;
 
 const THE_WHOLE_PLANE: [f32; 4] = [f32::MIN, f32::MIN, f32::MAX, f32::MAX];
@@ -51,9 +51,15 @@ impl ClipRegion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RoundedClipGeometry {
-    pub(super) bands: [Option<PixelRect>; 2],
-    pub(super) axis: Option<AxisRrectGeometry>,
+struct RoundedClipAxis {
+    geometry: AxisRrectGeometry,
+    narrowed: PrecomputedNarrowed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::packing) struct RoundedClipGeometry {
+    bands: [Option<PixelRect>; 2],
+    axis: Option<RoundedClipAxis>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,18 +197,34 @@ pub(super) fn edge_free_clip(
 }
 
 impl RoundedClipGeometry {
-    pub(super) fn encloses(self, region: ClipRegion) -> Result<Containment, DrawError> {
+    pub(super) fn from_shape(shape: &RoundedRectShape) -> Result<Self, DrawError> {
+        Ok(Self {
+            bands: shape.inscribed_bands()?,
+            axis: AxisRrectGeometry::of(shape).map(|geometry| RoundedClipAxis {
+                geometry,
+                narrowed: geometry.narrowed(),
+            }),
+        })
+    }
+
+    pub(super) fn encloses(&self, region: ClipRegion) -> Result<Containment, DrawError> {
         if encloses_any(self.bands, region.quad) {
             return Ok(Containment::Enclosed);
         }
         let Some(clip_axis) = self.axis else {
             return Ok(Containment::Protruding);
         };
-        if clip_axis.contains_rect(region.quad)? == Containment::Enclosed {
+        if clip_axis
+            .geometry
+            .contains_rect_using_narrowed(clip_axis.narrowed, region.quad)?
+            == Containment::Enclosed
+        {
             return Ok(Containment::Enclosed);
         }
         match region.axis_shape {
-            Some(drawn) => clip_axis.contains_strict(&drawn),
+            Some(drawn) => clip_axis
+                .geometry
+                .contains_strict_using_narrowed(clip_axis.narrowed, &drawn),
             None => Ok(Containment::Protruding),
         }
     }

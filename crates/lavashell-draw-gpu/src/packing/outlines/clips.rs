@@ -7,18 +7,20 @@ use crate::packing::axis_rrect::{AxisRrectGeometry, Containment};
 use crate::packing::drawn_quads::DrawnQuads;
 use crate::packing::needs::PieceNeeds;
 use crate::packing::{Packing, entry_count};
-use lavashell_draw::{ClipOutline, ClipSide, ClipStack, DrawError, PixelRect, Placement};
+use lavashell_draw::{ClipOutline, ClipSide, ClipStack, DrawError, PixelRect, Placement, ShapeId};
 use lavashell_draw_shaders::ShaderFeature;
 use lavashell_draw_shaders::records::{PlacementRecord, Words};
 use lavashell_draw_shaders::shader_codes::{ClipOutlineKind, ShaderCode};
 pub(in crate::packing) use lists::{
-    BoxClipCoverage, ClipLists, ClipRegion, PackedClip, PlacementClipShape, box_clip_coverage,
+    BoxClipCoverage, ClipLists, ClipRegion, PackedClip, PlacementClipShape, RoundedClipGeometry,
+    box_clip_coverage,
 };
 use lists::{
-    EdgeClips, FilteredRoundedClips, RoundedClip, RoundedClipGeometry, clip_bounds,
-    clip_bounds_intersection, clip_region_needs, clip_region_needs_from, edge_free_clip,
-    effective_clip_quad, protruding_rounded_count, rounded_clip_needs,
+    EdgeClips, FilteredRoundedClips, RoundedClip, clip_bounds, clip_bounds_intersection,
+    clip_region_needs, clip_region_needs_from, edge_free_clip, effective_clip_quad,
+    protruding_rounded_count, rounded_clip_needs,
 };
+use std::collections::hash_map::Entry;
 
 fn has_rounded_clips(clip: ClipStack) -> bool {
     clip.shape_ids().len() > 0
@@ -82,32 +84,33 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         })
     }
 
-    fn uncached_rounded_geometries(
-        &self,
-        clip: ClipStack,
-    ) -> impl Iterator<Item = Result<RoundedClipGeometry, DrawError>> + '_ {
-        clip.shape_ids().map(|id| {
-            let shape = self.shapes.shape(id).ok_or(DrawError::MissingShape)?;
-            Ok(RoundedClipGeometry {
-                bands: shape.inscribed_bands()?,
-                axis: AxisRrectGeometry::of(shape),
-            })
-        })
+    fn rounded_clip_geometry(&mut self, id: ShapeId) -> Result<RoundedClipGeometry, DrawError> {
+        match self.data.rounded_clip_geometries.entry(id) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let shape = self.shapes.shape(id).ok_or(DrawError::MissingShape)?;
+                let geometry = RoundedClipGeometry::from_shape(shape)?;
+                Ok(*entry.insert(geometry))
+            }
+        }
     }
 
     fn remaining_rounded_count(
-        &self,
+        &mut self,
         clip: ClipStack,
         target: ClipRegion,
     ) -> Result<usize, DrawError> {
         if let Some(lists) = self.range_ref().clip_lists(clip) {
             return lists.remaining_rounded_count(target);
         }
-        protruding_rounded_count(self.uncached_rounded_geometries(clip), target)
+        protruding_rounded_count(
+            clip.shape_ids().map(|id| self.rounded_clip_geometry(id)),
+            target,
+        )
     }
 
     fn clip_region_needs_uncached_rounded(
-        &self,
+        &mut self,
         clip: ClipStack,
         region: ClipRegion,
     ) -> Result<PieceNeeds, GpuDrawError> {
@@ -173,28 +176,22 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn rounded_clips_enclose(
-        &self,
+        &mut self,
         clip: ClipStack,
         target: ClipRegion,
     ) -> Result<Containment, DrawError> {
-        if !has_rounded_clips(clip) {
-            return Ok(Containment::Enclosed);
-        }
-        Ok(if self.remaining_rounded_count(clip, target)? == 0 {
-            Containment::Enclosed
+        if !has_rounded_clips(clip) || self.remaining_rounded_count(clip, target)? == 0 {
+            Ok(Containment::Enclosed)
         } else {
-            Containment::Protruding
-        })
+            Ok(Containment::Protruding)
+        }
     }
 
     pub(in crate::packing) fn rounded_clips_enclose_quad(
-        &self,
+        &mut self,
         clip: ClipStack,
         quad: PixelRect,
     ) -> Result<Containment, DrawError> {
-        if !has_rounded_clips(clip) {
-            return Ok(Containment::Enclosed);
-        }
         let effective = ClipRegion::rect(effective_clip_quad(clip, quad));
         self.rounded_clips_enclose(clip, effective)
     }
@@ -229,7 +226,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     pub(in crate::packing) fn placement_clip_shape_within(
-        &self,
+        &mut self,
         placement: Placement,
         local: ClipRegion,
     ) -> Result<PlacementClipShape, GpuDrawError> {
@@ -420,12 +417,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let mut rounded = Vec::with_capacity(clip.shape_ids().len());
         for id in clip.shape_ids() {
             let outline = self.outline(id)?;
+            let geometry = self.rounded_clip_geometry(id)?;
             rounded.push(RoundedClip {
                 outline_at: outline.at,
-                geometry: RoundedClipGeometry {
-                    bands: outline.inscribed_bands,
-                    axis: outline.axis,
-                },
+                geometry,
             });
         }
         let needs = if rounded.is_empty() {
@@ -495,6 +490,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::encloses_any;
     use super::*;
     use crate::WorkingSpace;
     use crate::frame_inputs::RootInputs;
@@ -502,8 +498,9 @@ mod tests {
     use crate::packing::{PieceRouting, RangeId};
     use crate::steps::RootStart;
     use lavashell_draw::{
-        CornerRadii, ExecutionPlan, FramePlanner, FrameSession, OutputColorSpace, Paint,
-        PixelExtent, RetainedLeaf, RoundedRect, WorkingColor,
+        AffineTransform, CornerRadii, ExecutionPlan, FramePlanner, FrameSession, OutputColorSpace,
+        OutputHeadroom, Paint, PixelExtent, RetainedLeaf, RoundedRect, RoundedRectShape,
+        ScalarError, WorkingColor,
     };
     use lavashell_draw_shaders::{DualSource, Partition};
 
@@ -669,6 +666,293 @@ mod tests {
             uncached_box,
             packing.clip_if_edge_free(Some(clip), box_clipped_mid_strip)?
         );
+        Ok(())
+    }
+
+    fn uncached_encloses(
+        shape: &RoundedRectShape,
+        region: ClipRegion,
+    ) -> Result<Containment, DrawError> {
+        if encloses_any(shape.inscribed_bands()?, region.quad) {
+            return Ok(Containment::Enclosed);
+        }
+        let Some(clip_axis) = AxisRrectGeometry::of(shape) else {
+            return Ok(Containment::Protruding);
+        };
+        if clip_axis.contains_rect_using_narrowed(clip_axis.narrowed(), region.quad)?
+            == Containment::Enclosed
+        {
+            return Ok(Containment::Enclosed);
+        }
+        match region.axis_shape {
+            Some(drawn) => clip_axis.contains_strict(&drawn),
+            None => Ok(Containment::Protruding),
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum ContainmentOutcome {
+        Ok(Containment),
+        Scalar(ScalarError),
+    }
+
+    fn assert_encloses_matches_uncached(
+        shape: &RoundedRectShape,
+        cached: &RoundedClipGeometry,
+        region: ClipRegion,
+    ) -> Result<(), GpuDrawError> {
+        let classify = |result: Result<Containment, DrawError>| match result {
+            Ok(containment) => Ok(ContainmentOutcome::Ok(containment)),
+            Err(DrawError::Scalar(error)) => Ok(ContainmentOutcome::Scalar(error)),
+            Err(other) => Err(GpuDrawError::from(other)),
+        };
+        assert_eq!(
+            classify(cached.encloses(region))?,
+            classify(uncached_encloses(shape, region))?,
+        );
+        Ok(())
+    }
+
+    fn assert_cached_clip_shapes(
+        packer: &SurfacePacker,
+        plan: &ExecutionPlan,
+        clip: ClipStack,
+    ) -> Result<(), GpuDrawError> {
+        assert_eq!(
+            packer.frame.rounded_clip_geometries.len(),
+            clip.shape_ids().len()
+        );
+        for id in clip.shape_ids() {
+            let shape = plan.shapes().shape(id).ok_or(DrawError::MissingShape)?;
+            assert_eq!(
+                packer.frame.rounded_clip_geometries.get(&id),
+                Some(&RoundedClipGeometry::from_shape(shape)?),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_clip_geometries_cache_stores_each_queried_shape_and_clears_across_frames()
+    -> Result<(), GpuDrawError> {
+        let outer = RoundedRect::new(
+            PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+            CornerRadii::uniform(16.0)?,
+        );
+        let inner = RoundedRect::new(
+            PixelRect::from_edges(20.0, 20.0, 200.0, 140.0)?,
+            CornerRadii::uniform(12.0)?,
+        );
+        let first_rect = RoundedRect::sharp(PixelRect::from_edges(40.0, 40.0, 120.0, 100.0)?);
+        let second_rect = RoundedRect::sharp(PixelRect::from_edges(125.0, 40.0, 180.0, 100.0)?);
+        let first_leaf = RetainedLeaf::record(|recorded| {
+            recorded.fill_rounded_rect(
+                first_rect,
+                Paint::solid(WorkingColor::from_srgb_u8(200, 120, 60, 255)),
+            );
+        })?;
+        let second_leaf = RetainedLeaf::record(|recorded| {
+            recorded.fill_rounded_rect(
+                second_rect,
+                Paint::solid(WorkingColor::from_srgb_u8(60, 120, 200, 255)),
+            );
+        })?;
+
+        let mut session = FrameSession::default();
+        let extent = PixelExtent::new(256, 256)?;
+        let mut draft = session.begin(extent);
+        draft.draw(|root| {
+            root.clipped(outer, |outer_clipped| {
+                outer_clipped.clipped(inner, |inner_clipped| {
+                    inner_clipped.place_retained(&first_leaf);
+                    inner_clipped.place_retained(&second_leaf);
+                });
+            });
+        });
+        let first_plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+        let first_clip = first_plan
+            .leaves()
+            .iter()
+            .find_map(|placed| placed.placement().clip())
+            .ok_or(DrawError::MissingShape)?;
+
+        let mut packer = SurfacePacker::new(256)?;
+        packer.pack_plan(
+            &first_plan,
+            &NoExternalImages,
+            OutputHeadroom::Unbounded,
+            true,
+        )?;
+        assert_cached_clip_shapes(&packer, &first_plan, first_clip)?;
+
+        let mut unclipped_draft = session.begin(extent);
+        unclipped_draft.draw(|root| {
+            root.place_retained(&first_leaf);
+        });
+        let unclipped_plan = FramePlanner::default().plan(unclipped_draft.finish_borrowed())?;
+        packer.pack_plan(
+            &unclipped_plan,
+            &NoExternalImages,
+            OutputHeadroom::Unbounded,
+            true,
+        )?;
+        assert!(packer.frame.rounded_clip_geometries.is_empty());
+
+        let single_clip = RoundedRect::new(
+            PixelRect::from_edges(15.0, 15.0, 220.0, 160.0)?,
+            CornerRadii::uniform(10.0)?,
+        );
+        let mut single_draft = session.begin(extent);
+        single_draft.draw(|root| {
+            root.clipped(single_clip, |clipped| {
+                clipped.place_retained(&first_leaf);
+            });
+        });
+        let single_plan = FramePlanner::default().plan(single_draft.finish_borrowed())?;
+        let third_clip = single_plan
+            .leaves()
+            .iter()
+            .find_map(|placed| placed.placement().clip())
+            .ok_or(DrawError::MissingShape)?;
+        packer.pack_plan(
+            &single_plan,
+            &NoExternalImages,
+            OutputHeadroom::Unbounded,
+            true,
+        )?;
+        assert_cached_clip_shapes(&packer, &single_plan, third_clip)
+    }
+
+    #[test]
+    fn precomputed_rounded_clip_geometry_matches_uncached_containment() -> Result<(), GpuDrawError>
+    {
+        let clip_shape = RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+                CornerRadii::uniform(20.0)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?;
+        let cached = RoundedClipGeometry::from_shape(&clip_shape)?;
+        let drawn_inside = AxisRrectGeometry::of(&RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+                CornerRadii::uniform(20.0)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?)
+        .ok_or(DrawError::MissingShape)?;
+        let drawn_protruding = AxisRrectGeometry::of(&RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+                CornerRadii::uniform(12.0)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?)
+        .ok_or(DrawError::MissingShape)?;
+        let axis_enclosed = ClipRegion::axis_rrect(
+            PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+            drawn_inside,
+        );
+        let axis_protruding = ClipRegion::axis_rrect(
+            PixelRect::from_edges(10.0, 10.0, 210.0, 150.0)?,
+            drawn_protruding,
+        );
+        assert_eq!(cached.encloses(axis_enclosed)?, Containment::Enclosed);
+        assert_eq!(cached.encloses(axis_protruding)?, Containment::Protruding);
+        for region in [
+            ClipRegion::rect(PixelRect::from_edges(40.0, 40.0, 180.0, 120.0)?),
+            ClipRegion::rect(PixelRect::from_edges(18.0, 18.0, 100.0, 100.0)?),
+            ClipRegion::rect(PixelRect::from_edges(12.0, 12.0, 50.0, 50.0)?),
+            ClipRegion::rect(PixelRect::from_edges(0.0, 0.0, 50.0, 50.0)?),
+            axis_enclosed,
+            axis_protruding,
+        ] {
+            assert_encloses_matches_uncached(&clip_shape, &cached, region)?;
+        }
+
+        let rotated_shape = RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(10.0, 10.0, 110.0, 110.0)?,
+                CornerRadii::uniform(12.0)?,
+            ),
+            AffineTransform::rotation(0.25)?,
+        )?;
+        let rotated_cached = RoundedClipGeometry::from_shape(&rotated_shape)?;
+        assert_encloses_matches_uncached(
+            &rotated_shape,
+            &rotated_cached,
+            ClipRegion::rect(PixelRect::from_edges(40.0, 40.0, 60.0, 60.0)?),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn precomputed_rounded_clip_geometry_matches_uncached_collapsed_and_overflow_errors()
+    -> Result<(), GpuDrawError> {
+        let collapsed_shape = RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(1.0e10, 1.0e10, 1.0e10 + 1.0e-4, 1.0e10 + 1.0e-4)?,
+                CornerRadii::uniform(1.0e-5)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?;
+        let collapsed_cached = RoundedClipGeometry::from_shape(&collapsed_shape)?;
+        assert_encloses_matches_uncached(
+            &collapsed_shape,
+            &collapsed_cached,
+            ClipRegion::rect(PixelRect::from_edges(
+                1.0e10 + 0.5e-5,
+                1.0e10 + 0.5e-5,
+                1.0e10 + 9.5e-5,
+                1.0e10 + 9.5e-5,
+            )?),
+        )?;
+
+        let overflow_shape = RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(0.0, 0.0, 1.0e40, 1.0e40)?,
+                CornerRadii::uniform(1.0e38)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?;
+        let overflow_cached = RoundedClipGeometry::from_shape(&overflow_shape)?;
+        let inside_band = ClipRegion::rect(PixelRect::from_edges(2.0e38, 2.0e38, 3.0e38, 3.0e38)?);
+        let outside_bounds = ClipRegion::rect(PixelRect::from_edges(-10.0, -10.0, 10.0, 10.0)?);
+        let inside_corner =
+            ClipRegion::rect(PixelRect::from_edges(0.5e38, 0.5e38, 0.6e38, 0.6e38)?);
+        let overflow_drawn = AxisRrectGeometry::of(&RoundedRectShape::new(
+            RoundedRect::new(
+                PixelRect::from_edges(0.0, 0.0, 1.0e40, 1.0e40)?,
+                CornerRadii::uniform(1.0e38)?,
+            ),
+            AffineTransform::IDENTITY,
+        )?)
+        .ok_or(DrawError::MissingShape)?;
+        let strict_overflow = ClipRegion::axis_rrect(
+            PixelRect::from_edges(0.0, 0.0, 1.0e40, 1.0e40)?,
+            overflow_drawn,
+        );
+
+        assert_eq!(
+            overflow_cached.encloses(inside_band)?,
+            Containment::Enclosed
+        );
+        assert_eq!(
+            overflow_cached.encloses(outside_bounds)?,
+            Containment::Protruding
+        );
+        assert!(matches!(
+            overflow_cached.encloses(inside_corner),
+            Err(DrawError::Scalar(ScalarError::NarrowingOverflow { .. }))
+        ));
+        assert!(matches!(
+            overflow_cached.encloses(strict_overflow),
+            Err(DrawError::Scalar(ScalarError::NarrowingOverflow { .. }))
+        ));
+        for region in [inside_band, outside_bounds, inside_corner, strict_overflow] {
+            assert_encloses_matches_uncached(&overflow_shape, &overflow_cached, region)?;
+        }
         Ok(())
     }
 }

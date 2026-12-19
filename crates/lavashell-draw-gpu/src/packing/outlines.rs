@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod clips;
 
-use super::axis_rrect::AxisRrectGeometry;
 use super::geometry::rect_area;
 use super::needs::PieceNeeds;
 use super::{Packing, entry_count};
@@ -9,7 +8,8 @@ use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::word_space::{narrow_to_f32, rect_edges};
 pub(super) use clips::{
-    BoxClipCoverage, ClipLists, ClipRegion, PackedClip, PlacementClipShape, box_clip_coverage,
+    BoxClipCoverage, ClipLists, ClipRegion, PackedClip, PlacementClipShape, RoundedClipGeometry,
+    box_clip_coverage,
 };
 use lavashell_draw::{
     ConvexOutline, DrawError, OutlineEdge, OutlinePiece, PathShape, PixelRect, RoundedRectShape,
@@ -26,7 +26,6 @@ pub(super) struct PackedOutline {
     fill: OutlineFill,
     pub(super) hole: Option<PixelRect>,
     inscribed_bands: [Option<PixelRect>; 2],
-    pub(super) axis: Option<AxisRrectGeometry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,7 +215,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             fill: layout.fill(),
             hole: super::geometry::covered_hole(&shape),
             inscribed_bands: layout.inscribed_bands,
-            axis: AxisRrectGeometry::of(&shape),
         };
         self.range().outline_at.extend([(id, packed)]);
         Ok(packed)

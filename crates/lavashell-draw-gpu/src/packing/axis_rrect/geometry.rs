@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::word_space::{narrow_to_f32, rect_edges};
-use lavashell_draw::{DrawError, PixelRect, PrimitiveShape, RoundedRectShape, ShapeArena, ShapeId};
+use crate::word_space::{narrow_to_f32, narrow_to_f32_scalar, rect_edges};
+use lavashell_draw::{
+    DrawError, PixelRect, PrimitiveShape, RoundedRectShape, ScalarError, ShapeArena, ShapeId,
+};
 use lavashell_draw_shaders::records::AxisRrectRecord;
 
 #[derive(Clone, Copy)]
@@ -39,6 +41,23 @@ impl AxisShape {
 pub(in crate::packing) enum Containment {
     Enclosed,
     Protruding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::packing) enum PrecomputedNarrowed {
+    Valid(AxisRrectGeometry),
+    Unrepresentable,
+    Failed(ScalarError),
+}
+
+impl PrecomputedNarrowed {
+    fn resolved(self) -> Result<Option<AxisRrectGeometry>, ScalarError> {
+        match self {
+            Self::Valid(geometry) => Ok(Some(geometry)),
+            Self::Unrepresentable => Ok(None),
+            Self::Failed(error) => Err(error),
+        }
+    }
 }
 
 enum RectContainmentSubject {
@@ -207,18 +226,20 @@ impl AxisRrectGeometry {
         )
     }
 
-    fn contains_narrowed(
+    pub(in crate::packing) fn contains_strict_using_narrowed(
         &self,
+        narrowed: PrecomputedNarrowed,
         inner: &Self,
-        narrow_inner: impl FnOnce() -> Result<Option<Self>, DrawError>,
     ) -> Result<Containment, DrawError> {
         if !self.contains(inner) {
             return Ok(Containment::Protruding);
         }
-        let (Some(outer), Some(narrowed_inner)) = (self.record()?, narrow_inner()?) else {
+        let (Some(outer), Some(narrowed_inner)) =
+            (narrowed.resolved()?, inner.narrowed().resolved()?)
+        else {
             return Ok(Containment::Protruding);
         };
-        Ok(if Self::from_record(outer.0).contains(&narrowed_inner) {
+        Ok(if outer.contains(&narrowed_inner) {
             Containment::Enclosed
         } else {
             Containment::Protruding
@@ -229,9 +250,22 @@ impl AxisRrectGeometry {
         &self,
         inner: &Self,
     ) -> Result<Containment, DrawError> {
-        self.contains_narrowed(inner, || {
-            Ok(inner.record()?.map(|record| Self::from_record(record.0)))
-        })
+        self.contains_strict_using_narrowed(self.narrowed(), inner)
+    }
+
+    pub(in crate::packing) fn contains_rect_using_narrowed(
+        &self,
+        narrowed: PrecomputedNarrowed,
+        rect: PixelRect,
+    ) -> Result<Containment, DrawError> {
+        let subject = RectContainmentSubject::of(rect);
+        if !self.contains(subject.geometry()) {
+            return Ok(Containment::Protruding);
+        }
+        let Some(outer) = narrowed.resolved()? else {
+            return Ok(Containment::Protruding);
+        };
+        subject.contains_in_narrowed(&outer)
     }
 
     pub(super) fn contains_rect_with_narrowed(
@@ -239,37 +273,19 @@ impl AxisRrectGeometry {
         narrowed: &Self,
         rect: PixelRect,
     ) -> Result<Containment, DrawError> {
-        let subject = RectContainmentSubject::of(rect);
-        if !self.contains(subject.geometry()) {
-            return Ok(Containment::Protruding);
-        }
-        subject.contains_in_narrowed(narrowed)
+        self.contains_rect_using_narrowed(PrecomputedNarrowed::Valid(*narrowed), rect)
     }
 
-    pub(in crate::packing) fn contains_rect(
-        &self,
-        rect: PixelRect,
-    ) -> Result<Containment, DrawError> {
-        let subject = RectContainmentSubject::of(rect);
-        if !self.contains(subject.geometry()) {
-            return Ok(Containment::Protruding);
-        }
-        let Some(outer) = self.record()? else {
-            return Ok(Containment::Protruding);
-        };
-        subject.contains_in_narrowed(&Self::from_record(outer.0))
-    }
-
-    pub(crate) fn record(&self) -> Result<Option<(AxisRrectRecord, bool)>, DrawError> {
-        let bounds = narrow_to_f32(self.bounds)?;
+    fn record_scalar(&self) -> Result<Option<(AxisRrectRecord, bool)>, ScalarError> {
+        let bounds = narrow_to_f32_scalar(self.bounds)?;
         let width = bounds[2] - bounds[0];
         let height = bounds[3] - bounds[1];
         if !(width > 0.0 && height > 0.0) {
             return Ok(None);
         }
         let [top_left, top_right, bottom_right, bottom_left] = self.corners;
-        let top = narrow_to_f32([top_left[0], top_left[1], top_right[0], top_right[1]])?;
-        let bottom = narrow_to_f32([
+        let top = narrow_to_f32_scalar([top_left[0], top_left[1], top_right[0], top_right[1]])?;
+        let bottom = narrow_to_f32_scalar([
             bottom_right[0],
             bottom_right[1],
             bottom_left[0],
@@ -295,6 +311,18 @@ impl AxisRrectGeometry {
             ],
         };
         Ok(Some((record, is_sharp)))
+    }
+
+    pub(in crate::packing) fn narrowed(&self) -> PrecomputedNarrowed {
+        match self.record_scalar() {
+            Ok(Some(record)) => PrecomputedNarrowed::Valid(Self::from_record(record.0)),
+            Ok(None) => PrecomputedNarrowed::Unrepresentable,
+            Err(error) => PrecomputedNarrowed::Failed(error),
+        }
+    }
+
+    pub(crate) fn record(&self) -> Result<Option<(AxisRrectRecord, bool)>, DrawError> {
+        self.record_scalar().map_err(DrawError::from)
     }
 }
 

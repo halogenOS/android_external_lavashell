@@ -413,6 +413,13 @@ enum AxisGeometryTestFailure {
     NotAxisAligned,
 }
 
+fn contains_rect(
+    geometry: &AxisRrectGeometry,
+    rect: PixelRect,
+) -> Result<Containment, lavashell_draw::DrawError> {
+    geometry.contains_rect_using_narrowed(geometry.narrowed(), rect)
+}
+
 #[test]
 fn axis_geometry_contains_rect_and_strict_handle_corners_degenerate_rects_and_translation()
 -> Result<(), AxisGeometryTestFailure> {
@@ -424,24 +431,24 @@ fn axis_geometry_contains_rect_and_strict_handle_corners_degenerate_rects_and_tr
     let tile_geom = AxisRrectGeometry::of(&tile).ok_or(AxisGeometryTestFailure::NotAxisAligned)?;
     let icon_rect = PixelRect::from_edges(15.0, 15.0, 41.0, 41.0)?;
     assert!(AxisRrectGeometry::sharp_rect(icon_rect).is_some());
-    assert_eq!(tile_geom.contains_rect(icon_rect)?, Containment::Enclosed);
+    assert_eq!(contains_rect(&tile_geom, icon_rect)?, Containment::Enclosed);
 
     let protruding_rect = PixelRect::from_edges(4.0, 4.0, 52.0, 52.0)?;
     assert_eq!(
-        tile_geom.contains_rect(protruding_rect)?,
+        contains_rect(&tile_geom, protruding_rect)?,
         Containment::Protruding
     );
 
     let zero_width_inside = PixelRect::from_edges(15.0, 15.0, 15.0, 41.0)?;
     assert!(AxisRrectGeometry::sharp_rect(zero_width_inside).is_none());
     assert_eq!(
-        tile_geom.contains_rect(zero_width_inside)?,
+        contains_rect(&tile_geom, zero_width_inside)?,
         Containment::Enclosed
     );
 
     let zero_width_outside_corner = PixelRect::from_edges(3.0, 3.0, 3.0, 53.0)?;
     assert_eq!(
-        tile_geom.contains_rect(zero_width_outside_corner)?,
+        contains_rect(&tile_geom, zero_width_outside_corner)?,
         Containment::Protruding
     );
 
@@ -452,14 +459,20 @@ fn axis_geometry_contains_rect_and_strict_handle_corners_degenerate_rects_and_tr
     )?;
     let pill_geom = AxisRrectGeometry::of(&pill).ok_or(AxisGeometryTestFailure::NotAxisAligned)?;
     let padded_text = PixelRect::from_edges(7.0, 3.0, 53.0, 17.0)?;
-    assert_eq!(pill_geom.contains_rect(padded_text)?, Containment::Enclosed);
+    assert_eq!(
+        contains_rect(&pill_geom, padded_text)?,
+        Containment::Enclosed
+    );
 
     let shifted_pill = pill_geom.translated([100.0, 50.0]);
     assert!(shifted_pill.is_some());
     if let Some(shifted) = shifted_pill {
         assert_eq!(shifted.contains_strict(&shifted)?, Containment::Enclosed);
         let shifted_text = PixelRect::from_edges(107.0, 53.0, 153.0, 67.0)?;
-        assert_eq!(shifted.contains_rect(shifted_text)?, Containment::Enclosed);
+        assert_eq!(
+            contains_rect(&shifted, shifted_text)?,
+            Containment::Enclosed
+        );
     }
     assert!(pill_geom.translated([f64::INFINITY, 0.0]).is_none());
 

@@ -234,7 +234,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn op_path_mask_support_with_placement(
-        &self,
+        &mut self,
         op: &PrimitiveOp,
         placement: Placement,
     ) -> Result<PathMaskClipSupport, GpuDrawError> {
@@ -326,7 +326,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn placement_allows_box_only_reuse(
-        &self,
+        &mut self,
         placement: Placement,
         bounds: Option<PixelRect>,
     ) -> Result<PlacementCompatibility, GpuDrawError> {
@@ -342,17 +342,17 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn placement_clip_matches_baked(
-        &self,
+        &mut self,
         placement: Placement,
         region: ClipRegion,
     ) -> Result<PlacementCompatibility, GpuDrawError> {
-        let (Some(mut clips), Some(baked_local_clip)) = (
-            self.placement_local_axis_clips(placement),
-            region.axis_shape,
-        ) else {
+        let Some(baked_local_clip) = region.axis_shape else {
             return Ok(PlacementCompatibility::Repack);
         };
-        if clips.any(|(_, local)| local == baked_local_clip)
+        let matches_clip = self
+            .placement_local_axis_clips(placement)
+            .is_some_and(|mut clips| clips.any(|(_, local)| local == baked_local_clip));
+        if matches_clip
             && self.placement_clip_shape_within(placement, region)? == PlacementClipShape::BoxOnly
         {
             Ok(PlacementCompatibility::Compatible)
@@ -362,7 +362,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     }
 
     fn op_placement_compatible_with_placement(
-        &self,
+        &mut self,
         packed: &PackedLeaf<Sampling>,
         op_index: usize,
         old_op: &PrimitiveOp,

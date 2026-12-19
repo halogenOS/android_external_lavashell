@@ -102,7 +102,7 @@ fn verify_band_partition(
             let hits = counts[row_idx * width + col_idx];
             let pixel = PixelRect::from_edges(x, y, x + 1.0, y + 1.0)?;
             let outside_outer = is_strictly_outside(&outer_narrowed, pixel);
-            let inside_inner = inner_geo.contains_rect(pixel)? == Containment::Enclosed;
+            let inside_inner = super::contains_rect(&inner_geo, pixel)? == Containment::Enclosed;
             if outside_outer || inside_inner {
                 assert!(hits <= 1, "empty pixel ({x}, {y}) covered {hits} times");
             } else {

@@ -7,7 +7,7 @@ mod radial_disk;
 mod split;
 
 pub(crate) use geometry::AxisRrectGeometry;
-pub(in crate::packing) use geometry::{AxisShape, Containment};
+pub(in crate::packing) use geometry::{AxisShape, Containment, PrecomputedNarrowed};
 pub(super) use split::SplitAxisQuads;
 
 use super::Packing;

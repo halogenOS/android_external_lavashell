@@ -40,7 +40,7 @@ pub(super) enum PathMaskClipSupport {
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn placement_clip_path_mask_support(
-        &self,
+        &mut self,
         placement: Placement,
         quad: PixelRect,
     ) -> Result<PathMaskClipSupport, GpuDrawError> {
