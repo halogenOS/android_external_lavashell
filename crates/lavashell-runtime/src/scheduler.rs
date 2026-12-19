@@ -237,8 +237,9 @@ impl FrameScheduler {
     }
 
     fn next_wake(&self, now: Duration) -> Option<Duration> {
+        let redraw = self.redraw;
         (self.surfaces.values())
-            .filter_map(|pacing| pacing.wake(now))
+            .filter_map(|pacing| pacing.wake(redraw, now))
             .min()
     }
 

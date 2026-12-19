@@ -42,7 +42,7 @@ impl FrameDueTimes {
         now >= self.next_unused_due(last_frame_target)
     }
 
-    fn next_unused_due(self, last_frame_target: Option<Duration>) -> Duration {
+    pub(crate) fn next_unused_due(self, last_frame_target: Option<Duration>) -> Duration {
         last_frame_target.map_or(self.0.first(), |target| self.0.after(target))
     }
 }

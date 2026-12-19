@@ -235,3 +235,54 @@ fn a_pending_app_timed_frame_stays_wanted_and_draws_again_at_the_next_due_time()
     assert_eq!(script.demands.last(), Some(&FrameDemand::Idle));
     Ok(())
 }
+
+#[test]
+fn an_early_display_ready_on_an_app_timed_surface_wakes_at_the_next_due_time() -> TestResult {
+    let (mut script, first) = drawn_at_10(on_change())?;
+    assert!(script.at(10, wants(ViewState::Changed, None)?).is_empty());
+    assert!(script.at(13, shown(first, ms(3))?).is_empty());
+    assert_eq!(script.next_wake_at(13), None);
+    assert!(script.at(15, display_ready()?).is_empty());
+    assert_eq!(script.next_wake_at(15), Some(ms(20)));
+    assert_eq!(script.wakes.last(), Some(&Some(ms(20))));
+    let second = script.compose_at(20, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(20));
+    Ok(())
+}
+
+#[test]
+fn an_app_timed_surface_waiting_for_display_ready_does_not_wake_at_the_next_due_time() -> TestResult
+{
+    let mut script = idle_after_a_frame_at_10(on_change())?;
+    assert_eq!(script.next_wake_at(11), None);
+    assert!(script.at(12, wants(ViewState::Changed, None)?).is_empty());
+    assert_eq!(script.next_wake_at(12), None);
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Wanted));
+    assert!(script.at(15, display_ready()?).is_empty());
+    assert_eq!(script.next_wake_at(15), Some(ms(20)));
+    Ok(())
+}
+
+#[test]
+fn an_early_display_ready_while_drawing_an_app_timed_surface_wakes_at_the_next_due_time()
+-> TestResult {
+    let (mut script, first) = drawn_at_10(on_change())?;
+    assert_eq!(first.presentation, ms(10));
+    assert!(script.at(11, wants(ViewState::Changed, None)?).is_empty());
+    assert_eq!(script.next_wake_at(11), None);
+    assert!(script.at(15, display_ready()?).is_empty());
+    assert_eq!(script.next_wake_at(15), Some(ms(20)));
+    let second = script.compose_at(20, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(20));
+    Ok(())
+}
+
+#[test]
+fn an_early_display_ready_for_an_unchanged_app_timed_surface_stays_idle_without_a_wake()
+-> TestResult {
+    let mut script = idle_after_a_frame_at_10(on_change())?;
+    assert!(script.at(15, display_ready()?).is_empty());
+    assert_eq!(script.next_wake_at(15), None);
+    assert_eq!(script.demands.last(), Some(&FrameDemand::Idle));
+    Ok(())
+}

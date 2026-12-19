@@ -73,6 +73,14 @@ impl FrameClock {
         }
     }
 
+    #[must_use]
+    pub fn next_due(&self) -> Option<Duration> {
+        match self.timer {
+            FrameTimer::Display => None,
+            FrameTimer::App(due_times) => Some(due_times.next_unused_due(self.last_sample)),
+        }
+    }
+
     pub fn sample(&mut self, now: Duration) -> FrameTime {
         let target = self.predict(now);
         let delta = (self.last_sample).map_or(Duration::ZERO, |last| target.saturating_sub(last));
@@ -127,8 +135,10 @@ mod tests {
         clock.set_timer(FrameTimer::App(due_times));
         clock.set_output_refresh(Some(Duration::from_millis(10)));
         assert_eq!(clock.timer(), FrameTimer::App(due_times));
+        assert_eq!(clock.next_due(), Some(Duration::from_millis(100)));
         clock.set_timer(FrameTimer::Display);
         assert_eq!(clock.timer(), FrameTimer::Display);
+        assert_eq!(clock.next_due(), None);
         assert!(clock.is_due(Duration::from_millis(5)));
         assert_eq!(
             clock.sample(Duration::from_millis(5)).refresh,
@@ -307,9 +317,11 @@ mod tests {
     fn an_app_timed_clock_is_due_once_per_interval_from_the_first_due_time()
     -> Result<(), FrameIntervalIsZero> {
         let mut clock = app_timed(10, 100)?;
+        assert_eq!(clock.next_due(), Some(Duration::from_millis(100)));
         assert!(!clock.is_due(Duration::from_millis(99)));
         assert!(clock.is_due(Duration::from_millis(100)));
         let _first_frame_is_not_checked = clock.sample(Duration::from_millis(103));
+        assert_eq!(clock.next_due(), Some(Duration::from_millis(110)));
         assert!(!clock.is_due(Duration::from_millis(109)));
         assert!(clock.is_due(Duration::from_millis(110)));
         Ok(())

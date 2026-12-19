@@ -365,7 +365,7 @@ impl Pacing {
         }
     }
 
-    pub fn wake(&self, now: Duration) -> Option<Duration> {
+    pub fn wake(&self, redraw: RedrawPolicy, now: Duration) -> Option<Duration> {
         let change = self.next_change.map(|change| self.clock.start_for(change));
         let (change, refresh) = match self.stage {
             Stage::Unrendered { next_refresh: None } => (None, None),
@@ -376,11 +376,32 @@ impl Pacing {
             | Stage::Shown
             | Stage::Windowless => (change, None),
         };
-        [self.deadline, change, refresh]
+        let due = self.next_due_wake(redraw, now);
+        [self.deadline, change, refresh, due]
             .into_iter()
             .flatten()
             .filter(|wake| *wake > now)
             .min()
+    }
+
+    fn next_due_wake(&self, redraw: RedrawPolicy, now: Duration) -> Option<Duration> {
+        let due = self.clock.next_due()?;
+        let wanted = self.wanted?;
+        let trigger = Trigger::Redraw(redraw.redraw_for(self.clock.timer()));
+        let kind = self.kind_wanted(wanted.view, trigger, now)?;
+        let free = match self.stage {
+            Stage::Ready | Stage::Windowless => true,
+            Stage::Drawing {
+                display_ready: true,
+                next: NextWhileDrawing::Idle,
+                ..
+            } => matches!(kind, FrameKind::Compose | FrameKind::Slots),
+            Stage::Composing { .. }
+            | Stage::Drawing { .. }
+            | Stage::Shown
+            | Stage::Unrendered { .. } => false,
+        };
+        free.then_some(due)
     }
 
     fn leave_unrendered(&mut self, next_refresh: Option<Duration>, uncommitted: bool) {
@@ -434,7 +455,7 @@ impl Pacing {
         match self.kind_wanted(wanted.view, trigger, now) {
             Some(kind) if free && self.clock.is_due(now) => NextFrame::Start(kind),
             Some(_) => NextFrame::Later,
-            None if self.wake(now).is_some() || deadline_pending => NextFrame::Later,
+            None if self.wake(redraw, now).is_some() || deadline_pending => NextFrame::Later,
             None => NextFrame::Nothing,
         }
     }
