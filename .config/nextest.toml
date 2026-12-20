@@ -4,7 +4,7 @@
 gpu = { max-threads = 2 }
 
 [[profile.default.overrides]]
-filter = 'package(lavashell-bevy) | package(lavashell-draw-vulkan) | package(lavashell-renderer-vulkan) | package(lavashell-test-vulkan) | package(lavashell-test-vulkan-readback) | package(lavashell-vulkan)'
+filter = 'package(lavashell-aosp-host) | package(lavashell-bevy) | package(lavashell-draw-vulkan) | package(lavashell-renderer-vulkan) | package(lavashell-test-vulkan) | package(lavashell-test-vulkan-readback) | package(lavashell-vulkan)'
 test-group = 'gpu'
 
 [[profile.default.overrides]]

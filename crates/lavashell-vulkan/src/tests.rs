@@ -157,6 +157,7 @@ impl Deref for ValidatedDevice {
 pub(crate) const POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 pub(crate) struct PooledDeviceSlot {
+    baseline_device_refs: usize,
     queue: DeviceQueue,
     device: Arc<Device>,
     messages: InstanceMessages,
@@ -196,8 +197,9 @@ impl Drop for PooledDevice {
             return;
         }
         let idle = self.slot.queue.wait_until_idle();
+        let detached = Arc::strong_count(&self.slot.device) > self.slot.baseline_device_refs;
         let errors = self.slot.messages.take_errors();
-        if idle.is_err() || !errors.is_empty() {
+        if idle.is_err() || detached || !errors.is_empty() {
             self.slot.mark_discarded();
         }
         assert!(idle.is_ok(), "Vulkan queue idle wait failed: {idle:?}");
@@ -238,7 +240,9 @@ pub(crate) fn pooled_device_through(
         let (instance, messages) = validated_instance_messages(api_version, instance_extensions)?;
         let (physical, queue_family) = sole_graphics_device(&instance)?;
         let (device, queue) = create(physical, queue_family)?;
+        let baseline_device_refs = Arc::strong_count(&device);
         Ok::<_, TestError>(PooledDeviceSlot {
+            baseline_device_refs,
             queue,
             device,
             messages,
@@ -667,5 +671,209 @@ fn a_validated_device_fails_the_test_once_its_instance_reported_an_error() -> Re
     plant_error(device.instance())?;
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(device)));
     assert!(dropped.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_pooled_device_fails_the_test_and_discards_its_slot_once_its_instance_reported_an_error()
+-> Result<(), TestError> {
+    static ERROR_POOL: SlotPool<PooledDeviceSlot> = SlotPool::new(NonZeroUsize::MIN);
+    fn open(
+        physical: PhysicalDevice<'_>,
+        queue_family: u32,
+    ) -> Result<(Arc<Device>, DeviceQueue), Error> {
+        Device::create(
+            physical,
+            &DeviceRequest {
+                queue_family,
+                extensions: &[],
+                features: Features::default(),
+            },
+        )
+    }
+    let first = pooled_device(&ERROR_POOL, open)?;
+    let first_weak = Arc::downgrade(&first);
+    plant_error(first.instance())?;
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(first)));
+    assert!(dropped.is_err());
+
+    let second = pooled_device(&ERROR_POOL, open)?;
+    assert!(!first_weak.ptr_eq(&Arc::downgrade(&second)));
+    let second_ptr = Arc::as_ptr(&second);
+    drop(second);
+
+    let third = pooled_device(&ERROR_POOL, open)?;
+    assert_eq!(Arc::as_ptr(&third), second_ptr);
+    Ok(())
+}
+
+fn core_lifecycle_pipeline(
+    device: &Arc<Device>,
+    pass: &Arc<RenderPass>,
+    layout: Arc<DescriptorSetLayout>,
+) -> Result<Arc<GraphicsPipeline>, TestError> {
+    const WGSL: &str = "
+        @group(0) @binding(0) var<storage, read> tint: vec4<f32>;
+        @group(0) @binding(1) var picture: texture_2d<f32>;
+        @group(0) @binding(2) var linear: sampler;
+
+        @vertex
+        fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+            var corners = array<vec2<f32>, 3>(
+                vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0),
+            );
+            return vec4<f32>(corners[index], 0.0, 1.0);
+        }
+
+        @fragment
+        fn fs_main() -> @location(0) vec4<f32> {
+            return tint + textureSample(picture, linear, vec2(0.5, 0.5));
+        }
+    ";
+    let module = naga::front::wgsl::parse_str(WGSL).map_err(TestError::ParseShader)?;
+    let vertex = ShaderModule::new(
+        device,
+        &ValidatedShaderWords::compile(&module, ShaderStage::Vertex, "vs_main")?,
+    )?;
+    let fragment = ShaderModule::new(
+        device,
+        &ValidatedShaderWords::compile(&module, ShaderStage::Fragment, "fs_main")?,
+    )?;
+    let pipeline_layout = PipelineLayout::new(device, vec![layout], Vec::new())?;
+    let cache = PipelineCache::new(device, None)?;
+    let pipeline = GraphicsPipeline::new(
+        pass,
+        &pipeline_layout,
+        GraphicsPipelineSpec {
+            cache: cache.cache_ref(),
+            vertex: &vertex,
+            fragment: &fragment,
+            blend: None,
+        },
+    )?;
+    Ok(pipeline)
+}
+
+fn exercise_core_vulkan_resources(
+    device: &Arc<Device>,
+    queue: &mut DeviceQueue,
+) -> Result<(), TestError> {
+    let buffer = Buffer::new(
+        device,
+        BufferDescription {
+            size: std::num::NonZeroU64::try_from(16).map_err(TestError::BufferSize)?,
+            uses: BufferUses::new([BufferUse::Storage]),
+            memory: BufferMemoryKind::HostUpload,
+        },
+    )?;
+    let extent = vk::Extent2D {
+        width: 4,
+        height: 4,
+    };
+    let image = Image::new(
+        device,
+        &ImageDescription {
+            format: vk::Format::R8G8B8A8_UNORM,
+            extent,
+            usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST,
+        },
+    )?;
+    let sampled_image = Image::new(
+        device,
+        &ImageDescription {
+            format: vk::Format::R8G8B8A8_UNORM,
+            extent,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        },
+    )?;
+    let pass = RenderPass::new(
+        device,
+        ColorAttachment {
+            format: ColorFormat::R8G8B8A8Unorm,
+            load: AttachmentLoad::Clear,
+            final_layout: AttachmentLayout::ColorAttachment,
+        },
+    )?;
+    let framebuffer = Framebuffer::new(&pass, &ImageView::new(&image)?)?;
+    let sampler = Sampler::linear_clamp(device)?;
+    let stages = ShaderStages::new([ShaderStage::Fragment]);
+    let layout = DescriptorSetLayout::new(
+        device,
+        &[
+            DescriptorBinding {
+                binding: 0,
+                kind: DescriptorKind::StorageBuffer,
+                stages,
+            },
+            DescriptorBinding {
+                binding: 1,
+                kind: DescriptorKind::SampledImage,
+                stages,
+            },
+            DescriptorBinding {
+                binding: 2,
+                kind: DescriptorKind::Sampler,
+                stages,
+            },
+        ],
+    )?;
+    let mut pool = DescriptorPool::new(&layout, std::num::NonZeroU32::MIN)?;
+    let mut set = pool.allocate()?;
+    set.write_storage_buffer(0, &buffer)?;
+    set.write_sampled_image(
+        1,
+        &ImageView::new(&sampled_image)?,
+        SampledLayout::ShaderReadOnly,
+    )?;
+    set.write_sampler(2, &sampler)?;
+    let set = Arc::new(set);
+    let pipeline = core_lifecycle_pipeline(device, &pass, layout)?;
+    let timer = Arc::new(GpuTimer::new(
+        &device.timestamp_clock()?,
+        std::num::NonZeroU32::MIN,
+    )?);
+
+    let mut recording = Commands::new(device)?.record()?;
+    recording.discard(&image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
+    recording.discard(&sampled_image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)?;
+    recording.reset_timer(&timer)?;
+    recording.stamp_timer(&timer, 0, SpanEdge::Start)?;
+    recording.record_cleared_render_pass(&framebuffer, [0.0; 4], |drawing| {
+        drawing.bind_pipeline(&pipeline)?;
+        drawing.bind_descriptor_sets(&[&set])?;
+        drawing.draw(3, 1, 0)
+    })?;
+    recording.stamp_timer(&timer, 0, SpanEdge::End)?;
+    let submitted = recording.finish()?.submit(queue)?;
+    let (commands, spans) = queue.wait_for_timed(submitted, &timer)?;
+    drop(commands);
+    assert!(matches!(spans.as_slice(), [SpanTime::Elapsed(_)]));
+    Ok(())
+}
+
+#[test]
+fn an_isolated_device_destroys_core_vulkan_resources_without_leaks() -> Result<(), TestError> {
+    let mut validated = isolated_device()?;
+    exercise_core_vulkan_resources(&validated.device, &mut validated.queue)?;
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    validated.queue.begin_waiter_stop(Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = wake_tx.send(()) {
+            log::debug!("isolated device waiter stop notification dropped");
+        }
+    }));
+    while !validated.queue.poll_waiter_reaped() {
+        assert!(wake_rx.recv().is_ok());
+    }
+    let device_weak = Arc::downgrade(&validated.device);
+    let ValidatedDevice {
+        device,
+        queue,
+        errors,
+    } = validated;
+    drop((device, queue));
+    assert!(device_weak.upgrade().is_none());
+    drop(errors);
     Ok(())
 }

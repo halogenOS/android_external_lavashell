@@ -6,8 +6,8 @@ use crate::target::ShaderTarget;
 use naga::Module;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BuiltinProgram {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinProgram {
     Draw(ShaderGroup),
     External,
     Blur(BlurOutput),
@@ -67,18 +67,15 @@ pub(super) fn cached_module(
         next: OnceLock::new(),
     });
     loop {
+        while let Some(entry) = cursor.get() {
+            if entry.key == pending.key {
+                return Ok(Arc::clone(&entry.module));
+            }
+            cursor = &entry.next;
+        }
         match cursor.set(pending) {
             Ok(()) => return Ok(module),
-            Err(returned) => {
-                pending = returned;
-                let Some(entry) = cursor.get() else {
-                    return Ok(module);
-                };
-                if entry.key == pending.key {
-                    return Ok(Arc::clone(&entry.module));
-                }
-                cursor = &entry.next;
-            }
+            Err(returned) => pending = returned,
         }
     }
 }

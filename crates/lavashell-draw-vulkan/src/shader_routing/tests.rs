@@ -326,9 +326,9 @@ fn smaller_groups_much_faster() -> Result<CostTable, DeviceTestFailure> {
 
 struct StoredRouting {
     backend: VulkanDrawBackend,
-    device: PooledTestDevice,
     measured: MeasuredShaderCalibration,
     key: CalibrationKey,
+    device: PooledTestDevice,
 }
 
 fn started_over(
@@ -352,9 +352,9 @@ fn started_over(
     )?;
     Ok(StoredRouting {
         backend,
-        device,
         measured,
         key,
+        device,
     })
 }
 

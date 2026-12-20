@@ -137,6 +137,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     const TWO: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
@@ -206,5 +207,47 @@ mod tests {
             Err(never) => match never {},
         };
         assert_eq!(*recovered, 55);
+    }
+
+    #[test]
+    fn checkout_blocks_at_capacity_until_an_active_slot_is_returned() {
+        let pool = SlotPool::new(NonZeroUsize::MIN);
+        let created = AtomicUsize::new(0);
+        let mut first =
+            match pool.checkout(|| Ok::<_, Infallible>(created.fetch_add(1, Ordering::Relaxed))) {
+                Ok(slot) => slot,
+                Err(never) => match never {},
+            };
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                assert!(entered_tx.send(()).is_ok());
+                let mut second = match pool
+                    .checkout(|| Ok::<_, Infallible>(created.fetch_add(1, Ordering::Relaxed)))
+                {
+                    Ok(slot) => slot,
+                    Err(never) => match never {},
+                };
+                assert_eq!(*second, 7);
+                *second = 9;
+                drop(second);
+                assert!(done_tx.send(()).is_ok());
+            });
+            assert!(entered_rx.recv().is_ok());
+            *first = 7;
+            drop(first);
+            assert!(done_rx.recv().is_ok());
+            assert!(worker.join().is_ok());
+        });
+
+        assert_eq!(created.load(Ordering::Relaxed), 1);
+        let third =
+            match pool.checkout(|| Ok::<_, Infallible>(created.fetch_add(1, Ordering::Relaxed))) {
+                Ok(slot) => slot,
+                Err(never) => match never {},
+            };
+        assert_eq!(*third, 9);
     }
 }

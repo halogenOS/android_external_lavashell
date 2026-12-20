@@ -43,7 +43,6 @@ mod unaligned_effects;
 
 use ash::vk;
 use device_target::{DrawnFrame, PairedTarget};
-use lavashell_actor::{Closed, Merge, MergeEffect, Receiver, Sender, mailbox};
 use lavashell_draw::{
     CanvasBackend, CornerRadii, DrawError, ExecutionPlan, FrameDraft, FramePlanner, FrameSceneRef,
     FrameSession, OutputColorSpace, PixelExtent, PixelRect, ProgramRegisteredTwice, RoundedRect,
@@ -57,16 +56,18 @@ use lavashell_test_draw_reference::{
     HostTarget, PixelBuffer, ReferenceBackend, ReferencePrecision, WriteCounts,
 };
 use lavashell_test_vulkan::{
-    DebugMessenger, TestDeviceError, open_test_device, open_test_device_reporting_render_area_tiles,
+    DebugMessenger, SlotPool, TestDeviceError, checkout_test_device, open_test_device,
+    open_test_device_reporting_render_area_tiles, pipeline_cache_outlet,
+    shared_pipeline_cache_bytes,
 };
 use lavashell_test_vulkan_readback::Reader;
-use lavashell_vulkan::{Device, DeviceFeature, DeviceQueue, Features, OfferedDevice, QueuedTarget};
-use std::any::Any;
+use lavashell_vulkan::{
+    Device, DeviceFeature, DeviceQueue, Features, OfferedDevice, OfferedPipelineCache, QueuedTarget,
+};
 use std::error::Error;
 use std::iter::successors;
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, OnceLock, mpsc};
-use std::thread;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 const CODE_STEP_BOUND: u8 = 1;
 const WORKING_STEP_PER_WRITE: f64 = 1.0 / 1024.0;
@@ -132,8 +133,6 @@ enum VulkanTestFailure {
     Image(#[from] lavashell_draw_image::ImageFileError),
     #[error(transparent)]
     WritePng(#[from] lavashell_test_draw_reference::PngWriteError),
-    #[error("the shared test device actor stopped")]
-    SharedDeviceClosed,
 }
 
 enum_with_values! {
@@ -159,9 +158,9 @@ enum_with_values! {
 type TestBackend =
     Box<dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>>;
 
+const POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
 struct TestDevice {
-    dual_source: DualSourceBlending,
-    render_areas: RenderAreas,
     backend: TestBackend,
     reader: Reader,
     queue: DeviceQueue,
@@ -169,105 +168,19 @@ struct TestDevice {
     messenger: DebugMessenger,
 }
 
-enum AcquireOutcome {
-    Ready(Box<TestDevice>),
-    Failed(Box<VulkanTestFailure>),
-    Panicked(Box<dyn Any + Send>),
-}
-
-enum ReleaseOutcome {
-    Released,
-    Panicked(Box<dyn Any + Send>),
-}
-
-enum DeviceCommand {
-    Acquire {
-        dual_source: DualSourceBlending,
-        render_areas: RenderAreas,
-        reply: mpsc::Sender<AcquireOutcome>,
-        returned: mpsc::Receiver<TestDevice>,
-    },
-    ReleaseAndWait {
-        ready: mpsc::Sender<ReleaseOutcome>,
-        done: mpsc::Receiver<()>,
-    },
-}
-
-impl Merge for DeviceCommand {
-    type Key = ();
-
-    fn effect(&self) -> MergeEffect<()> {
-        MergeEffect::Appends
-    }
-}
-
-static SHARED: OnceLock<Sender<DeviceCommand>> = OnceLock::new();
-
-fn shared_device_actor() -> Result<&'static Sender<DeviceCommand>, VulkanTestFailure> {
-    if let Some(sender) = SHARED.get() {
-        return Ok(sender);
-    }
-    let (sender, commands) = mailbox();
-    drop(
-        thread::Builder::new()
-            .name("draw-vulkan-test-device".to_owned())
-            .spawn(move || serve_shared_device(&commands))?,
-    );
-    Ok(SHARED.get_or_init(|| sender))
-}
-
-fn serve_shared_device(commands: &Receiver<DeviceCommand>) {
-    let mut kept: Option<TestDevice> = None;
-    while let Ok(batch) = commands.take() {
-        for command in batch {
-            match command {
-                DeviceCommand::Acquire {
-                    dual_source,
-                    render_areas,
-                    reply,
-                    returned,
-                } => {
-                    let outcome = match kept.take() {
-                        Some(device)
-                            if device.dual_source == dual_source
-                                && device.render_areas == render_areas =>
-                        {
-                            AcquireOutcome::Ready(Box::new(device))
-                        }
-                        replaced => match panic::catch_unwind(AssertUnwindSafe(move || {
-                            drop(replaced);
-                            TestDevice::new(dual_source, render_areas)
-                        })) {
-                            Ok(Ok(device)) => AcquireOutcome::Ready(Box::new(device)),
-                            Ok(Err(error)) => AcquireOutcome::Failed(Box::new(error)),
-                            Err(payload) => AcquireOutcome::Panicked(payload),
-                        },
-                    };
-                    match outcome {
-                        AcquireOutcome::Ready(device) => {
-                            if reply.send(AcquireOutcome::Ready(device)).is_ok() {
-                                kept = returned.recv().ok();
-                            }
-                        }
-                        other => drop(reply.send(other)),
-                    }
-                }
-                DeviceCommand::ReleaseAndWait { ready, done } => {
-                    match panic::catch_unwind(AssertUnwindSafe(|| {
-                        drop(kept.take());
-                    })) {
-                        Ok(()) => {
-                            if ready.send(ReleaseOutcome::Released).is_ok() {
-                                match done.recv() {
-                                    Ok(()) | Err(mpsc::RecvError) => {}
-                                }
-                            }
-                        }
-                        Err(payload) => drop(ready.send(ReleaseOutcome::Panicked(payload))),
-                    }
-                }
-            }
-        }
+fn pool_for(
+    dual_source: DualSourceBlending,
+    render_areas: RenderAreas,
+) -> &'static SlotPool<TestDevice> {
+    static REQUESTED_REPORTED: SlotPool<TestDevice> = SlotPool::new(POOL_CAPACITY);
+    static LEFT_REPORTED: SlotPool<TestDevice> = SlotPool::new(NonZeroUsize::MIN);
+    static REQUESTED_TILED: SlotPool<TestDevice> = SlotPool::new(NonZeroUsize::MIN);
+    static LEFT_TILED: SlotPool<TestDevice> = SlotPool::new(NonZeroUsize::MIN);
+    match (dual_source, render_areas) {
+        (DualSourceBlending::Requested, RenderAreas::Reported) => &REQUESTED_REPORTED,
+        (DualSourceBlending::Left, RenderAreas::Reported) => &LEFT_REPORTED,
+        (DualSourceBlending::Requested, RenderAreas::ForcedTo32By16Tiles) => &REQUESTED_TILED,
+        (DualSourceBlending::Left, RenderAreas::ForcedTo32By16Tiles) => &LEFT_TILED,
     }
 }
 
@@ -298,8 +211,6 @@ impl TestDevice {
         .value;
         let reader = Reader::new(&device)?;
         Ok(Self {
-            dual_source,
-            render_areas,
             backend,
             reader,
             queue,
@@ -323,7 +234,7 @@ impl TestDevice {
     }
 
     fn require_no_reported_errors(&self) -> Result<(), VulkanTestFailure> {
-        let errors = self.messenger.errors();
+        let errors = self.messenger.take_errors();
         if errors.is_empty() {
             Ok(())
         } else {
@@ -351,45 +262,17 @@ fn on_test_device_with<Tested>(
     render_areas: RenderAreas,
     test: impl FnOnce(&mut TestDevice) -> Result<Tested, VulkanTestFailure>,
 ) -> Result<Tested, VulkanTestFailure> {
-    let (reply, acquired) = mpsc::channel();
-    let (return_sender, returned) = mpsc::channel();
-    shared_device_actor()?
-        .deliver(DeviceCommand::Acquire {
-            dual_source,
-            render_areas,
-            reply,
-            returned,
-        })
-        .map_err(|Closed| VulkanTestFailure::SharedDeviceClosed)?;
-    let mut device = match acquired
-        .recv()
-        .map_err(|mpsc::RecvError| VulkanTestFailure::SharedDeviceClosed)?
-    {
-        AcquireOutcome::Ready(device) => *device,
-        AcquireOutcome::Failed(error) => return Err(*error),
-        AcquireOutcome::Panicked(payload) => panic::resume_unwind(payload),
-    };
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        let tested = test(&mut device);
-        let reported = device.require_no_reported_errors();
-        (tested, reported)
-    }));
-    match outcome {
-        Ok((tested, reported)) => {
-            if reported.is_ok() {
-                drop(return_sender.send(device));
-            } else {
-                drop(panic::catch_unwind(AssertUnwindSafe(|| drop(device))));
-            }
-            reported?;
-            tested
-        }
-        Err(payload) => {
-            drop(panic::catch_unwind(AssertUnwindSafe(|| drop(device))));
-            drop(return_sender);
-            panic::resume_unwind(payload);
-        }
+    let mut slot = pool_for(dual_source, render_areas)
+        .checkout(|| TestDevice::new(dual_source, render_areas))?;
+    let tested = test(&mut slot);
+    let idle = slot.queue.wait_until_idle();
+    let reported = slot.require_no_reported_errors();
+    if idle.is_err() || reported.is_err() {
+        slot.mark_discarded();
     }
+    idle?;
+    reported?;
+    tested
 }
 
 fn with_test_device<Tested>(
@@ -398,31 +281,15 @@ fn with_test_device<Tested>(
     on_test_device(DualSourceBlending::Requested, test)
 }
 
-fn without_shared_test_device<Tested>(
-    test: impl FnOnce() -> Result<Tested, VulkanTestFailure>,
-) -> Result<Tested, VulkanTestFailure> {
-    let (ready, released) = mpsc::channel();
-    let (done_sender, done) = mpsc::channel();
-    shared_device_actor()?
-        .deliver(DeviceCommand::ReleaseAndWait { ready, done })
-        .map_err(|Closed| VulkanTestFailure::SharedDeviceClosed)?;
-    match released
-        .recv()
-        .map_err(|mpsc::RecvError| VulkanTestFailure::SharedDeviceClosed)?
-    {
-        ReleaseOutcome::Released => {}
-        ReleaseOutcome::Panicked(payload) => panic::resume_unwind(payload),
-    }
-    let tested = test();
-    match done_sender.send(()) {
-        Ok(()) | Err(mpsc::SendError(())) => {}
-    }
-    tested
-}
-
 fn offered(device: Arc<Device>) -> Store {
     let mut offered = Store::default();
     offered.layer(|layer: &mut OfferedDevice| layer.offer(device));
+    offered.layer(|layer: &mut OfferedPipelineCache| {
+        if let Some(bytes) = shared_pipeline_cache_bytes() {
+            layer.offer(bytes);
+        }
+        layer.offer_writer(pipeline_cache_outlet());
+    });
     offered
 }
 
@@ -641,17 +508,16 @@ fn max_scaled_working_error(drawn: &WorkingImage, reference: &WorkingImage) -> f
 #[test]
 fn store_selects_reference_for_a_host_target_while_a_device_is_offered()
 -> Result<(), VulkanTestFailure> {
-    without_shared_test_device(|| {
-        let (device, _queue, _device_messages) =
-            open_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
-        let selected =
-            select_backend::<dyn CanvasBackend<HostTarget>>(&registered(), &offered(device))?;
-        assert_eq!(
-            selected.name,
-            lavashell_test_draw_reference::REFERENCE_BACKEND_NAME
-        );
-        Ok(())
-    })
+    let device = checkout_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let selected = select_backend::<dyn CanvasBackend<HostTarget>>(
+        &registered(),
+        &offered(Arc::clone(&device)),
+    )?;
+    assert_eq!(
+        selected.name,
+        lavashell_test_draw_reference::REFERENCE_BACKEND_NAME
+    );
+    Ok(())
 }
 
 #[test]
@@ -669,15 +535,13 @@ fn store_selects_reference_when_the_machine_does_not_offer_a_device()
 #[test]
 fn store_selects_vulkan_for_a_render_target_only_when_a_device_is_offered()
 -> Result<(), VulkanTestFailure> {
-    without_shared_test_device(|| {
-        let (device, _queue, _device_messages) =
-            open_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
-        let selected = select_backend::<
-            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
-        >(&registered(), &offered(device))?;
-        assert_eq!(selected.name, BACKEND_NAME, "{:?}", selected.passed_over);
-        Ok(())
-    })?;
+    let device = checkout_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let selected = select_backend::<
+        dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
+    >(&registered(), &offered(Arc::clone(&device)))?;
+    assert_eq!(selected.name, BACKEND_NAME, "{:?}", selected.passed_over);
+    drop(selected);
+    drop(device);
     let without_device = select_backend::<
         dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
     >(&registered(), &Store::default());
@@ -700,18 +564,16 @@ fn feature_not_enabled(failure: &DrawError) -> Option<DeviceFeature> {
 #[test]
 fn store_refuses_vulkan_for_a_render_target_on_a_device_without_robust_buffer_access()
 -> Result<(), VulkanTestFailure> {
-    without_shared_test_device(|| {
-        let (device, _queue, _device_messages) = open_test_device(Features::default())?;
-        let selected = select_backend::<
-            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
-        >(&registered(), &offered(device));
-        assert!(matches!(
-            selected,
-            Err(SelectionError::NoneAvailable { failures }) if failures
-                .iter()
-                .map(|failure| (failure.name, feature_not_enabled(&failure.error)))
-                .eq([(BACKEND_NAME, Some(DeviceFeature::RobustBufferAccess))])
-        ));
-        Ok(())
-    })
+    let device = checkout_test_device(Features::default())?;
+    let selected = select_backend::<
+        dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
+    >(&registered(), &offered(Arc::clone(&device)));
+    assert!(matches!(
+        selected,
+        Err(SelectionError::NoneAvailable { failures }) if failures
+            .iter()
+            .map(|failure| (failure.name, feature_not_enabled(&failure.error)))
+            .eq([(BACKEND_NAME, Some(DeviceFeature::RobustBufferAccess))])
+    ));
+    Ok(())
 }

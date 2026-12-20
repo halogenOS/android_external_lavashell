@@ -2,24 +2,12 @@
 use crate::FastHashMap;
 use crate::error::VulkanDrawError;
 use lavashell_actor::ConsistentCell;
-use lavashell_draw_shaders::{BlurOutput, Program, ShaderGroup, ShaderProgram, ShaderTarget};
+use lavashell_draw_shaders::{BuiltinProgram, Program, ShaderTarget};
 use lavashell_vulkan::{
     Device, ImageSamplerPair, ShaderModule, ShaderPrecision, ShaderStage, ValidatedShaderWords,
 };
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum BuiltinProgram {
-    Draw(ShaderGroup),
-    External,
-    Blur(BlurOutput),
-    Encode,
-    Decode,
-    Copy,
-    Levels,
-    ShadowMask,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CachedWordsKey {
@@ -34,22 +22,6 @@ struct CachedWordsKey {
 static BUILTIN_WORDS: ConsistentCell<Option<FastHashMap<CachedWordsKey, ValidatedShaderWords>>> =
     ConsistentCell::new(None);
 
-impl BuiltinProgram {
-    const fn of(program: ShaderProgram) -> Option<Self> {
-        match program {
-            ShaderProgram::Draw(group) => Some(Self::Draw(group)),
-            ShaderProgram::External => Some(Self::External),
-            ShaderProgram::Blur(output) => Some(Self::Blur(output)),
-            ShaderProgram::Encode => Some(Self::Encode),
-            ShaderProgram::Decode => Some(Self::Decode),
-            ShaderProgram::Copy => Some(Self::Copy),
-            ShaderProgram::Levels => Some(Self::Levels),
-            ShaderProgram::ShadowMask => Some(Self::ShadowMask),
-            ShaderProgram::Registered(_) => None,
-        }
-    }
-}
-
 fn cached_words(
     program: &Program,
     stage: ShaderStage,
@@ -58,7 +30,7 @@ fn cached_words(
     precision: ShaderPrecision,
     build: impl FnOnce() -> Result<ValidatedShaderWords, VulkanDrawError>,
 ) -> Result<ValidatedShaderWords, VulkanDrawError> {
-    let Some(builtin) = BuiltinProgram::of(program.id()) else {
+    let Some(builtin) = program.id().builtin() else {
         return build();
     };
     let key = CachedWordsKey {

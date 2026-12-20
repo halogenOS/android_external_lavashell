@@ -2,6 +2,7 @@
 mod cache;
 mod entries;
 
+pub use cache::BuiltinProgram;
 pub use entries::{
     BlurOutput, BlurStep, Brushing, COPY_ENTRY, COVER_VERTEX_ENTRY, DECODE_ENTRY, ENCODE_ENTRY,
     ExternalBrushing, FILL_ENTRY, HALVE_LEVEL_ENTRY, PLACE_LEVEL_ENTRY, ProgramBrushing,
@@ -20,7 +21,7 @@ use crate::prelude::wgsl_prelude;
 use crate::shader_composer::draw_source;
 use crate::shader_groups::ShaderGroup;
 use crate::target::ShaderTarget;
-use cache::{BuiltinProgram, cached_module};
+use cache::cached_module;
 use lavashell_draw::{ProgramId, ProgramInput};
 use naga::Module;
 use naga::front::wgsl;
@@ -98,6 +99,21 @@ const SOURCE_LEVEL: [ImageDeclaration; 1] = [ImageDeclaration::texture(
 )];
 
 impl ShaderProgram {
+    #[must_use]
+    pub const fn builtin(self) -> Option<BuiltinProgram> {
+        match self {
+            Self::Draw(group) => Some(BuiltinProgram::Draw(group)),
+            Self::External => Some(BuiltinProgram::External),
+            Self::Blur(output) => Some(BuiltinProgram::Blur(output)),
+            Self::Encode => Some(BuiltinProgram::Encode),
+            Self::Decode => Some(BuiltinProgram::Decode),
+            Self::Copy => Some(BuiltinProgram::Copy),
+            Self::Levels => Some(BuiltinProgram::Levels),
+            Self::ShadowMask => Some(BuiltinProgram::ShadowMask),
+            Self::Registered(_) => None,
+        }
+    }
+
     const fn frame_tables(self) -> &'static [FrameTableSlot] {
         match self {
             Self::Draw(_) | Self::External | Self::Registered(_) => &DRAWN_FRAME_TABLES,

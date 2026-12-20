@@ -90,7 +90,7 @@ pub(crate) fn new_draw_backend(
 
 pub(crate) struct PooledPipelines {
     pipelines: Pipelines,
-    _device: PooledTestDevice,
+    device: PooledTestDevice,
 }
 
 impl PooledPipelines {
@@ -98,10 +98,7 @@ impl PooledPipelines {
         let mut device = open_test_device_with(features)?;
         let cache = device.seed_pipeline_cache()?;
         let pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
-        Ok(Self {
-            pipelines,
-            _device: device,
-        })
+        Ok(Self { pipelines, device })
     }
 
     pub(crate) fn open_with_programs(
@@ -110,10 +107,11 @@ impl PooledPipelines {
     ) -> Result<Result<Self, VulkanDrawError>, DeviceTestFailure> {
         let mut device = open_test_device_with(features)?;
         let cache = device.seed_pipeline_cache()?;
-        Ok(Pipelines::new(cache, programs).map(|pipelines| Self {
-            pipelines,
-            _device: device,
-        }))
+        Ok(Pipelines::new(cache, programs).map(|pipelines| Self { pipelines, device }))
+    }
+
+    pub(crate) fn device(&self) -> &Arc<Device> {
+        self.device.device()
     }
 }
 
@@ -133,9 +131,15 @@ impl DerefMut for PooledPipelines {
 
 impl Drop for PooledPipelines {
     fn drop(&mut self) {
-        if !std::thread::panicking()
-            && let Ok(bytes) = self.pipelines.cache_bytes()
-        {
+        if std::thread::panicking() {
+            return;
+        }
+        let bytes = self.pipelines.cache_bytes();
+        assert!(
+            bytes.is_ok(),
+            "reading test pipeline cache bytes failed: {bytes:?}"
+        );
+        if let Ok(bytes) = bytes {
             record_pipeline_cache_bytes(bytes);
         }
     }
@@ -161,7 +165,7 @@ pub(crate) fn create_render_target(
     recording.discard(&image, resting)?;
     let (created, target) =
         (recording.finish()?).submit_as_render_target(queue, &image, resting, WORKING_SPACE)?;
-    let _idle_commands: Commands = queue.wait_for(created)?;
+    drop(queue.wait_for(created)?);
     Ok(target)
 }
 

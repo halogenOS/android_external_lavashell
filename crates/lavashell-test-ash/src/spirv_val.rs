@@ -38,10 +38,12 @@ pub fn validate_spirv_words(words: &[u32]) -> Result<(), SpirvValError> {
     }
     let verdict = validator.wait_with_output().map_err(SpirvValError::Run)?;
     if verdict.status.success() {
-        validated_modules()
+        let mut cache = validated_modules()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend([Box::from(words)]);
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.contains(words) {
+            assert!(cache.insert(Box::from(words)));
+        }
         Ok(())
     } else {
         Err(SpirvValError::Refused {

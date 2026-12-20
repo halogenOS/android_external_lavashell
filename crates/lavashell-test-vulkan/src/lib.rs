@@ -16,14 +16,15 @@ mod uploaded_external_image;
 pub use debug_messenger::{DebugMessenger, DebugMessengerError};
 pub use device_pool::{
     PooledTestDevice, checkout_test_device, pipeline_cache_outlet, record_pipeline_cache_bytes,
+    shared_pipeline_cache_bytes,
 };
 pub use dma_buf::{DmaBufGpuWriter, DmaBufWriteError, write_linear_dma_buf};
 pub use external_encoding::ExternalEncoding;
 pub use foreign_producer::{ForeignProducer, ForeignProducerError, ProducerStep};
 pub use headless_window::{HeadlessWindow, HeadlessWindowWithAccess};
 pub use lavashell_test_ash::{
-    RelaxedOpKind, RelaxedPrecisionAudit, RelaxedPrecisionViolation, SizeQuery, SpirvValError,
-    UnreadableSpirv, inspect_relaxed_precision, size_queries_in,
+    RelaxedOpKind, RelaxedPrecisionAudit, RelaxedPrecisionViolation, SizeQuery, SlotPool,
+    SpirvValError, UnreadableSpirv, inspect_relaxed_precision, size_queries_in,
 };
 pub use memory_type::host_readable_memory_type;
 pub use produced_memory::ProducedForeignMemory;

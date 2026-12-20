@@ -70,6 +70,26 @@ fn wait_for_all_replies(
     Ok(compiler)
 }
 
+fn shutdown_compiler(
+    mut compiler: AsyncCompiler,
+    pipelines: &mut Pipelines,
+) -> Result<(), CompileTestFailure> {
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    compiler.begin_shutdown(Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = wake_tx.send(()) {
+            log::debug!("test compiler shutdown waiter already finished");
+        }
+    }));
+    let mut stopping = Some(compiler);
+    while let Some(active) = stopping.take() {
+        stopping = active.stop_and_merge(pipelines);
+        if stopping.is_some() {
+            wake_rx.recv()?;
+        }
+    }
+    Ok(())
+}
+
 fn built_keys(replies: Vec<CompileReply>) -> Result<Vec<PipelineKey>, CompileTestFailure> {
     replies
         .into_iter()
@@ -403,19 +423,7 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
         .request(&mut stop_merge_pipelines, vec![rects])
         .ok_or(CompileTestFailure::CompilerStopped)?;
     stop_merge_compiler = wait_for_all_replies(stop_merge_compiler, &mut stop_merge_pipelines)?;
-    let (stop_wake_tx, stop_wake_rx) = std::sync::mpsc::channel();
-    stop_merge_compiler.begin_shutdown(Arc::new(move || {
-        if let Err(std::sync::mpsc::SendError(())) = stop_wake_tx.send(()) {
-            log::debug!("test stop_and_merge waiter already finished");
-        }
-    }));
-    let mut stopping = Some(stop_merge_compiler);
-    while let Some(active) = stopping.take() {
-        stopping = active.stop_and_merge(&mut stop_merge_pipelines);
-        if stopping.is_some() {
-            stop_wake_rx.recv()?;
-        }
-    }
+    shutdown_compiler(stop_merge_compiler, &mut stop_merge_pipelines)?;
     assert!(stop_merge_pipelines.is_built(rects));
     assert_eq!(stop_merge_pipelines.pipelines_built(), 1);
     Ok(())
@@ -444,8 +452,8 @@ fn worker_prebuilds_every_persistable_pipeline_kind_and_merges_on_adoption()
     for key in keys {
         assert!(pipelines.is_built(key));
     }
+    shutdown_compiler(compiler, &mut pipelines)?;
     record_pipeline_cache_bytes(pipelines.cache_bytes()?);
-    drop(compiler);
     Ok(())
 }
 

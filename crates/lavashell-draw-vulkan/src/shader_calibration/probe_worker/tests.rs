@@ -82,7 +82,7 @@ fn draw_and_finish(
 #[test]
 fn every_clear_and_warm_up_frame_draws_on_a_device_and_retains_one_plan_per_scene()
 -> Result<(), CalibrationTestFailure> {
-    let (_device, mut worker, replies, progress_rx) = started_worker()?;
+    let (device, mut worker, replies, progress_rx) = started_worker()?;
     assert!(matches!(
         worker.session,
         ProbeSessionState::Unstarted { .. }
@@ -155,13 +155,15 @@ fn every_clear_and_warm_up_frame_draws_on_a_device_and_retains_one_plan_per_scen
     let distinct_scenes = 1 + MenuGroup::ALL.len() + (MenuGroup::ALL.len() - 1);
     assert_eq!(session.plans.len(), distinct_scenes);
     assert!(no_reply_arrived(&replies));
+    drop((worker, replies, progress_rx));
+    drop(device);
     Ok(())
 }
 
 #[test]
 fn real_device_calibration_completes_and_prices_every_served_class()
 -> Result<(), CalibrationTestFailure> {
-    let (_device, mut worker, replies, progress_rx) = started_worker()?;
+    let (device, mut worker, replies, progress_rx) = started_worker()?;
     let mut ticks = 0_usize;
     loop {
         let flow = worker.handle(ProbeRequest::Tick { gpu_headroom: None })?;
@@ -200,13 +202,15 @@ fn real_device_calibration_completes_and_prices_every_served_class()
     assert!(costs.prices_every_served_class());
     assert_ne!(pipeline_bytes, Vec::<u8>::new());
     assert_ne!(built_pipelines, 0);
+    drop((worker, replies, progress_rx));
+    drop(device);
     Ok(())
 }
 
 #[test]
 fn stop_request_drains_in_flight_probe_and_replies_stopped_without_blocking()
 -> Result<(), CalibrationTestFailure> {
-    let (_device, mut worker, replies, progress_rx) = started_worker()?;
+    let (device, mut worker, replies, progress_rx) = started_worker()?;
     assert_eq!(
         worker.handle(ProbeRequest::Tick { gpu_headroom: None })?,
         Flow::Continue
@@ -230,13 +234,15 @@ fn stop_request_drains_in_flight_probe_and_replies_stopped_without_blocking()
         arrived.into_iter().next(),
         Some(ProbeReply::Stopped { .. })
     ));
+    drop((worker, replies, progress_rx));
+    drop(device);
     Ok(())
 }
 
 #[test]
 fn stop_before_first_tick_stops_without_starting_a_sibling_device()
 -> Result<(), CalibrationTestFailure> {
-    let (_device, mut worker, replies, progress_rx) = started_worker()?;
+    let (device, mut worker, replies, progress_rx) = started_worker()?;
     drop(progress_rx);
     assert_eq!(worker.handle(ProbeRequest::Stop)?, Flow::Stop);
     assert!(matches!(worker.session, ProbeSessionState::Finished));
@@ -250,5 +256,7 @@ fn stop_before_first_tick_stops_without_starting_a_sibling_device()
             built_pipelines: 0,
         }) if pipeline_bytes.is_empty()
     ));
+    drop((worker, replies));
+    drop(device);
     Ok(())
 }
