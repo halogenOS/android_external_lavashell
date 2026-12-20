@@ -84,8 +84,8 @@ fn an_effect_registered_twice_is_refused_and_the_first_registration_stays() -> R
 #[test]
 fn a_store_holding_an_effect_registered_twice_builds_no_painter() {
     let mut registered = Store::default();
-    crate::register::register(&mut registered);
-    crate::register::register(&mut registered);
+    register_backdrop(&mut registered);
+    register_backdrop(&mut registered);
     let painter = crate::Painter::new(
         &registered,
         &crate::test_font::no_system_fonts(),

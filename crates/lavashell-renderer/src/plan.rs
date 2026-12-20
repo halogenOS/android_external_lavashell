@@ -224,14 +224,20 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         if self.skip_children {
             return saved;
         }
-        let output = self.dp_to_output.then(group.world);
+        let original_transform = group.values.transform;
+        let mut output = self.dp_to_output.then(group.world);
         if group.snaps_translation {
-            group.values.transform = snap_translation_to_pixels(group.values.transform, output);
+            let snapped = snap_translation_to_pixels(original_transform, output);
+            if snapped != original_transform {
+                let delta = Affine::translate(Point::new(
+                    snapped.translation.x - original_transform.translation.x,
+                    snapped.translation.y - original_transform.translation.y,
+                ));
+                output = output.then(delta);
+                group.values.transform = snapped;
+            }
         }
-        let placement = LeafPlacement {
-            pixels_per_dp: output.stretch(),
-        };
-        match bridge::prepare_group(&group.values, placement, self.recorder.source_filters) {
+        match bridge::prepare_group(&group.values, output, self.recorder.source_filters) {
             Ok(PreparedGroup::Collapsed) => {
                 self.skip_children = true;
                 saved

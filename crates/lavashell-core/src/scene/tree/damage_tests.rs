@@ -107,6 +107,42 @@ fn changing_a_group_stretch_slot_damages_its_bounds() -> TestResult {
 }
 
 #[test]
+fn changing_a_child_inside_a_steady_stretched_group_damages_its_stretched_screen_rect() -> TestResult
+{
+    let bounds = Rect::new(0.dp(), 0.dp(), 80.dp(), 80.dp());
+    let stretch = EdgeStretch::along(bounds, crate::geometry::Axis::Vertical, damp_stretch(1.0));
+    let badge = Rect::new(20.dp(), 34.dp(), 20.dp(), 12.dp());
+    let mut tree = presented([
+        insert(
+            1,
+            None,
+            0,
+            Node::Group(Group {
+                transform: Slot::Value(Affine::translate(Point::new(20.dp(), 10.dp()))),
+                stretch: Some(Box::new(Slot::Value(stretch))),
+                ..Group::default()
+            }),
+        ),
+        insert(2, Some(1), 0, fill(badge)?),
+    ])?;
+    tree.apply([Change::SetContent {
+        id: SceneNodeId(2),
+        content: fill_content(badge)?,
+    }])?;
+    let damage = tree.damage(Duration::ZERO).required("damage")?;
+    let screen_stretch = EdgeStretch {
+        bounds: Rect::new(20.dp(), 10.dp(), 80.dp(), 80.dp()),
+        ..stretch
+    };
+    let stretched =
+        screen_stretch.map_content_rect_to_screen(Rect::new(40.dp(), 44.dp(), 20.dp(), 12.dp()));
+    assert!(damage.y <= stretched.y);
+    assert!(damage.y + damage.height >= stretched.y + stretched.height);
+    assert!(damage.height < 30.dp());
+    Ok(())
+}
+
+#[test]
 fn a_rotated_packet_damages_its_mapped_footprint_only() -> TestResult {
     let turned = Affine {
         xx: 0.0,

@@ -41,6 +41,8 @@ pub(crate) enum TestError {
     #[error(transparent)]
     Draw(#[from] lavashell_draw::DrawError),
     #[error(transparent)]
+    Programs(#[from] lavashell_draw::ProgramRegisteredTwice),
+    #[error(transparent)]
     Scalar(#[from] lavashell_draw::ScalarError),
     #[error(transparent)]
     PixelImage(#[from] lavashell_core::prelude::PixelImageError),

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::source_filters::register_source_filter;
+use crate::stretch::StretchProgram;
 use lavashell_core::prelude::*;
 use lavashell_core::units::NonNegativeDp;
 use lavashell_draw::{
-    Program, ProgramError, ProgramId, ReadsLayer, WorkingPixel, register_program,
+    Program, ProgramError, ProgramId, ReadsLayer, VectorPoint, WorkingPixel, register_program,
 };
 use lavashell_store::Store;
 use lavashell_test_draw_reference::register_reference_program;
@@ -41,6 +42,14 @@ pub fn register_dim(registered: &mut Store) {
         Ok(WorkingPixel::new([0, 1, 2, 3].map(|channel| {
             input[channel] * f64::from(amounts[channel])
         }))?)
+    });
+}
+
+pub fn register_stretch_reference(registered: &mut Store) {
+    register_reference_program::<StretchProgram>(registered, |parameters, _no_elements, site| {
+        let local = site.local()?;
+        let [x, y] = parameters.source_point([local.x(), local.y()]);
+        Ok(site.input_at(VectorPoint::new(x, y)?)?)
     });
 }
 

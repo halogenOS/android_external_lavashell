@@ -101,6 +101,7 @@ impl PaintedView<'_> {
 struct Enclosing {
     changed: bool,
     area: VisibleArea,
+    stretch_depth: usize,
 }
 
 struct Pass<'a> {
@@ -109,6 +110,7 @@ struct Pass<'a> {
     visited_existing: usize,
     pixel: Dp,
     scope: Enclosing,
+    stretches: Vec<EdgeStretch>,
     damage: Option<Rect>,
 }
 
@@ -143,7 +145,9 @@ impl DamageTracker {
             scope: Enclosing {
                 changed: false,
                 area: VisibleArea::new(area),
+                stretch_depth: 0,
             },
+            stretches: Vec::new(),
             damage: initial_damage,
         };
         scene.paint_order().walk_stored(&mut pass);
@@ -214,6 +218,12 @@ impl Pass<'_> {
         }
     }
 
+    fn map_through_stretches(&self, rect: Rect) -> Rect {
+        self.stretches.iter().rev().fold(rect, |current, stretch| {
+            stretch.map_content_rect_to_screen(current)
+        })
+    }
+
     fn visit_branch(
         &mut self,
         key: NodeKey,
@@ -235,21 +245,25 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
         let scope = group.values.scope.map(Deref::deref);
         let scope_output =
             scope.and_then(|scope| clipped.filtered_output(scope, group.world, self.pixel));
-        let stretch_output = group
-            .values
-            .stretch
-            .filter(EdgeStretch::is_active)
-            .and_then(|stretch| {
-                clipped.show_extent(Extent::from(stretch.bounds), group.world, self.pixel)
-            });
+        let active_stretch = group.values.stretch.filter(EdgeStretch::is_active);
+        let stretch_output = active_stretch.and_then(|stretch| {
+            clipped.show_extent(Extent::from(stretch.bounds), group.world, self.pixel)
+        });
         let output = match (scope_output, stretch_output) {
             (Some(a), Some(b)) => Some(a.union(b)),
             (Some(rect), None) | (None, Some(rect)) => Some(rect),
             (None, None) => None,
-        };
+        }
+        .map(|rect| self.map_through_stretches(rect));
+        if let Some(stretch) = active_stretch
+            && let Extent::Within(bounds) = Extent::from(stretch.bounds).mapped(group.world)
+        {
+            self.stretches.push(EdgeStretch { bounds, ..stretch });
+        }
         let enclosed = Enclosing {
             changed: self.scope.changed,
             area: clipped.scope(scope, group.world),
+            stretch_depth: self.stretches.len(),
         };
         let painted = PaintedView::Group {
             values: group.values,
@@ -264,11 +278,16 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
     }
 
     fn leaf(&mut self, leaf: StoredLeaf<'p>) {
-        let output = leaf.leaf.content.painted_extent().and_then(|extent| {
-            self.scope
-                .area
-                .show_extent(extent, leaf.leaf.world, self.pixel)
-        });
+        let output = leaf
+            .leaf
+            .content
+            .painted_extent()
+            .and_then(|extent| {
+                self.scope
+                    .area
+                    .show_extent(extent, leaf.leaf.world, self.pixel)
+            })
+            .map(|rect| self.map_through_stretches(rect));
         let painted = PaintedView::Leaf {
             generation: leaf.leaf.content.generation(),
             output,
@@ -277,6 +296,7 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
     }
 
     fn exit(&mut self, saved: Enclosing) {
+        self.stretches.truncate(saved.stretch_depth);
         self.scope = saved;
     }
 }

@@ -816,12 +816,9 @@ impl Planning<'_, '_> {
                 .is_some()
                 .then_some(&mut *self.skipped_errors),
         )?;
-        let written = match drawn.placed_by(scope.placement()) {
-            DrawnArea::Nothing => None,
-            DrawnArea::Within(area) => visible.and_then(|visible| area.intersect(visible)),
-            DrawnArea::Everywhere => visible,
-        };
-        let Some(written) = written.map(PixelRect::covered_pixels) else {
+        let placed = drawn.placed_by(scope.placement());
+        let warps_within_clip = group.program.is_some() && scope.clip.is_some();
+        let Some(written) = clipped_group_area(placed, visible, warps_within_clip) else {
             self.report_skipped();
             self.plan.culled_count += 1;
             return Ok(());
@@ -842,9 +839,15 @@ impl Planning<'_, '_> {
             .map_err(DrawError::lowering(CommandKind::Group))?;
         let read_reach = blur.map_or(0.0, BlurPyramidPlan::reach);
         let enclosing = EnclosingGroup::of(group, children);
+        let source_area = if group.program.is_some() {
+            let full_visible = scope.visible_within(PixelRect::from_extent(self.plan.extent));
+            clipped_group_area(placed, full_visible, warps_within_clip).unwrap_or(written)
+        } else {
+            written
+        };
         let mut offscreen = OpenPass {
             target: pass.target.nested(),
-            damage: written.grown_within(read_reach, self.plan.extent)?,
+            damage: source_area.grown_within(read_reach, self.plan.extent)?,
             enclosing: (pass.enclosing.iter().copied())
                 .chain([OpenedGroup {
                     group: enclosing,
@@ -852,7 +855,7 @@ impl Planning<'_, '_> {
                 }])
                 .collect(),
             timed: pass.timed.clone(),
-            scissor: self.target_scissor(written, read_reach, children, scope.transform)?,
+            scissor: self.target_scissor(source_area, read_reach, children, scope.transform)?,
             start: Some(enclosing.start_over(pass.target)),
             first_batch: self.plan.batches.len(),
             first_pass: self.plan.passes.len(),
@@ -1061,6 +1064,20 @@ impl Planning<'_, '_> {
             reads_destination,
         }));
     }
+}
+
+fn clipped_group_area(
+    placed: DrawnArea,
+    visible: Option<PixelRect>,
+    warps_within_clip: bool,
+) -> Option<PixelRect> {
+    let area = match placed {
+        DrawnArea::Nothing => None,
+        DrawnArea::Within(_) if warps_within_clip => visible,
+        DrawnArea::Within(area) => visible.and_then(|visible| area.intersect(visible)),
+        DrawnArea::Everywhere => visible,
+    };
+    area.map(PixelRect::covered_pixels)
 }
 
 fn matching_backdrop_tint(blur: &BackdropBlur, next: SceneItem<'_>) -> Option<WorkingColor> {

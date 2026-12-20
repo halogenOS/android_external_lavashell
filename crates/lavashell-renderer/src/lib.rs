@@ -23,6 +23,7 @@ mod shader_fills;
 mod shaders;
 mod source_filters;
 mod stream;
+mod stretch;
 mod surface_cells;
 mod surface_paint;
 pub mod text;
@@ -49,6 +50,7 @@ pub use stream::{
     FrameSampler, FrameSource, ImportHandBack, Latch, LatchAccess, LatchedFrames, ProducedFrame,
     Sampling, Stream, StreamBackend, Taken, UNBOUND_FRAMES,
 };
+pub use stretch::{StretchParameters, StretchProgram};
 pub use surface_cells::CellExtentError;
 pub use surface_paint::{FramePlanError, FrameRequest, SceneFrame, SurfaceContents, SurfacePaint};
 

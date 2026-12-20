@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{ExecutionPlan, FramePlanner};
+use super::{ExecutionPlan, FramePlanner, PassKind};
 use crate::DrawError;
 use crate::blend::BlendMode;
+use crate::color::WorkingColor;
 use crate::geometry::{AffineTransform, CornerRadii, PixelExtent, PixelRect, RoundedRect};
+use crate::paint::Paint;
 use crate::primitive::PrimitiveOp;
-use crate::program::{Program, ProgramCall, ReadsCoverage, ReadsDestination};
+use crate::program::{Program, ProgramCall, ReadsCoverage, ReadsDestination, ReadsLayer};
 use crate::scalar::{NonNegativeScalar, UnitInterval};
 use crate::scene::{FrameSession, Group, LeafDraft};
 
@@ -145,5 +147,62 @@ fn an_opacity_group_whose_children_overlap_only_under_their_nested_transforms_ke
     })?;
     assert_eq!(plan.metrics().folded_groups, 0);
     assert_eq!(plan.offscreen_target_count(), 1);
+    Ok(())
+}
+
+struct WarpLayer;
+
+impl Program for WarpLayer {
+    type Parameters = [f32; 2];
+    type Element = ();
+    type Reads = ReadsLayer;
+}
+
+#[test]
+fn a_clipped_layer_program_renders_its_full_clipped_source_under_partial_damage()
+-> Result<(), DrawError> {
+    let viewport = PixelRect::from_edges(10.0, 12.0, 50.0, 42.0)?;
+    let damage = PixelRect::from_edges(20.0, 22.0, 30.0, 32.0)?;
+    let child = RoundedRect::sharp(PixelRect::from_edges(10.0, 12.0, 50.0, 30.0)?);
+    let group = Group {
+        program: Some(ProgramCall::<WarpLayer>::new([0.0, 0.032], [], ReadsLayer).into()),
+        ..Group::with_opacity(UnitInterval::ONE)
+    };
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(PixelExtent::new(64, 48)?);
+    draft.set_damage(damage);
+    draft.draw(|leaf| {
+        leaf.clipped(viewport, |clipped| {
+            clipped.grouped(group, |inside| {
+                inside.fill_rounded_rect(
+                    child,
+                    Paint::solid(WorkingColor::from_srgb_u8(220, 40, 40, 255)),
+                );
+            });
+        });
+    });
+    let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+    let offscreen_scissors: Vec<PixelRect> = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            PassKind::Geometry(geometry) if geometry.target().slot() > 0 => {
+                Some(geometry.scissor())
+            }
+            PassKind::Geometry(_) | PassKind::BackdropBlur(_) | PassKind::CompositeTarget(_) => {
+                None
+            }
+        })
+        .collect();
+    let composite_bounds: Vec<PixelRect> = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            PassKind::CompositeTarget(composite) => Some(composite.bounds()),
+            PassKind::Geometry(_) | PassKind::BackdropBlur(_) => None,
+        })
+        .collect();
+    assert_eq!(offscreen_scissors, [viewport]);
+    assert_eq!(composite_bounds, [damage]);
     Ok(())
 }

@@ -10,7 +10,9 @@ use lavashell_core::prelude::{
     ScaledViewport, SceneTree, Size, Viewport,
 };
 use lavashell_core::surface::SurfaceChange;
-use lavashell_draw::{CanvasBackend, OutputColorSpace, PathData, WorkingImage, WorkingPixel};
+use lavashell_draw::{
+    CanvasBackend, OutputColorSpace, PathData, VectorPoint, WorkingImage, WorkingPixel,
+};
 use lavashell_ids::IdsExhausted;
 use lavashell_platform::{CommitOutcome, FrameOutcome, SurfaceAlpha};
 use lavashell_renderer::text::TextConfiguration;
@@ -19,7 +21,8 @@ use lavashell_renderer::{
     SurfacePaint, create_unregistered_fonts,
 };
 use lavashell_test_draw_reference::{
-    ExternalPixels, HostTarget, ReferenceBackend, ReferencePrecision, WriteCounts,
+    ExternalPixels, HostTarget, ReferenceBackend, ReferencePrecision, ReferencePrograms,
+    WriteCounts, register_reference_program,
 };
 use lavashell_test_fixtures::{issued_surface_id, tree_with_leaf};
 use lavashell_test_platform_stand_ins::NoControl;
@@ -36,6 +39,7 @@ mod scale;
 mod scene_image;
 mod shader_fills;
 mod shaped_layers;
+mod stretch;
 
 const WORKING_STEP_PER_WRITE: f64 = 1.0 / 1024.0;
 
@@ -198,6 +202,14 @@ pub(super) fn registered() -> Store {
     let mut registered = Store::default();
     lavashell_renderer::register::register(&mut registered);
     lavashell_draw_vulkan::register::register(&mut registered);
+    register_reference_program::<lavashell_renderer::StretchProgram>(
+        &mut registered,
+        |parameters, _no_elements, site| {
+            let local = site.local()?;
+            let [x, y] = parameters.source_point([local.x(), local.y()]);
+            Ok(site.input_at(VectorPoint::new(x, y)?)?)
+        },
+    );
     registered
 }
 
@@ -292,7 +304,9 @@ struct ReferenceRequest<'a> {
 
 impl ReferenceRequest<'_> {
     fn render(self) -> Result<ReferenceFrame, TestError> {
-        let mut painter = self.setup.painter(&registered())?;
+        let store = registered();
+        let mut painter = self.setup.painter(&store)?;
+        let programs = ReferencePrograms::registered_in(&store)?;
         let request = FrameRequest {
             surface: surface()?,
             scaled_viewport: self.scaled_viewport,
@@ -307,8 +321,9 @@ impl ReferenceRequest<'_> {
         })?;
         let mut target = HostTarget::new(plan.extent(), OutputColorSpace::WorkingRgba16F);
         *target.external_mut() = self.external;
-        let _reference_frame = ReferenceBackend::new(ReferencePrecision::WorkingRgba16F)
-            .execute_plan(&mut target, plan)?;
+        let _reference_frame =
+            ReferenceBackend::with_programs(ReferencePrecision::WorkingRgba16F, programs)
+                .execute_plan(&mut target, plan)?;
         Ok(ReferenceFrame {
             working: target.working().clone(),
             writes: WriteCounts::of(plan)?,

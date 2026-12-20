@@ -41,6 +41,7 @@ mod shader_fill;
 mod shaders;
 mod silhouette;
 mod source_filter;
+mod stretch;
 mod surface_paths;
 mod tall_scroll;
 mod text;
@@ -92,6 +93,7 @@ impl Screen {
         let extent = PixelExtent::new(width, height)?;
         let mut registered = Store::default();
         crate::register::register(&mut registered);
+        crate::test_programs::register_stretch_reference(&mut registered);
         register(&mut registered)?;
         let painter = Painter::new(&registered, fonts, text)?;
         let programs = ReferencePrograms::registered_in(&registered)?;
