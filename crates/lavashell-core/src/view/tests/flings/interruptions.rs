@@ -361,14 +361,13 @@ fn peek_offset_moves_and_release_during_a_scene_driven_fling_use_the_mid_fling_p
     let (mut touching, clock) = scene_driven_fling(&scroll)?;
     clock.set(Duration::from_millis(200));
     let expected = scene_shift_at(&mut touching, 200)?;
-    let kinetics = crate::scroll::Kinetics::new(
-        crate::platform::fixture::facts().scroll_physics,
-        Density::ONE,
-    );
+    let facts = crate::platform::fixture::facts();
+    let driver =
+        crate::scroll::ScrollDriver::new(facts.scroll_behavior, facts.scroll_physics, Density::ONE);
     scroll.release(
         touching.view.motion(),
         DpPerSecond::new(1000.0),
-        Some(kinetics),
+        Some(driver),
     );
     assert_f64_within(scroll.offset().get(), expected.get(), FLING_ROUNDING);
     Ok(())

@@ -18,7 +18,7 @@ pub enum ScrollMotionError {
 }
 
 #[derive(Clone, PartialEq)]
-pub(crate) enum ScrollMotion {
+pub enum ScrollMotion {
     Rest(Dp),
     Play(Box<Keyframes<Dp>>),
 }

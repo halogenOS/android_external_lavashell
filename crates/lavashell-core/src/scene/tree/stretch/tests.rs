@@ -11,7 +11,7 @@ const REFERENCE_ROUNDING: f64 = 1e-9;
 const COORDINATE_ROUNDING: f64 = 1e-9;
 
 #[test]
-fn damp_stretch_matches_aosp_linear_plus_exponential_curve_and_is_odd() {
+fn damp_stretch_matches_linear_plus_exponential_curve_and_is_odd() {
     assert_f64_eq(damp_stretch(0.0), 0.0);
     assert_f64_within(
         damp_stretch(0.33),

@@ -88,7 +88,10 @@ pub mod prelude {
     pub use crate::output::{HdrMetadata, OutputInfo, OutputProfile, OutputRequest, Precision};
     pub use crate::platform::{
         ColorScheme, FONT_ROLES, FontRole, FontRoles, KeyboardPreferences, LayoutDirection,
-        PlatformFacts, RoleFont, SCROLL_PHYSICS, ScrollPhysics, ScrollPhysicsError,
+        PlatformFacts, RoleFont, SCROLL_BEHAVIOR, SCROLL_PHYSICS, ScrollBehavior,
+        ScrollBehaviorHandle, ScrollDragInput, ScrollDragOutcome, ScrollPhysics,
+        ScrollPhysicsError, ScrollReleaseInput, ScrollReleasePlan, ScrollReplanInput,
+        StretchScrollBehavior,
     };
     pub use crate::preferences::{
         CONTRAST, ContrastPreference, MOTION, MotionPreference, PreferenceOverrides,
@@ -103,8 +106,8 @@ pub mod prelude {
         tree::{DamageTracker, Presented, SceneSnapshot, SceneTree},
     };
     pub use crate::scroll::{
-        ScrollError, ScrollLengths, ScrollLengthsHandle, ScrollMotionError, ScrollState,
-        ScrollView, Scrolling,
+        ScrollError, ScrollLengths, ScrollLengthsHandle, ScrollMotion, ScrollMotionError,
+        ScrollState, ScrollView, Scrolling,
     };
     pub use crate::shape::{Corners, Polygon, Radius, RoundedRect, Shape, UnionMember};
     pub use crate::spring;

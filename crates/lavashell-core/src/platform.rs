@@ -11,11 +11,16 @@ use std::time::Duration;
 
 mod animation_speed;
 mod font_roles;
+mod scroll_behavior;
 mod scroll_physics;
 mod system_palettes;
 
 pub use animation_speed::AnimationSpeed;
 pub use font_roles::{FontRole, FontRoles, RoleFont};
+pub use scroll_behavior::{
+    ScrollBehavior, ScrollBehaviorHandle, ScrollDragInput, ScrollDragOutcome, ScrollReleaseInput,
+    ScrollReleasePlan, ScrollReplanInput, StretchScrollBehavior,
+};
 pub use scroll_physics::{ScrollPhysics, ScrollPhysicsError};
 pub use system_palettes::{SystemPalette, SystemPalettes};
 
@@ -35,6 +40,7 @@ pub struct PlatformFacts {
     pub layout_direction: LayoutDirection,
     pub animation_speed: AnimationSpeed,
     pub scroll_physics: ScrollPhysics,
+    pub scroll_behavior: ScrollBehaviorHandle,
     pub system_palettes: Option<Arc<SystemPalettes>>,
     pub font_roles: FontRoles,
 }
@@ -65,6 +71,7 @@ impl Default for PlatformFacts {
             layout_direction: LayoutDirection::default(),
             animation_speed: AnimationSpeed::Rate(PlaybackRate::ONE),
             scroll_physics: ScrollPhysics::AOSP_DEFAULT,
+            scroll_behavior: ScrollBehaviorHandle::default(),
             system_palettes: None,
             font_roles: FontRoles::default(),
         }
@@ -178,6 +185,8 @@ pub static ANIMATION_SPEED: HostLocal<AnimationSpeed> =
     HostLocal::platform(|platform| platform.animation_speed);
 pub static SCROLL_PHYSICS: HostLocal<ScrollPhysics> =
     HostLocal::platform(|platform| platform.scroll_physics);
+pub static SCROLL_BEHAVIOR: HostLocal<ScrollBehaviorHandle> =
+    HostLocal::platform(|platform| platform.scroll_behavior.clone());
 pub static SYSTEM_PALETTES: HostLocal<Option<Arc<SystemPalettes>>> =
     HostLocal::platform(|platform| platform.system_palettes.clone());
 pub static FONT_ROLES: HostLocal<FontRoles> =

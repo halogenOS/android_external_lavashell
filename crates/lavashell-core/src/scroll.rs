@@ -15,9 +15,10 @@ mod measured_by_app;
 mod path;
 
 pub(crate) use fling::Kinetics;
+pub(crate) use gesture::ScrollDriver;
 use gesture::{Gesture, StretchGesture};
 pub use measured_by_app::{ScrollLengths, ScrollLengthsHandle};
-pub use path::ScrollMotionError;
+pub use path::{ScrollMotion, ScrollMotionError};
 
 pub(crate) enum ScrollSlot {
     Moving(Rc<Playing<Dp>>),

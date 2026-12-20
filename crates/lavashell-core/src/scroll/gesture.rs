@@ -1,17 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::fling::{Kinetics, ReleasePlan, destretch_velocity};
+use super::fling::destretch_velocity;
 use super::path::{ScrollMotion, ScrollMotionError};
 use super::{ScrollError, ScrollState};
 use crate::animation::{Animation, Easing, Keyframe, Keyframes, Motion, Playback};
+use crate::platform::{
+    ScrollBehaviorHandle, ScrollDragInput, ScrollPhysics, ScrollReleaseInput, ScrollReleasePlan,
+    ScrollReplanInput,
+};
 use crate::scene::tree::StretchCurve;
-use crate::units::{Dp, DpPerSecond, FiniteDp};
+use crate::units::{Density, Dp, DpPerSecond, Finite, FiniteDp};
 use std::time::Duration;
+
+#[derive(Clone)]
+pub(crate) struct ScrollDriver {
+    behavior: ScrollBehaviorHandle,
+    physics: ScrollPhysics,
+    density: Density,
+}
+
+impl ScrollDriver {
+    pub(crate) fn new(
+        behavior: ScrollBehaviorHandle,
+        physics: ScrollPhysics,
+        density: Density,
+    ) -> Self {
+        Self {
+            behavior,
+            physics,
+            density,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Gesture {
     animation: Animation<Dp>,
     motion: Motion,
-    kinetics: Kinetics,
+    driver: ScrollDriver,
 }
 
 impl Gesture {
@@ -65,12 +90,12 @@ fn duration_from_elapsed(seconds: f64) -> Duration {
 }
 
 impl ScrollState {
-    pub(crate) fn arrest(&self, kinetics: Option<Kinetics>) {
-        self.drag_by(Dp::ZERO, kinetics);
+    pub(crate) fn arrest(&self, driver: Option<ScrollDriver>) {
+        self.drag_by(Dp::ZERO, driver);
     }
 
-    pub(crate) fn drag_by(&self, delta: Dp, kinetics: Option<Kinetics>) {
-        self.record(self.pull_by(delta, kinetics));
+    pub(crate) fn drag_by(&self, delta: Dp, driver: Option<ScrollDriver>) {
+        self.record(self.pull_by(delta, driver));
     }
 
     fn shown_state(&self) -> (Dp, f64) {
@@ -92,41 +117,33 @@ impl ScrollState {
         (offset, pull)
     }
 
-    fn pull_by(&self, delta: Dp, kinetics: Option<Kinetics>) -> Result<(), ScrollError> {
+    fn pull_by(&self, delta: Dp, driver: Option<ScrollDriver>) -> Result<(), ScrollError> {
         let delta = FiniteDp::try_new(delta)
             .map_err(ScrollError::ScrollBy)?
             .get();
-        let (offset, mut pull) = self.shown_state();
+        let (offset, pull) = self.shown_state();
         let viewport = self.axis.length(self.viewport.peek());
         let maximum = self.largest(self.viewport.peek(), self.content.peek());
-        let Some(kinetics) = kinetics.filter(|_| viewport > Dp::ZERO && maximum > Dp::ZERO) else {
+        let Some(driver) = driver.filter(|_| viewport > Dp::ZERO && maximum > Dp::ZERO) else {
             let target = (offset + delta).clamp(Dp::ZERO, maximum);
             return self.stop_at(target, 0.0);
         };
-        let pull_threshold = kinetics.pull_threshold(viewport);
-        let mut remaining = delta;
-        if pull > 0.0 && remaining > Dp::ZERO {
-            let consumed = (remaining / viewport).min(pull);
-            pull -= consumed;
-            remaining -= viewport * consumed;
-            if pull <= pull_threshold {
-                pull = 0.0;
-            }
-        } else if pull < 0.0 && remaining < Dp::ZERO {
-            let consumed = (-remaining / viewport).min(-pull);
-            pull += consumed;
-            remaining += viewport * consumed;
-            if pull >= -pull_threshold {
-                pull = 0.0;
-            }
-        }
-        let unclamped = offset + remaining;
-        let target = unclamped.clamp(Dp::ZERO, maximum);
-        let excess = unclamped - target;
-        if excess != Dp::ZERO {
-            pull = (pull - excess / viewport).clamp(-1.0, 1.0);
-        }
-        self.stop_at(target, pull)
+        let outcome = driver.behavior.as_behavior().drag(ScrollDragInput {
+            offset,
+            maximum,
+            viewport,
+            stretch_pull: pull,
+            delta,
+            physics: driver.physics,
+            density: driver.density,
+        });
+        let target = FiniteDp::try_new(outcome.offset)
+            .map_err(ScrollError::ScrollBy)?
+            .get()
+            .clamp(Dp::ZERO, maximum);
+        let stretch_pull =
+            Finite::try_new(outcome.stretch_pull).map_or(0.0, |pull| pull.get().clamp(-1.0, 1.0));
+        self.stop_at(target, stretch_pull)
     }
 
     fn stop_at(&self, target: Dp, pull: f64) -> Result<(), ScrollError> {
@@ -141,10 +158,10 @@ impl ScrollState {
         &self,
         motion: &Motion,
         velocity: DpPerSecond,
-        kinetics: Option<Kinetics>,
+        driver: Option<ScrollDriver>,
     ) {
         let (offset, pull) = self.shown_state();
-        let Some(kinetics) = kinetics else {
+        let Some(driver) = driver else {
             if pull != 0.0 || self.stretch_gesture.peek_with(Option::is_some) {
                 self.record(self.stop_at(offset, 0.0));
             }
@@ -157,24 +174,42 @@ impl ScrollState {
         } else {
             ScrollError::Settle
         };
-        let planned = kinetics
-            .plan_release(offset, pull, velocity, maximum, viewport)
+        let planned = driver
+            .behavior
+            .as_behavior()
+            .release(ScrollReleaseInput {
+                offset,
+                maximum,
+                viewport,
+                stretch_pull: pull,
+                velocity,
+                physics: driver.physics,
+                density: driver.density,
+            })
             .map_err(failed);
         self.record(
-            planned.and_then(|plan| self.start_plan(motion, kinetics, viewport, plan, failed)),
+            planned
+                .and_then(|plan| self.start_plan(motion, driver, maximum, viewport, plan, failed)),
         );
     }
 
     fn start_plan(
         &self,
         motion: &Motion,
-        kinetics: Kinetics,
+        driver: ScrollDriver,
+        maximum: Dp,
         viewport: Dp,
-        plan: ReleasePlan,
+        plan: ScrollReleasePlan,
         failed: fn(ScrollMotionError) -> ScrollError,
     ) -> Result<(), ScrollError> {
         match plan.offset {
-            ScrollMotion::Rest(offset) => self.rest_offset(offset)?,
+            ScrollMotion::Rest(offset) => {
+                let offset = FiniteDp::try_new(offset)
+                    .map_err(|error| failed(ScrollMotionError::OutOfRange(error)))?
+                    .get()
+                    .clamp(Dp::ZERO, maximum);
+                self.rest_offset(offset)?;
+            }
             ScrollMotion::Play(frames) => {
                 let animation = (motion.animation(*frames.first()))
                     .map_err(|error| failed(ScrollMotionError::Animation(error)))?;
@@ -182,7 +217,7 @@ impl ScrollState {
                 self.gesture.set(Some(Gesture {
                     animation,
                     motion: motion.clone(),
-                    kinetics,
+                    driver,
                 }));
             }
         }
@@ -251,34 +286,46 @@ impl ScrollState {
         viewport: Dp,
     ) -> Result<(), ScrollError> {
         gesture.animation.synchronize_shown();
-        let (shown, end) = (gesture.animation.peek(), gesture.animation.target());
-        if shown.max(end) <= maximum && end < earlier {
+        let (offset, target_offset) = (gesture.animation.peek(), gesture.animation.target());
+        let (stretch_pull, destretch_velocity) = match self.stretch_gesture.peek() {
+            Some(stretch) => {
+                stretch.clock.synchronize_shown();
+                let elapsed = stretch.elapsed_at_clock();
+                (
+                    stretch.curve.pull_at(elapsed),
+                    destretch_velocity(&stretch.curve, elapsed, stretch.viewport),
+                )
+            }
+            None => (self.stretch.peek(), None),
+        };
+        let Some(plan) = gesture
+            .driver
+            .behavior
+            .as_behavior()
+            .replan(ScrollReplanInput {
+                earlier_maximum: earlier,
+                maximum,
+                viewport,
+                offset,
+                target_offset,
+                velocity: gesture.velocity(),
+                stretch_pull,
+                destretch_velocity,
+                physics: gesture.driver.physics,
+                density: gesture.driver.density,
+            })
+            .map_err(ScrollError::Fling)?
+        else {
             return Ok(());
-        }
-        let active_destretch = self.stretch_gesture.peek().and_then(|stretch| {
-            stretch.clock.synchronize_shown();
-            let elapsed = stretch.elapsed_at_clock();
-            let velocity = destretch_velocity(&stretch.curve, elapsed, stretch.viewport)?;
-            Some((stretch.curve.pull_at(elapsed), velocity))
-        });
-        let velocity =
-            active_destretch.map_or_else(|| gesture.velocity(), |(_, velocity)| velocity);
-        let within = shown.clamp(Dp::ZERO, maximum);
-        if shown > maximum && velocity >= DpPerSecond::ZERO {
-            return self.move_to(within);
-        }
-        let plan = match active_destretch {
-            Some((pull, velocity)) => gesture
-                .kinetics
-                .plan_release(within, pull, velocity, maximum, viewport)
-                .map_err(ScrollError::Fling)?,
-            None => gesture
-                .kinetics
-                .plan_fling(within, velocity, maximum, viewport)
-                .map_err(ScrollError::Fling)?,
         };
         match plan.offset {
-            ScrollMotion::Rest(offset) => self.rest_offset(offset)?,
+            ScrollMotion::Rest(offset) => {
+                let offset = FiniteDp::try_new(offset)
+                    .map_err(|error| ScrollError::Fling(ScrollMotionError::OutOfRange(error)))?
+                    .get()
+                    .clamp(Dp::ZERO, maximum);
+                self.rest_offset(offset)?;
+            }
             ScrollMotion::Play(frames) => {
                 gesture.animation.play(*frames, Playback::default());
             }

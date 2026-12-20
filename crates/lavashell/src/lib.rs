@@ -109,8 +109,10 @@ pub mod prelude {
     };
     pub use lavashell_core::platform::{
         AnimationSpeed, COLOR_SCHEME, ColorScheme, FONT_ROLES, FontRole, FontRoles, KeyRepeat,
-        KeyboardPreferences, LayoutDirection, PlatformFacts, RoleFont, SCROLL_PHYSICS,
-        ScrollPhysics, ScrollPhysicsError, SystemPalette, SystemPalettes,
+        KeyboardPreferences, LayoutDirection, PlatformFacts, RoleFont, SCROLL_BEHAVIOR,
+        SCROLL_PHYSICS, ScrollBehavior, ScrollBehaviorHandle, ScrollDragInput, ScrollDragOutcome,
+        ScrollPhysics, ScrollPhysicsError, ScrollReleaseInput, ScrollReleasePlan,
+        ScrollReplanInput, StretchScrollBehavior, SystemPalette, SystemPalettes,
     };
     pub use lavashell_core::preferences::{
         CONTRAST, ContrastPreference, MOTION, MotionPreference, PreferenceOverrides,
@@ -124,8 +126,8 @@ pub mod prelude {
         TextSpan, TextStyle, UnprintableFeatureTag,
     };
     pub use lavashell_core::scroll::{
-        ScrollError, ScrollLengths, ScrollLengthsHandle, ScrollMotionError, ScrollState,
-        ScrollView, Scrolling,
+        ScrollError, ScrollLengths, ScrollLengthsHandle, ScrollMotion, ScrollMotionError,
+        ScrollState, ScrollView, Scrolling,
     };
     pub use lavashell_core::shape::{
         Corners, Hollow, PointsError, Polygon, Radius, RoundedRect, Shape, Union, UnionMember,

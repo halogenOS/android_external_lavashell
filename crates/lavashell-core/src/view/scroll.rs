@@ -6,11 +6,11 @@ use super::output::GroupId;
 use super::propagation::{Bubble, Delivery};
 use super::{InputEvent, View};
 use crate::geometry::{Axis, Point, Rect, Scale};
-use crate::platform::SCROLL_PHYSICS;
+use crate::platform::{SCROLL_BEHAVIOR, SCROLL_PHYSICS};
 use crate::preferences::{MOTION, MotionPreference};
 use crate::scene::Transform;
 use crate::scene::tree::Clamp;
-use crate::scroll::{Kinetics, ScrollState, largest_offset};
+use crate::scroll::{ScrollDriver, ScrollState, largest_offset};
 use crate::ui::{InputKind, Node, NodeId};
 use crate::units::{Dp, DpPerSecond};
 use crate::view::layout::Layout;
@@ -211,24 +211,24 @@ impl View {
     }
 
     pub(super) fn drag_scroll(&self, node: NodeId, window_delta: Dp) {
-        let kinetics = self.kinetics();
+        let driver = self.scroll_driver();
         if let Some((state, scale)) = self.touched_scroll(node) {
-            state.drag_by(window_delta / scale, kinetics);
+            state.drag_by(window_delta / scale, driver);
         }
     }
 
     pub(super) fn release_scroll(&self, node: NodeId, window_velocity: DpPerSecond) {
-        let kinetics = self.kinetics();
+        let driver = self.scroll_driver();
         if let Some((state, scale)) = self.touched_scroll(node) {
-            state.release(&self.motion, -window_velocity / scale, kinetics);
+            state.release(&self.motion, -window_velocity / scale, driver);
         }
     }
 
     pub(super) fn arrest_scroll(&self, node: NodeId) {
-        let kinetics = self.kinetics();
+        let driver = self.scroll_driver();
         let index = self.tree_index.index_of(node);
         if let Some(state) = index.and_then(|index| self.scroll_state(index)) {
-            state.arrest(kinetics);
+            state.arrest(driver);
         }
     }
 
@@ -237,11 +237,12 @@ impl View {
         Some((self.scroll_state(index)?, self.content_scale(index)?))
     }
 
-    fn kinetics(&self) -> Option<Kinetics> {
+    fn scroll_driver(&self) -> Option<ScrollDriver> {
         if self.root_values.value(&MOTION).get() == MotionPreference::Reduced {
             return None;
         }
-        Some(Kinetics::new(
+        Some(ScrollDriver::new(
+            self.root_values.value(&SCROLL_BEHAVIOR).get(),
             self.root_values.value(&SCROLL_PHYSICS).get(),
             self.density.get(),
         ))

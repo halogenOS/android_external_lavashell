@@ -17,6 +17,8 @@ const LAST_FRAME_MS: u64 = 3000;
 
 #[path = "flings/content_changes.rs"]
 mod content_changes;
+#[path = "flings/custom_behavior.rs"]
+mod custom_behavior;
 #[path = "flings/interruptions.rs"]
 mod interruptions;
 

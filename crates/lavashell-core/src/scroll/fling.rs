@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::path::{ScrollMotion, ScrollMotionError, ScrollPath};
 use crate::animation::{CubicBezier, Easing};
-use crate::platform::ScrollPhysics;
+use crate::platform::{ScrollDragOutcome, ScrollPhysics, ScrollReleasePlan};
 use crate::scene::tree::{StretchCurve, StretchSpring, VALUE_THRESHOLD};
 use crate::units::{BASELINE_DPI, Density, Dp, DpPerSecond, Finite, Positive};
 use std::time::Duration;
@@ -30,12 +30,6 @@ pub(crate) struct Kinetics {
     density: Density,
 }
 
-#[derive(Clone, PartialEq)]
-pub(crate) struct ReleasePlan {
-    pub offset: ScrollMotion,
-    pub stretch: Option<StretchCurve>,
-}
-
 #[derive(Clone, Copy)]
 struct Spline {
     distance: f64,
@@ -57,7 +51,50 @@ impl Kinetics {
         Self { physics, density }
     }
 
-    pub(super) fn pull_threshold(self, viewport: Dp) -> f64 {
+    pub(crate) fn drag(
+        self,
+        offset: Dp,
+        mut pull: f64,
+        delta: Dp,
+        maximum: Dp,
+        viewport: Dp,
+    ) -> ScrollDragOutcome {
+        if viewport <= Dp::ZERO || maximum <= Dp::ZERO {
+            return ScrollDragOutcome {
+                offset: (offset + delta).clamp(Dp::ZERO, maximum.max(Dp::ZERO)),
+                stretch_pull: 0.0,
+            };
+        }
+        let pull_threshold = self.pull_threshold(viewport);
+        let mut remaining = delta;
+        if pull > 0.0 && remaining > Dp::ZERO {
+            let consumed = (remaining / viewport).min(pull);
+            pull -= consumed;
+            remaining -= viewport * consumed;
+            if pull <= pull_threshold {
+                pull = 0.0;
+            }
+        } else if pull < 0.0 && remaining < Dp::ZERO {
+            let consumed = (-remaining / viewport).min(-pull);
+            pull += consumed;
+            remaining += viewport * consumed;
+            if pull >= -pull_threshold {
+                pull = 0.0;
+            }
+        }
+        let unclamped = offset + remaining;
+        let target = unclamped.clamp(Dp::ZERO, maximum);
+        let excess = unclamped - target;
+        if excess != Dp::ZERO {
+            pull = (pull - excess / viewport).clamp(-1.0, 1.0);
+        }
+        ScrollDragOutcome {
+            offset: target,
+            stretch_pull: pull,
+        }
+    }
+
+    fn pull_threshold(self, viewport: Dp) -> f64 {
         if viewport <= Dp::ZERO {
             return 0.0;
         }
@@ -70,8 +107,8 @@ impl Kinetics {
         pull: f64,
         velocity: DpPerSecond,
         viewport: Dp,
-    ) -> ReleasePlan {
-        ReleasePlan {
+    ) -> ScrollReleasePlan {
+        ScrollReleasePlan {
             offset: ScrollMotion::Rest(start),
             stretch: StretchSpring::new(pull, velocity, viewport, self.density, Duration::ZERO)
                 .map(StretchCurve::Spring),
@@ -85,19 +122,19 @@ impl Kinetics {
         release: DpPerSecond,
         maximum: Dp,
         viewport: Dp,
-    ) -> Result<ReleasePlan, ScrollMotionError> {
+    ) -> Result<ScrollReleasePlan, ScrollMotionError> {
         let velocity = self.physics.fling_velocity(release);
         if pull == 0.0 || (viewport > Dp::ZERO && pull.abs() <= self.pull_threshold(viewport)) {
             return match velocity {
                 Some(velocity) => self.plan_fling(start, velocity, maximum, viewport),
-                None => Ok(ReleasePlan {
+                None => Ok(ScrollReleasePlan {
                     offset: ScrollMotion::Rest(start),
                     stretch: None,
                 }),
             };
         }
         if viewport <= Dp::ZERO {
-            return Ok(ReleasePlan {
+            return Ok(ScrollReleasePlan {
                 offset: ScrollMotion::Rest(start),
                 stretch: None,
             });
@@ -129,9 +166,9 @@ impl Kinetics {
         velocity: DpPerSecond,
         maximum: Dp,
         viewport: Dp,
-    ) -> Result<ReleasePlan, ScrollMotionError> {
+    ) -> Result<ScrollReleasePlan, ScrollMotionError> {
         if velocity == DpPerSecond::ZERO || maximum <= Dp::ZERO {
-            return Ok(ReleasePlan {
+            return Ok(ScrollReleasePlan {
                 offset: ScrollMotion::Rest(start),
                 stretch: None,
             });
@@ -150,7 +187,7 @@ impl Kinetics {
                     Easing::CubicBezier(SPLINE),
                 )?
                 .motion()?;
-            return Ok(ReleasePlan {
+            return Ok(ScrollReleasePlan {
                 offset,
                 stretch: None,
             });
@@ -181,7 +218,7 @@ impl Kinetics {
             delay,
         )
         .map(StretchCurve::Spring);
-        Ok(ReleasePlan {
+        Ok(ScrollReleasePlan {
             offset: path.motion()?,
             stretch,
         })
@@ -190,7 +227,7 @@ impl Kinetics {
     fn plan_destretch_fling(
         self,
         input: &DestretchFling,
-    ) -> Result<ReleasePlan, ScrollMotionError> {
+    ) -> Result<ScrollReleasePlan, ScrollMotionError> {
         let DestretchFling {
             start,
             pull,
@@ -231,7 +268,7 @@ impl Kinetics {
                 easing: split.before,
                 after: None,
             });
-            return Ok(ReleasePlan { offset, stretch });
+            return Ok(ScrollReleasePlan { offset, stretch });
         }
         let tail_progress = Positive::try_new(room / remaining_distance).ok();
         let tail_cut = tail_progress
@@ -264,7 +301,7 @@ impl Kinetics {
             easing: split.before,
             after,
         });
-        Ok(ReleasePlan {
+        Ok(ScrollReleasePlan {
             offset: path.motion()?,
             stretch,
         })
