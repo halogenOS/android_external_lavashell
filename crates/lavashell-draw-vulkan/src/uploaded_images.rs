@@ -7,7 +7,7 @@ use crate::staged_uploads::{StagedCopy, texel_staging};
 use crate::surface_state::created;
 use ash::vk;
 use lavashell_draw::DrawError;
-use lavashell_draw_gpu::{HeldImages, ImageKey, ImageLevels, ImageUse, LevelPlace, StagedBytes};
+use lavashell_draw_gpu::{HeldImages, ImageKey, ImageUse, LevelPlace, StagedBytes};
 use lavashell_vulkan::{
     CopyExtent, CopyRegion, Device, DeviceQueue, ImageDescription, ImageView, Recording,
     ResidentImage,
@@ -29,12 +29,8 @@ pub(crate) struct FrameImages {
     planned: lavashell_draw_gpu::FrameImages<UploadedImage, LevelGeneration>,
 }
 
-fn image_usage(levels: ImageLevels) -> vk::ImageUsageFlags {
-    let sampled_upload = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-    match levels {
-        ImageLevels::Base => sampled_upload,
-        ImageLevels::MipChain => sampled_upload | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-    }
+fn image_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
 }
 
 pub(crate) fn level_copy_region(place: LevelPlace) -> Option<CopyRegion> {
@@ -67,7 +63,7 @@ impl UploadedImage {
                 width: reach(|place| place.left + place.extent.width()),
                 height: reach(|place| place.top + place.extent.height()),
             },
-            usage: image_usage(levels),
+            usage: image_usage(),
         };
         let image = created(ResidentImage::new(device, &description, SAMPLED.layout))?;
         let view = created(ImageView::new(image.image()))?;
@@ -122,9 +118,7 @@ impl FrameImages {
 
     pub(crate) fn pipelines(&self) -> impl Iterator<Item = PipelineKey> + use<> {
         let generates = self.planned.generations().next().is_some();
-        (generates.then_some([PipelineKey::HalveLevel, PipelineKey::PlaceLevel]))
-            .into_iter()
-            .flatten()
+        generates.then_some(PipelineKey::HalveLevel).into_iter()
     }
 
     pub(crate) fn track(

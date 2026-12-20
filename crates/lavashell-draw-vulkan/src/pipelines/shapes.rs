@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub(crate) const WORKING_FORMAT: ColorFormat = ColorFormat::R16G16B16A16Sfloat;
 pub(crate) const BLUR_FORMAT: ColorFormat = ColorFormat::R16G16B16A16Sfloat;
 pub(crate) const SRGB_WORKING_FORMAT: ColorFormat = ColorFormat::R8G8B8A8Srgb;
-pub(crate) const LEVEL_FORMAT: ColorFormat = ColorFormat::R32G32B32A32Sfloat;
+pub(crate) const LEVEL_FORMAT: ColorFormat = WORKING_FORMAT;
 
 pub(crate) const SINGLE_IMAGE_BINDING: u32 = ShaderResource::SourceImage.binding().binding;
 

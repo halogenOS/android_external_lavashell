@@ -239,13 +239,15 @@ fn area_left_of_within(edge: Edge, top: f32, bottom: f32, span: vec2<f32>) -> f3
 }
 
 fn lies_in_inscribed_band(region: Region, domain: vec4<f32>) -> bool {
+    var inside = false;
     for (var index = 0u; index < inscribed_band_count(region); index++) {
         let band = inscribed_band(region, index);
         if (all(band.xy <= domain.xy) && all(domain.zw <= band.zw)) {
-            return true;
+            inside = true;
+            break;
         }
     }
-    return false;
+    return inside;
 }
 
 fn region_over_domain(region: Region, domain: vec4<f32>) -> DomainScan {
@@ -260,6 +262,7 @@ fn region_over_domain(region: Region, domain: vec4<f32>) -> DomainScan {
     var partial_edges = 0u;
     var first_edge = total;
     var last_edge = 0u;
+    var unmasked = false;
     for (var index = 0u; index < total; index++) {
         let crossing = region_edge(region, index);
         if (crossing.rows.x >= crossing.rows.y || crossing.rows.y <= domain.y || crossing.rows.x >= domain.w) {
@@ -271,7 +274,8 @@ fn region_over_domain(region: Region, domain: vec4<f32>) -> DomainScan {
         }
         if (!is_left_of(reach, domain.xz) || crossing.rows.x > domain.y || crossing.rows.y < domain.w) {
             if (!can_mask) {
-                return DomainScan(HOLDS_IN_PART, region.winding_left_of_edges, 0u, 0u, 0u, 0u, false);
+                unmasked = true;
+                break;
             }
             if (partial_edges == 0u) {
                 first_edge = index;
@@ -282,6 +286,9 @@ fn region_over_domain(region: Region, domain: vec4<f32>) -> DomainScan {
             continue;
         }
         winding += crossing.winding;
+    }
+    if (unmasked) {
+        return DomainScan(HOLDS_IN_PART, region.winding_left_of_edges, 0u, 0u, 0u, 0u, false);
     }
     if (partial_edges > 0u) {
         return DomainScan(HOLDS_IN_PART, winding, edge_mask, partial_edges, first_edge, last_edge, true);
@@ -446,11 +453,13 @@ fn sweep_covered_area(regions: Regions, pixel: vec4<f32>) -> f32 {
     var single_index = 0u;
     var single_scan = DomainScan(HOLDS_EVERYWHERE, 0, 0u, 0u, 0u, 0u, false);
     var edges = 0u;
+    var empty = false;
     for (var index = 0u; index < count; index++) {
         let region = region_at(regions, index);
         let scan = region_over_domain(region, domain);
         if (scan.outcome == HOLDS_NOWHERE) {
-            return 0.0;
+            empty = true;
+            break;
         }
         if (scan.outcome == HOLDS_IN_PART || index >= regions.mask_capacity) {
             swept |= swept_bit(regions, index);
@@ -459,6 +468,9 @@ fn sweep_covered_area(regions: Regions, pixel: vec4<f32>) -> f32 {
             single_scan = scan;
             edges += select(edge_count(region), scan.partial_edges, scan.masked);
         }
+    }
+    if (empty) {
+        return 0.0;
     }
     if (edges == 0u) {
         return domain_area(domain);

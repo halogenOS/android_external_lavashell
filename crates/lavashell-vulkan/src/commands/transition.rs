@@ -36,6 +36,7 @@ impl ImageState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Access {
     Nothing,
+    Read,
     Write,
 }
 
@@ -59,6 +60,10 @@ impl Tracked {
             unordered: Unordered::Nothing,
         }
     }
+}
+
+pub(super) fn transfer_source(current: ImageState) -> ImageState {
+    keep_general_or(current, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
 }
 
 pub(super) fn transfer_destination(current: ImageState) -> ImageState {
@@ -103,7 +108,7 @@ pub(super) fn barriers(
     }
     let unordered = match (from.unordered, access) {
         (Unordered::Write, _) | (Unordered::Reads, Access::Write) => true,
-        (Unordered::Nothing | Unordered::Reads, Access::Nothing)
+        (Unordered::Nothing | Unordered::Reads, Access::Nothing | Access::Read)
         | (Unordered::Nothing, Access::Write) => false,
     };
     let (earlier, later) = (
@@ -152,6 +157,7 @@ pub(super) fn barriers(
     };
     let unordered = match (before, access) {
         (before, Access::Nothing) => before,
+        (_, Access::Read) => Unordered::Reads,
         (_, Access::Write) => Unordered::Write,
     };
     Ok((

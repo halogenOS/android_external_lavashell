@@ -47,7 +47,10 @@ impl LayoutAccess {
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => Self {
                 writes: vk::AccessFlags::empty(),
                 reads: vk::AccessFlags::SHADER_READ,
-                stage: vk::PipelineStageFlags::FRAGMENT_SHADER,
+                stage: vk::PipelineStageFlags::from_raw(
+                    vk::PipelineStageFlags::VERTEX_SHADER.as_raw()
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw(),
+                ),
             },
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => Self {
                 writes: vk::AccessFlags::empty(),

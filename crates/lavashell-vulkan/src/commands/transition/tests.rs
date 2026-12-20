@@ -331,33 +331,33 @@ fn transitions_use_narrow_pipeline_stages() -> Result<(), Error> {
             vk::PipelineStageFlags::TRANSFER,
         )]
     );
+    let sampled_stages =
+        vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER;
+
     assert_eq!(
         stage_masks(&transition(undefined, sampled)?),
         [(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            sampled_stages,
         )]
     );
     assert_eq!(
         stage_masks(&transition(color, sampled)?),
         [(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            sampled_stages,
         )]
     );
     assert_eq!(
         stage_masks(&transition(sampled, color)?),
         [(
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            sampled_stages,
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
         )]
     );
     assert_eq!(
         stage_masks(&transition(transfer_dst, sampled)?),
-        [(
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-        )]
+        [(vk::PipelineStageFlags::TRANSFER, sampled_stages)]
     );
     assert_eq!(
         stage_masks(&transition(color, present)?),

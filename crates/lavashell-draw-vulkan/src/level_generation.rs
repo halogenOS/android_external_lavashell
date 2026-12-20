@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::{LEVEL_FORMAT, PipelineKey, Pipelines, SINGLE_IMAGE_BINDING};
-use crate::recorder::rect_of;
 use crate::sampled_state::SAMPLED;
 use crate::staged_uploads::StagedCopy;
 use crate::surface_state::created;
 use crate::uploaded_images::level_copy_region;
 use ash::vk;
-use lavashell_draw::{DrawError, PixelRange, WorkingImage};
-use lavashell_draw_gpu::{CountedValue, LevelPlace, covering};
+use lavashell_draw::{DrawError, WorkingImage};
+use lavashell_draw_gpu::{CountedValue, LevelPlace};
 use lavashell_draw_shaders::COVER_TRIANGLE_VERTICES;
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{
-    Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, Commands, DescriptorPool,
-    DescriptorSet, Device, DeviceQueue, Framebuffer, Image, ImageDescription, ImageView, Recording,
-    ResidentImage, SampledLayout, ShaderStage,
+    Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, Commands, CopyRegion,
+    DescriptorPool, DescriptorSet, Device, DeviceQueue, Framebuffer, Image, ImageDescription,
+    ImageView, Recording, ResidentImage, SampledLayout, ShaderStage,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Add;
@@ -26,13 +25,12 @@ struct HalvedLevel {
 }
 
 pub(crate) struct LevelGeneration {
-    atlas: Arc<Framebuffer>,
+    atlas: Arc<ImageView>,
     staging: Arc<Buffer>,
     staged_bytes: usize,
     staged_base: StagedCopy,
     base: LevelPlace,
     levels: Vec<HalvedLevel>,
-    level_row: PixelRange,
 }
 
 pub(crate) struct GeneratedLevels {
@@ -67,7 +65,9 @@ impl HalvedLevel {
             &ImageDescription {
                 format: LEVEL_FORMAT.format(),
                 extent: level_extent(place),
-                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC,
             },
         ))?;
         let view = created(ImageView::new(&image))?;
@@ -109,10 +109,9 @@ impl LevelGeneration {
         let Some((&base, halved)) = places.split_first() else {
             return Ok(None);
         };
-        let ranges: Vec<_> = halved.iter().map(|place| place.range()).collect();
-        let Some(level_row) = covering(&ranges) else {
+        if halved.is_empty() {
             return Ok(None);
-        };
+        }
         let Some(region) = level_copy_region(base) else {
             return Ok(None);
         };
@@ -121,7 +120,7 @@ impl LevelGeneration {
         let bytes: &[u8] = bytemuck::cast_slice(&texels);
         let staging = staging_of(device, queue, bytes)?;
         Ok(Some(Self {
-            atlas: created(Framebuffer::new(&pipelines.shapes().working.loading, atlas))?,
+            atlas: Arc::clone(atlas),
             staged_base: StagedCopy {
                 image: Arc::clone(atlas.image()),
                 offset: 0,
@@ -133,7 +132,6 @@ impl LevelGeneration {
             levels: (halved.iter())
                 .map(|&place| HalvedLevel::new(device, pipelines, place))
                 .collect::<Result<_, _>>()?,
-            level_row,
         }))
     }
 
@@ -146,9 +144,13 @@ impl LevelGeneration {
         pipelines: &Pipelines,
     ) -> Result<Vec<Arc<DescriptorSet>>, VulkanDrawError> {
         let bind = VulkanDrawError::at::<lavashell_vulkan::Error>(BackendStep::BindFrameData);
-        let views = std::iter::once(self.atlas.view())
-            .chain(self.levels.iter().map(|level| level.framebuffer.view()));
-        let count = u32::try_from(self.levels.len() + 1)
+        let views = std::iter::once(&self.atlas).chain(
+            self.levels
+                .iter()
+                .take(self.levels.len().saturating_sub(1))
+                .map(|level| level.framebuffer.view()),
+        );
+        let count = u32::try_from(self.levels.len())
             .map_err(VulkanDrawError::range(CountedValue::DescriptorSets))?;
         let count = NonZeroU32::new(count)
             .ok_or(VulkanDrawError::too_large(CountedValue::DescriptorSets))?;
@@ -178,7 +180,7 @@ impl LevelGeneration {
         (self.staged_base.record(recording, &self.staging)).map_err(&record)?;
         let sets = self.sampled_sets(pipelines)?;
         let halve = pipelines.pipeline(PipelineKey::HalveLevel)?;
-        let mut source = (self.atlas.view().image(), self.base);
+        let mut source = (self.atlas.image(), self.base);
         for (level, set) in self.levels.iter().zip(&sets) {
             let (source_image, source_place) = source;
             (recording.transition(source_image, SAMPLED)).map_err(&record)?;
@@ -195,32 +197,22 @@ impl LevelGeneration {
             source = (level.image(), level.in_own_image());
         }
         for level in &self.levels {
-            (recording.transition(level.image(), SAMPLED)).map_err(&record)?;
+            let Some(destination_region) = level_copy_region(level.place) else {
+                continue;
+            };
+            let source_region = CopyRegion::at_origin(destination_region.extent);
+            (recording.copy_image(
+                level.image(),
+                source_region,
+                self.atlas.image(),
+                destination_region,
+            ))
+            .map_err(&record)?;
         }
-        let place = pipelines.pipeline(PipelineKey::PlaceLevel)?;
-        let placed = (self.levels.iter())
-            .zip(sets.iter().skip(1))
-            .map(|(level, set)| {
-                let constants = level.in_own_image().constants_into(level.place);
-                Ok((rect_of(&level.place.range())?, set, constants))
-            })
-            .collect::<Result<Vec<_>, VulkanDrawError>>()?;
-        let area = (self.atlas.aligned_area(rect_of(&self.level_row)?)).map_err(&record)?;
-        (recording.record_render_pass_over(&self.atlas, area, |pass| {
-            pass.bind_pipeline(place)?;
-            for (scissor, set, constants) in &placed {
-                pass.set_scissor(*scissor)?;
-                pass.bind_descriptor_sets(&[set])?;
-                pass.push_constants(ShaderStage::Fragment, bytemuck::bytes_of(constants))?;
-                pass.draw(COVER_TRIANGLE_VERTICES, 1, 0)?;
-            }
-            Ok(())
-        }))
-        .map_err(&record)?;
-        (recording.transition(self.atlas.view().image(), SAMPLED)).map_err(record)?;
+        (recording.transition(self.atlas.image(), SAMPLED)).map_err(record)?;
         Ok(RecordedPasses {
-            passes: self.levels.len() + 1,
-            draws: self.levels.len() * 2,
+            passes: self.levels.len(),
+            draws: self.levels.len(),
         })
     }
 }

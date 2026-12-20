@@ -67,7 +67,9 @@ fn root_of_sign_change(p: Polynomial, start: f32, end: f32, start_value: f32) ->
         let middle = 0.5 * (low + high);
         let value = value_at(p, middle);
         if (value == 0.0) {
-            return middle;
+            low = middle;
+            high = middle;
+            break;
         }
         if ((value < 0.0) == (low_value < 0.0)) {
             low = middle;

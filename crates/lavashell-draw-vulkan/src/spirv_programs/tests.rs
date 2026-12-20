@@ -124,17 +124,21 @@ fn every_external_fragment_entry_with_its_sampler_combined_passes_spirv_val()
 
 // https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
 const SPIRV_HEADER_WORDS: usize = 5;
+const SPIRV_OP_LOOP_MERGE: u32 = 246;
+const SPIRV_OP_LABEL: u32 = 248;
 const SPIRV_OP_KILL: u32 = 252;
+const SPIRV_OP_RETURN: u32 = 253;
+const SPIRV_OP_RETURN_VALUE: u32 = 254;
 const SPIRV_OP_TERMINATE_INVOCATION: u32 = 4416;
 const SPIRV_OP_DEMOTE_TO_HELPER_INVOCATION: u32 = 5380;
 
-fn spirv_opcodes(words: &[u32]) -> Vec<u32> {
+fn spirv_instructions(words: &[u32]) -> Vec<(u32, &[u32])> {
     assert!(
         words.len() > SPIRV_HEADER_WORDS,
         "SPIR-V module shorter than header: {}",
         words.len()
     );
-    let mut opcodes = Vec::new();
+    let mut instructions = Vec::new();
     let mut at = SPIRV_HEADER_WORDS;
     while at < words.len() {
         let header = words[at];
@@ -146,12 +150,39 @@ fn spirv_opcodes(words: &[u32]) -> Vec<u32> {
             "malformed SPIR-V instruction at word {at}: word_count={word_count}, len={}",
             words.len()
         );
-        opcodes.push(opcode);
+        instructions.push((opcode, &words[at + 1..at + word_count]));
         at += word_count;
     }
     assert_eq!(at, words.len());
-    assert_ne!(opcodes.len(), 0);
-    opcodes
+    assert_ne!(instructions.len(), 0);
+    instructions
+}
+
+fn spirv_opcodes(words: &[u32]) -> Vec<u32> {
+    spirv_instructions(words)
+        .into_iter()
+        .map(|(opcode, _)| opcode)
+        .collect()
+}
+
+fn has_return_inside_loop(words: &[u32]) -> bool {
+    let mut active_merges = Vec::new();
+    for (opcode, operands) in spirv_instructions(words) {
+        if opcode == SPIRV_OP_LABEL
+            && let Some(&label) = operands.first()
+        {
+            active_merges.retain(|&merge| merge != label);
+        } else if opcode == SPIRV_OP_LOOP_MERGE
+            && let Some(&merge_label) = operands.first()
+        {
+            active_merges.push(merge_label);
+        } else if (opcode == SPIRV_OP_RETURN || opcode == SPIRV_OP_RETURN_VALUE)
+            && !active_merges.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]
@@ -191,6 +222,31 @@ fn ramp_entries_omit_image_sampling_functions() -> Result<(), EntryPointWordsFai
         assert!(!names.contains(&"image_mipmapped"), "{entry}: {names:?}");
         assert!(!names.contains(&"image_bilinear"), "{entry}: {names:?}");
         assert!(!names.contains(&"paint_position"), "{entry}: {names:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn compiled_spirv_has_no_returns_inside_loops_and_compacts_vertex_shaders()
+-> Result<(), EntryPointWordsFailure> {
+    for program in every_program(ShaderTarget::VULKAN)? {
+        for compiled in entry_point_words(&program) {
+            let (entry, words) = compiled?;
+            assert!(
+                !has_return_inside_loop(words.words()),
+                "{entry} emitted OpReturn/OpReturnValue inside OpLoopMerge"
+            );
+        }
+    }
+    let full = Program::parse_draw(MenuGroup::Full.group(), ShaderTarget::VULKAN)?;
+    for brushing in Brushing::ALL {
+        let vertex = brushing.vertex_entry();
+        let compiled = words(&full, ShaderStage::Vertex, vertex)?;
+        let opcodes = spirv_opcodes(compiled.words());
+        assert!(
+            !opcodes.contains(&SPIRV_OP_LOOP_MERGE),
+            "{vertex} retained dead fragment loops in compiled SPIR-V"
+        );
     }
     Ok(())
 }

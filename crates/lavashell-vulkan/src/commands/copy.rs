@@ -34,6 +34,12 @@ pub struct BufferRangeCopy {
 pub enum CopyError {
     #[error("the copy reads and writes the same buffer")]
     WithinBuffer,
+    #[error("the copy reads and writes the same image")]
+    WithinImage,
+    #[error("the source extent {from:?} does not match the destination extent {to:?}")]
+    MismatchedExtents { from: CopyExtent, to: CopyExtent },
+    #[error("the source format {from:?} does not match the destination format {to:?}")]
+    MismatchedFormats { from: ImageFormat, to: ImageFormat },
     #[error("{size} bytes at offset {offset} do not fit in a buffer of {buffer} bytes")]
     OutsideBuffer {
         offset: u64,
@@ -78,6 +84,9 @@ impl NamesNextStep for CopyError {
     fn next_step(&self) -> NextStep {
         match self {
             Self::WithinBuffer
+            | Self::WithinImage
+            | Self::MismatchedExtents { .. }
+            | Self::MismatchedFormats { .. }
             | Self::OutsideBuffer { .. }
             | Self::OutsideImage { .. }
             | Self::UnreadableFormat(_)
@@ -167,6 +176,67 @@ impl Recording {
             );
         }
         self.buffers.push(buffer.clone());
+        Ok(())
+    }
+
+    pub fn copy_image(
+        &mut self,
+        source: &impl RecordableImage,
+        source_region: CopyRegion,
+        destination: &impl RecordableImage,
+        destination_region: CopyRegion,
+    ) -> Result<(), Error> {
+        let source = source.recorded_image().image();
+        let destination = destination.recorded_image().image();
+        if Arc::ptr_eq(source, destination) {
+            return Err(CopyError::WithinImage.into());
+        }
+        if source_region.extent != destination_region.extent {
+            return Err(CopyError::MismatchedExtents {
+                from: source_region.extent,
+                to: destination_region.extent,
+            }
+            .into());
+        }
+        if source.format() != destination.format() {
+            return Err(CopyError::MismatchedFormats {
+                from: source.format(),
+                to: destination.format(),
+            }
+            .into());
+        }
+        let device = self.commands.device();
+        device.require_same_device(source.device())?;
+        device.require_same_device(destination.device())?;
+        source.require_usage(vk::ImageUsageFlags::TRANSFER_SRC)?;
+        destination.require_usage(vk::ImageUsageFlags::TRANSFER_DST)?;
+        let src_offset = source_region.offset_inside(source)?;
+        let dst_offset = destination_region.offset_inside(destination)?;
+        let read = transition::transfer_source(self.images.state(source)?.state);
+        let written = transition::transfer_destination(self.images.state(destination)?.state);
+        self.access(source, read, Access::Read)?;
+        self.access(destination, written, Access::Write)?;
+        let copied = vk::ImageCopy::default()
+            .src_subresource(Image::subresource_layers())
+            .src_offset(src_offset)
+            .dst_subresource(Image::subresource_layers())
+            .dst_offset(dst_offset)
+            .extent(source_region.extent.texels());
+        // SAFETY: ash 0.38 offers vkCmdCopyImage only as an unsafe function. The command buffer is recording outside a
+        // render pass. Both images belong to its device, are distinct, share a format, and carry the required transfer
+        // usages. Both regions have equal extents and fit inside their respective images, and the access steps above
+        // placed both images into the layouts passed to the copy with prior writes ordered. Both images are tracked by
+        // the recording, which keeps an `Arc` of each until submission completes.
+        unsafe {
+            self.commands.device().ash().cmd_copy_image(
+                self.commands.buffer,
+                source.handle(),
+                read.layout,
+                destination.handle(),
+                written.layout,
+                &[copied],
+            );
+        }
         Ok(())
     }
 

@@ -470,6 +470,7 @@ fn spirv_options() -> spv::Options<'static> {
             binding_array: BoundsCheckPolicy::Restrict,
         },
         flags: spv::WriterFlags::empty(),
+        force_loop_bounding: false,
         ..spv::Options::default()
     }
 }
