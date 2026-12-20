@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AXIS_BAND_QUADS, AXIS_CARD_QUADS, INDEX_BYTES, PLACEMENT_BYTES};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::VulkanDrawBackend;
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, new_draw_backend, open_test_device,
+};
 use ash::vk;
 use lavashell_draw::{
     AffineTransform, CanvasBackend, ColorPrimaries, CornerRadii, DrawError, ExecutionPlan,
     ExternalAlpha, ExternalColor, ExternalImageId, FramePlanner, FrameSession, ImageBrush,
-    ImageFilter, ImageSource, Paint, PixelExtent, PixelRect, ProgramLayer, RetainedLeaf,
-    RoundedRect, SampledTransfer, WorkingColor,
+    ImageFilter, ImageSource, Paint, PixelExtent, PixelRect, RetainedLeaf, RoundedRect,
+    SampledTransfer, WorkingColor,
 };
 use lavashell_test_vulkan::{ExternalEncoding, upload_external_image};
-use lavashell_vulkan::{DeviceQueue, PipelineCache, RenderTarget};
+use lavashell_vulkan::{DeviceQueue, RenderTarget};
 use std::num::NonZeroUsize;
 
 const IN_FLIGHT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
@@ -69,13 +71,12 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -97,7 +98,7 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
             frame.transformed(placements.1, |placed| placed.place_retained(&moving));
         });
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
+        execute_allowing_backpressure(&mut backend, queue, &mut target, &plan)
     };
     let first_resident_frame = depth + 1;
     for () in std::iter::repeat_n((), first_resident_frame) {
@@ -119,13 +120,12 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -166,7 +166,7 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
                 }
             });
             planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-            execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
+            execute_allowing_backpressure(&mut backend, queue, &mut target, &plan)
         };
     for () in std::iter::repeat_n((), depth + 1) {
         assert!(frame(0.0, None)? >= INSTANCE_ORDER_BYTES);
@@ -186,13 +186,12 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -221,7 +220,7 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
     let mut frame = |side: u32| -> Result<usize, DeviceTestFailure> {
         let texels = vec![[200, 90, 40, 255]; usize::try_from(side * side)?];
         let bound = upload_external_image(
-            &device,
+            device,
             ExternalEncoding::Rgba8,
             vk::Extent2D {
                 width: side,
@@ -233,7 +232,7 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
         let mut draft = session.begin(extent);
         draft.draw(|frame| frame.place_retained(&leaf));
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
+        execute_allowing_backpressure(&mut backend, queue, &mut target, &plan)
     };
     let written_before_residency = std::iter::repeat_n((), first_resident_frame)
         .map(|()| frame(4))

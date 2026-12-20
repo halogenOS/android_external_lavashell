@@ -3,9 +3,9 @@ use super::*;
 use ash::vk;
 use lavashell_actor::{DrainReceiver, DrainSender, drain_queue};
 use lavashell_enum_values::FlagSet;
-use lavashell_test_ash::{DebugMessenger, SoleDeviceError, SpirvValError};
+use lavashell_test_ash::{DebugMessenger, PooledSlot, SlotPool, SoleDeviceError, SpirvValError};
 use std::ffi::CStr;
-use std::num::TryFromIntError;
+use std::num::{NonZeroUsize, TryFromIntError};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -110,6 +110,10 @@ impl InstanceMessages {
     fn errors(&self) -> Vec<String> {
         self.messenger.errors()
     }
+
+    fn take_errors(&self) -> Vec<String> {
+        self.messenger.take_errors()
+    }
 }
 
 pub(crate) fn sole_graphics_device(
@@ -150,10 +154,69 @@ impl Deref for ValidatedDevice {
     }
 }
 
+pub(crate) const POOL_CAPACITY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+pub(crate) struct PooledDeviceSlot {
+    queue: DeviceQueue,
+    device: Arc<Device>,
+    messages: InstanceMessages,
+}
+
+pub(crate) struct PooledDevice {
+    slot: PooledSlot<'static, PooledDeviceSlot>,
+}
+
+impl PooledDevice {
+    pub(crate) fn queue(&mut self) -> &mut DeviceQueue {
+        &mut self.slot.queue
+    }
+
+    pub(crate) fn queue_ref(&self) -> &DeviceQueue {
+        &self.slot.queue
+    }
+
+    pub(crate) fn device_and_queue(&mut self) -> (&Arc<Device>, &mut DeviceQueue) {
+        let slot = &mut *self.slot;
+        (&slot.device, &mut slot.queue)
+    }
+}
+
+impl Deref for PooledDevice {
+    type Target = Arc<Device>;
+
+    fn deref(&self) -> &Arc<Device> {
+        &self.slot.device
+    }
+}
+
+impl Drop for PooledDevice {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.slot.mark_discarded();
+            return;
+        }
+        let idle = self.slot.queue.wait_until_idle();
+        let errors = self.slot.messages.take_errors();
+        if idle.is_err() || !errors.is_empty() {
+            self.slot.mark_discarded();
+        }
+        assert!(idle.is_ok(), "Vulkan queue idle wait failed: {idle:?}");
+        assert!(errors.is_empty(), "Vulkan reported errors: {errors:?}");
+    }
+}
+
 pub(crate) fn validated_instance(
     api_version: u32,
     extensions: &[&'static CStr],
 ) -> Result<(Arc<Instance>, RequireNoReportedErrors), TestError> {
+    let (instance, messages) = validated_instance_messages(api_version, extensions)?;
+    Ok((instance, RequireNoReportedErrors(messages)))
+}
+
+fn validated_instance_messages(
+    api_version: u32,
+    extensions: &[&'static CStr],
+) -> Result<(Arc<Instance>, InstanceMessages), TestError> {
     let extensions: Vec<_> = (extensions.iter().copied())
         .chain([ash::ext::debug_utils::NAME])
         .collect();
@@ -162,7 +225,33 @@ pub(crate) fn validated_instance(
         extensions: &extensions,
     })?;
     let messages = InstanceMessages::of(&instance)?;
-    Ok((instance, RequireNoReportedErrors(messages)))
+    Ok((instance, messages))
+}
+
+pub(crate) fn pooled_device_through(
+    pool: &'static SlotPool<PooledDeviceSlot>,
+    api_version: u32,
+    instance_extensions: &[&'static CStr],
+    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<(Arc<Device>, DeviceQueue), Error>,
+) -> Result<PooledDevice, TestError> {
+    let slot = pool.checkout(|| {
+        let (instance, messages) = validated_instance_messages(api_version, instance_extensions)?;
+        let (physical, queue_family) = sole_graphics_device(&instance)?;
+        let (device, queue) = create(physical, queue_family)?;
+        Ok::<_, TestError>(PooledDeviceSlot {
+            queue,
+            device,
+            messages,
+        })
+    })?;
+    Ok(PooledDevice { slot })
+}
+
+pub(crate) fn pooled_device(
+    pool: &'static SlotPool<PooledDeviceSlot>,
+    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<(Arc<Device>, DeviceQueue), Error>,
+) -> Result<PooledDevice, TestError> {
+    pooled_device_through(pool, vk::API_VERSION_1_2, &[], create)
 }
 
 fn validated_device(
@@ -185,7 +274,21 @@ fn validated_device_through(
     })
 }
 
-fn device() -> Result<ValidatedDevice, TestError> {
+fn device() -> Result<PooledDevice, TestError> {
+    static DEFAULT_POOL: SlotPool<PooledDeviceSlot> = SlotPool::new(POOL_CAPACITY);
+    pooled_device(&DEFAULT_POOL, |physical, queue_family| {
+        Device::create(
+            physical,
+            &DeviceRequest {
+                queue_family,
+                extensions: &EXTERNAL,
+                features: Features::new([DeviceFeature::RobustBufferAccess]),
+            },
+        )
+    })
+}
+
+fn isolated_device() -> Result<ValidatedDevice, TestError> {
     device_with(
         &EXTERNAL,
         Features::new([DeviceFeature::RobustBufferAccess]),
@@ -337,13 +440,14 @@ fn a_lent_release_dropped_before_it_is_acquired_goes_back_to_its_lender_once()
     let mut producer = device()?;
     let (lender, taken) = taken_back();
     let exportable = Image::exportable(&producer, &description())?;
-    let release = released_red(&producer.device, &mut producer.queue, exportable)?;
+    let (producer_device, producer_queue) = producer.device_and_queue();
+    let release = released_red(producer_device, producer_queue, exportable)?;
     drop(lent(release, &lender));
-    let mut recording = Commands::new(&producer)?.record()?;
+    let mut recording = Commands::new(producer_device)?.record()?;
     let exportable = recording.reacquire(taken.only_release()?)?;
-    let submitted = recording.finish()?.submit(&mut producer.queue)?;
-    drop(producer.queue.wait_for(submitted)?);
-    released_red(&producer.device, &mut producer.queue, exportable).map(drop)
+    let submitted = recording.finish()?.submit(producer_queue)?;
+    drop(producer_queue.wait_for(submitted)?);
+    released_red(producer_device, producer_queue, exportable).map(drop)
 }
 
 #[test]
@@ -376,8 +480,8 @@ fn an_opaque_fd_exported_under_another_driver_of_the_same_device_is_refused_on_i
 
 #[test]
 fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Result<(), TestError> {
-    let mut producer = device()?;
-    let mut consumer = device()?;
+    let mut producer = isolated_device()?;
+    let mut consumer = isolated_device()?;
     let exportable = Image::exportable(&producer, &description())?;
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     assert_eq!(release.description(), description());
@@ -406,8 +510,8 @@ fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Resu
 #[test]
 fn a_held_image_is_released_by_a_recording_other_than_the_one_that_acquired_it()
 -> Result<(), TestError> {
-    let mut producer = device()?;
-    let mut consumer = device()?;
+    let mut producer = isolated_device()?;
+    let mut consumer = isolated_device()?;
     let exportable = Image::exportable(&producer, &description())?;
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
@@ -428,8 +532,8 @@ fn a_held_image_is_released_by_a_recording_other_than_the_one_that_acquired_it()
 
 #[test]
 fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Result<(), TestError> {
-    let mut producer = device()?;
-    let mut consumer = device()?;
+    let mut producer = isolated_device()?;
+    let mut consumer = isolated_device()?;
     let exportable = Image::exportable(&producer, &description())?;
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
@@ -450,8 +554,8 @@ fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Resul
 
 #[test]
 fn a_release_of_another_image_is_not_acquired() -> Result<(), TestError> {
-    let mut producer = device()?;
-    let consumer = device()?;
+    let mut producer = isolated_device()?;
+    let consumer = isolated_device()?;
     let first = released_red(
         &producer.device,
         &mut producer.queue,
@@ -475,8 +579,8 @@ fn a_release_of_another_image_is_not_acquired() -> Result<(), TestError> {
 
 #[test]
 fn a_recording_refuses_images_it_knows_nothing_about() -> Result<(), TestError> {
-    let device = device()?;
-    let other = self::device()?;
+    let device = isolated_device()?;
+    let other = isolated_device()?;
     let image = Image::new(&device, &description())?;
     let mut recording = Commands::new(&device)?.record()?;
     let sampled = ImageState::new(
@@ -498,13 +602,13 @@ fn a_recording_refuses_images_it_knows_nothing_about() -> Result<(), TestError> 
 #[test]
 fn a_signal_completes_after_the_work_before_it() -> Result<(), TestError> {
     let mut device = device()?;
-    let signal = device.queue.signal()?;
-    device.queue.wait_for_submission(&signal)?;
-    assert_eq!(signal.status(&mut device.queue)?, Status::Complete);
-    let exported = device.queue.signal_sync_fd()?;
-    device.queue.wait_for_submission(&exported.submission)?;
+    let signal = device.queue().signal()?;
+    device.queue().wait_for_submission(&signal)?;
+    assert_eq!(signal.status(device.queue())?, Status::Complete);
+    let exported = device.queue().signal_sync_fd()?;
+    device.queue().wait_for_submission(&exported.submission)?;
     assert_eq!(
-        exported.submission.status(&mut device.queue)?,
+        exported.submission.status(device.queue())?,
         Status::Complete
     );
     Ok(())
@@ -559,7 +663,7 @@ fn plant_error(instance: &Instance) -> Result<(), TestError> {
 #[test]
 fn a_validated_device_fails_the_test_once_its_instance_reported_an_error() -> Result<(), TestError>
 {
-    let device = device()?;
+    let device = isolated_device()?;
     plant_error(device.instance())?;
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(device)));
     assert!(dropped.is_err());

@@ -43,7 +43,7 @@ pub(super) struct Fixture {
     pub(super) cache: PipelineCache,
     pub(super) framebuffer: Arc<Framebuffer>,
     module: naga::Module,
-    pub(super) device: ValidatedDevice,
+    pub(super) device: PooledDevice,
 }
 
 pub(super) fn fixture() -> Result<Fixture, TestError> {
@@ -213,7 +213,7 @@ impl Fixture {
     ) -> Result<Arc<DescriptorSet>, TestError> {
         let uses = BufferUses::new([BufferUse::Storage]);
         let stored = host_buffer(&self.device, 16, uses, BufferMemoryKind::HostUpload)?;
-        stored.write(&mut self.device.queue, 0, &bytes_of(color))?;
+        stored.write(self.device.queue(), 0, &bytes_of(color))?;
         let mut set = DescriptorPool::new(layout, NonZeroU32::MIN)?.allocate()?;
         set.write_storage_buffer(0, &stored)?;
         Ok(Arc::new(set))
@@ -267,7 +267,7 @@ impl Fixture {
     }
 
     fn read_back(&mut self, recording: Recording) -> Result<Vec<u8>, TestError> {
-        read_back(&mut self.device.queue, recording, &self.image)
+        read_back(self.device.queue(), recording, &self.image)
     }
 
     fn sampled_refusal(

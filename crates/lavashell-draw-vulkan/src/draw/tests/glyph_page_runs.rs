@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::VulkanDrawBackend;
 use crate::steps::Step;
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, new_draw_backend, open_test_device,
+};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, DrawError, FramePlanner, FrameSession, GlyphFaceId, GlyphMask, GlyphMaskKey,
     GlyphMaskKind, GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, Paint, PathData,
-    PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, ProgramLayer, RunGlyph, VectorPoint,
-    WorkingColor,
+    PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, RunGlyph, VectorPoint, WorkingColor,
 };
 use lavashell_draw_gpu::{AtlasPage, GeometryRun};
 use lavashell_error_chain::erased_failure::ErasedFailure;
-use lavashell_vulkan::PipelineCache;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -104,13 +104,12 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
 -> Result<(), DeviceTestFailure> {
     let band_height = GLYPHS / COLUMNS * MASK_SIDE;
     let extent = PixelExtent::new(COLUMNS * MASK_SIDE, band_height * 2)?;
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -135,7 +134,7 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
         leaf.draw_glyphs(Arc::new(interleaved_run), paint.clone());
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let _drawn = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
+    let _drawn = backend.execute_plan(&mut target.on(queue), &plan)?;
     let glyph_runs = glyph_mask_runs(&backend);
     let pages: BTreeSet<usize> = glyph_runs.iter().map(|page| page.index).collect();
     assert!(pages.len() >= 3, "{glyph_runs:?}");
@@ -144,8 +143,8 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
     let two_page_face = GlyphFaceId::next().ok_or(DeviceTestFailure::FaceIdsUsedUp)?;
     let two_page_extent = PixelExtent::new(COLUMNS * MASK_SIDE, 2 * MASK_SIDE)?;
     let mut two_page_target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: two_page_extent.width(),
             height: two_page_extent.height(),
@@ -162,7 +161,7 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
         let mut frame = session.begin(two_page_extent);
         frame.draw(|leaf| leaf.draw_glyphs(Arc::new(run), paint.clone()));
         let frame_plan = FramePlanner::default().plan(frame.finish_borrowed())?;
-        let _drawn = backend.execute_plan(&mut two_page_target.on(&mut queue), &frame_plan)?;
+        let _drawn = backend.execute_plan(&mut two_page_target.on(queue), &frame_plan)?;
     }
     let multi_frame_runs = glyph_mask_runs(&backend);
     let multi_frame_pages: HashSet<AtlasPage> = multi_frame_runs.iter().copied().collect();
@@ -175,13 +174,12 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
 fn fragmented_glyph_pages_consolidate_to_one_run_on_the_next_frame() -> Result<(), DeviceTestFailure>
 {
     let extent = PixelExtent::new(COLUMNS * MASK_SIDE, GLYPHS / COLUMNS * MASK_SIDE)?;
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -201,7 +199,7 @@ fn fragmented_glyph_pages_consolidate_to_one_run_on_the_next_frame() -> Result<(
     let mut first_draft = session.begin(extent);
     first_draft.draw(|leaf| leaf.draw_glyphs(Arc::new(first_run), paint.clone()));
     let first_plan = FramePlanner::default().plan(first_draft.finish_borrowed())?;
-    let _drawn = backend.execute_plan(&mut target.on(&mut queue), &first_plan)?;
+    let _drawn = backend.execute_plan(&mut target.on(queue), &first_plan)?;
     let first_runs = glyph_mask_runs(&backend);
     let first_pages: BTreeSet<usize> = first_runs.iter().map(|page| page.index).collect();
     assert!(first_pages.len() >= 3, "{first_runs:?}");
@@ -211,7 +209,7 @@ fn fragmented_glyph_pages_consolidate_to_one_run_on_the_next_frame() -> Result<(
     let mut next_draft = session.begin(extent);
     next_draft.draw(|leaf| leaf.draw_glyphs(Arc::new(consolidated_run), paint));
     let next_plan = FramePlanner::default().plan(next_draft.finish_borrowed())?;
-    let _drawn = backend.execute_plan(&mut target.on(&mut queue), &next_plan)?;
+    let _drawn = backend.execute_plan(&mut target.on(queue), &next_plan)?;
     let consolidated_runs = glyph_mask_runs(&backend);
     assert_eq!(consolidated_runs.len(), 1, "{consolidated_runs:?}");
     Ok(())

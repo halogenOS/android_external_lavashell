@@ -9,7 +9,7 @@ mod observed_prebuild;
 use super::*;
 use crate::pipelines::WORKING_FORMAT;
 use crate::shader_calibration::{CalibrationKey, CalibrationStore};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
@@ -26,12 +26,11 @@ use lavashell_draw_shaders::{MenuGroup, MenuGroups};
 use lavashell_enum_values::FlagSet;
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_test_draw_reference::from_f16_bits;
+use lavashell_test_vulkan::{PooledTestDevice, pipeline_cache_outlet};
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
-use lavashell_vulkan::{
-    Device, DeviceQueue, MeasuredShaderCalibration, PipelineCache, RenderTarget,
-};
+use lavashell_vulkan::{Device, DeviceQueue, MeasuredShaderCalibration, RenderTarget};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -327,7 +326,7 @@ fn smaller_groups_much_faster() -> Result<CostTable, DeviceTestFailure> {
 
 struct StoredRouting {
     backend: VulkanDrawBackend,
-    queue: DeviceQueue,
+    device: PooledTestDevice,
     measured: MeasuredShaderCalibration,
     key: CalibrationKey,
 }
@@ -336,40 +335,57 @@ fn started_over(
     probes: ShaderProbes,
     record_of: impl FnOnce(vk::PhysicalDeviceProperties) -> Result<Vec<u8>, DeviceTestFailure>,
 ) -> Result<StoredRouting, DeviceTestFailure> {
-    let (device, queue) = open_test_device_and_queue()?;
+    let mut device = open_test_device()?;
     let properties = device.physical_device().properties();
     let key = CalibrationKey::of(&properties);
     let record = record_of(properties)?;
     let measured = MeasuredShaderCalibration::default();
     let store = CalibrationStore::new(key, measured.clone());
     let backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
+        device.seed_pipeline_cache()?,
         &ProgramLayer::default(),
         BackendStores {
-            pipeline_cache: None,
+            pipeline_cache: Some(pipeline_cache_outlet()),
             calibration: Some((store, Some(&record), probes)),
             drawn_pipelines: None,
         },
     )?;
     Ok(StoredRouting {
         backend,
-        queue,
+        device,
         measured,
         key,
     })
 }
 
 fn without_a_stored_calibration(
+    device: &mut PooledTestDevice,
+    probes: ShaderProbes,
+) -> Result<VulkanDrawBackend, DeviceTestFailure> {
+    let key = CalibrationKey::of(&device.physical_device().properties());
+    let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
+    Ok(VulkanDrawBackend::with_stores(
+        device.seed_pipeline_cache()?,
+        &ProgramLayer::default(),
+        BackendStores {
+            pipeline_cache: Some(pipeline_cache_outlet()),
+            calibration: Some((store, None, probes)),
+            drawn_pipelines: None,
+        },
+    )?)
+}
+
+fn without_a_stored_calibration_on(
     device: &Arc<Device>,
     probes: ShaderProbes,
 ) -> Result<VulkanDrawBackend, DeviceTestFailure> {
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
     Ok(VulkanDrawBackend::with_stores(
-        PipelineCache::new(device, None)?,
+        lavashell_vulkan::PipelineCache::new(device, None)?,
         &ProgramLayer::default(),
         BackendStores {
-            pipeline_cache: None,
+            pipeline_cache: Some(pipeline_cache_outlet()),
             calibration: Some((store, None, probes)),
             drawn_pipelines: None,
         },

@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{TestError, ValidatedDevice, device_with};
+use super::{POOL_CAPACITY, PooledDevice, PooledDeviceSlot, TestError, pooled_device};
 use crate::{
-    DMA_BUF_EXTENSIONS, DRM_FORMAT_MOD_LINEAR, DmaBufAccess, DmaBufError, DmaBufPlan,
-    DrmRenderNode, Features,
+    DMA_BUF_EXTENSIONS, DRM_FORMAT_MOD_LINEAR, Device, DeviceRequest, DmaBufAccess, DmaBufError,
+    DmaBufPlan, DrmRenderNode, Features,
 };
 use ash::vk;
+use lavashell_test_ash::SlotPool;
 use std::num::NonZeroU8;
 
 fn usage() -> vk::ImageUsageFlags {
     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
 }
 
-fn dma_buf_device() -> Result<ValidatedDevice, TestError> {
+fn dma_buf_device() -> Result<PooledDevice, TestError> {
+    static DMA_BUF_POOL: SlotPool<PooledDeviceSlot> = SlotPool::new(POOL_CAPACITY);
     let extensions: Vec<_> = DMA_BUF_EXTENSIONS
         .into_iter()
         .chain([
@@ -19,7 +21,16 @@ fn dma_buf_device() -> Result<ValidatedDevice, TestError> {
             ash::khr::external_semaphore_fd::NAME,
         ])
         .collect();
-    device_with(&extensions, Features::default())
+    pooled_device(&DMA_BUF_POOL, |physical, queue_family| {
+        Device::create(
+            physical,
+            &DeviceRequest {
+                queue_family,
+                extensions: &extensions,
+                features: Features::default(),
+            },
+        )
+    })
 }
 
 #[test]

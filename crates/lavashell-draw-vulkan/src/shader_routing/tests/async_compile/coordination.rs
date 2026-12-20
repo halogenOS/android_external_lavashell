@@ -9,9 +9,7 @@ use super::super::{
 use super::{clipped_scene, drive_until_compiled, rect_scene, shape_key};
 use crate::pipelines::{Pipelines, TargetFormat};
 use crate::shader_calibration::{CalibrationKey, ProbeReply, ProbeRequest, StoredCalibration};
-use crate::test_device::{
-    DeviceTestFailure, create_render_target, open_test_device, open_test_device_and_queue,
-};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
 use lavashell_actor::{Closed, Receiver, Sender, mailbox};
 use lavashell_draw::{
     BlendMode, FramePlanner, FrameSession, PixelExtent, PixelRect, ProgramLayer, RoundedRect,
@@ -20,7 +18,7 @@ use lavashell_draw::{
 use lavashell_draw_gpu::DrawnShading;
 use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, MenuGroups, ShaderGroup};
 use lavashell_enum_values::FlagSet;
-use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
+use lavashell_vulkan::{MeasuredShaderCalibration, ShaderProbes};
 use std::sync::Arc;
 
 struct ControlledProbe {
@@ -55,8 +53,9 @@ fn take_probe_requests(
 
 #[test]
 fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = without_a_stored_calibration(&mut pooled, ShaderProbes::Allowed)?;
+    let (device, queue) = pooled.device_and_queue();
     let ControlledProbe {
         link: probe_link,
         requests_rx: probe_rx,
@@ -71,8 +70,8 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
-    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
-    awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
+    let mut target = create_render_target(device, queue, SIDE_EXTENT)?;
+    awaited(&mut backend, queue, &mut target, &clipped_plan)?;
     assert!(backend.resources.pipelines.is_built(clipped_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(!backend.resources.pipelines.is_built(rects_key));
@@ -89,12 +88,12 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
         if !initial.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
+        awaited(&mut backend, queue, &mut target, &clipped_plan)?;
         initial = take_probe_requests(&probe_rx)?;
     }
     assert!(matches!(initial.as_slice(), [ProbeRequest::Tick { .. }]));
 
-    awaited(&mut backend, &mut queue, &mut target, &rect_plan)?;
+    awaited(&mut backend, queue, &mut target, &rect_plan)?;
     assert!(!backend.resources.pipelines.is_built(rects_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(
@@ -108,7 +107,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
     drive_until_compiled(&mut backend, &[rects_key], |backend| {
-        awaited(backend, &mut queue, &mut target, &clipped_plan)
+        awaited(backend, queue, &mut target, &clipped_plan)
     })?;
     assert!(
         backend
@@ -124,7 +123,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
         if !resumed.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
+        awaited(&mut backend, queue, &mut target, &clipped_plan)?;
         resumed = take_probe_requests(&probe_rx)?;
     }
     backend.retire_surface(target.key());
@@ -141,8 +140,8 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
 #[test]
 fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_when_ready()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let costs = smaller_groups_much_faster()?;
@@ -224,13 +223,14 @@ fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_wh
     }
     routing.start_frame(&mut pipelines);
     assert_ne!(*routing.partition, Partition::full());
+    lavashell_test_vulkan::record_pipeline_cache_bytes(pipelines.cache_bytes()?);
     Ok(())
 }
 
 #[test]
 fn probe_worker_failure_keeps_async_compiler_running() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
@@ -254,8 +254,9 @@ fn probe_worker_failure_keeps_async_compiler_running() -> Result<(), DeviceTestF
 
 #[test]
 fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = without_a_stored_calibration(&mut pooled, ShaderProbes::Allowed)?;
+    let (device, queue) = pooled.device_and_queue();
     let ControlledProbe {
         link: probe_link,
         requests_rx: probe_rx,
@@ -276,10 +277,10 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
     });
     let timed_plan = FramePlanner::default().plan(draft.finish_borrowed())?;
 
-    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
-    let drawn_frame = backend.draw_frame(&mut target, &mut queue, &timed_plan)?;
+    let mut target = create_render_target(device, queue, SIDE_EXTENT)?;
+    let drawn_frame = backend.draw_frame(&mut target, queue, &timed_plan)?;
     queue.wait_until_idle()?;
-    let finished = backend.reclaim_surface_timings(&mut queue, target.key())?;
+    let finished = backend.reclaim_surface_timings(queue, target.key())?;
 
     if drawn_frame.completed.timings.is_ok() {
         assert_eq!(finished.len(), 1);
@@ -295,7 +296,7 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
         if !ticks.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut queue, &mut target, &timed_plan)?;
+        awaited(&mut backend, queue, &mut target, &timed_plan)?;
         ticks = take_probe_requests(&probe_rx)?;
     }
     backend.retire_surface(target.key());

@@ -1,25 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::test_device::DeviceTestFailure;
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::VulkanDrawBackend;
+use crate::test_device::{DeviceTestFailure, new_draw_backend, open_test_device_with};
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, CanvasBackend, CompletedFrame, CornerRadii, DrawError,
     ExecutionPlan, FrameId, FramePlanner, FrameSession, FrameTimings, Group, LeafDraft, Paint,
-    PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RoundedRect, TimingLabel, UnitInterval,
-    WorkingColor,
+    PixelExtent, PixelRect, PositiveScalar, RoundedRect, TimingLabel, UnitInterval, WorkingColor,
 };
 use lavashell_enum_values::FlagSet;
-use lavashell_test_vulkan::open_test_device;
+use lavashell_test_vulkan::PooledTestDevice;
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
 use lavashell_vulkan::{
-    ColorFormat, Device, DeviceFeature, DeviceQueue, Features, MemoryInUse, PipelineCache,
-    RenderTarget,
+    ColorFormat, Device, DeviceFeature, DeviceQueue, Features, MemoryInUse, RenderTarget,
 };
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 const IN_FLIGHT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2);
 
@@ -33,8 +30,7 @@ const PRESENTED_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 struct PresentingDevice {
     backend: VulkanDrawBackend,
     reader: Reader,
-    queue: DeviceQueue,
-    device: Arc<Device>,
+    pooled: PooledTestDevice,
 }
 
 impl PresentingDevice {
@@ -52,11 +48,12 @@ impl PresentingDevice {
             contents: ImageContents::Cleared([0.0; 4]),
         };
         let resting = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let (device, queue) = self.pooled.device_and_queue();
         Ok(self
             .reader
             .target(
-                &self.device,
-                &mut self.queue,
+                device,
+                queue,
                 &request,
                 vk::ColorSpaceKHR::SRGB_NONLINEAR,
                 resting,
@@ -68,27 +65,19 @@ impl PresentingDevice {
 fn on_validated_device<Tested>(
     test: impl FnOnce(&mut PresentingDevice) -> Result<Tested, DeviceTestFailure>,
 ) -> Result<Tested, DeviceTestFailure> {
-    let (device, queue, messenger) = open_test_device(Features::new([
+    let mut pooled = open_test_device_with(Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::SamplerYcbcrConversion,
         DeviceFeature::RobustBufferAccess,
     ]))?;
-    let backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
-    let reader = Reader::new(&device)?;
+    let backend = new_draw_backend(&mut pooled)?;
+    let reader = Reader::new(&pooled)?;
     let mut presenting = PresentingDevice {
         backend,
         reader,
-        queue,
-        device,
+        pooled,
     };
-    let tested = test(&mut presenting);
-    drop(presenting);
-    assert_eq!(messenger.errors(), Vec::<String>::new());
-    tested
+    test(&mut presenting)
 }
 
 fn rounded(edges: [f64; 4], radius: f64) -> Result<RoundedRect, DeviceTestFailure> {
@@ -186,11 +175,9 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
         let depth = held.draw(|target| target.image_count())?;
         let every_slot_draws_every_frame = depth * plans.len();
         let PresentingDevice {
-            device,
-            queue,
-            backend,
-            ..
+            pooled, backend, ..
         } = presenting;
+        let (device, queue) = pooled.device_and_queue();
         let mut cycle = plans.iter().cycle();
         let warm_up: Vec<_> = (cycle.by_ref()).take((depth + 1) * plans.len()).collect();
         let steady: Vec<_> = (cycle.by_ref())
@@ -218,15 +205,13 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
 
 fn allocations_once_drawn(
     PresentingDevice {
-        device,
-        queue,
-        backend,
-        ..
+        pooled, backend, ..
     }: &mut PresentingDevice,
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
     frames: usize,
 ) -> Result<u64, DeviceTestFailure> {
+    let (device, queue) = pooled.device_and_queue();
     for () in std::iter::repeat_n((), frames) {
         let drawn = draw_allowing_backpressure(backend, queue, target, plan)?;
         drop(drawn);
@@ -289,7 +274,10 @@ fn the_gpu_times_of_a_frame_left_in_flight_arrive_under_that_frame_never_as_the_
                 Ok((label, plan))
             })
             .collect::<Result<Vec<_>, DeviceTestFailure>>()?;
-        let PresentingDevice { queue, backend, .. } = presenting;
+        let PresentingDevice {
+            pooled, backend, ..
+        } = presenting;
+        let queue = pooled.queue();
         let mut label_of_frame = BTreeMap::new();
         let mut arrived = Vec::new();
         for (index, (label, plan)) in frames.iter().enumerate() {

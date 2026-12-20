@@ -25,8 +25,9 @@ fn upload_buffer(device: &Arc<Device>, size: u64) -> Result<Arc<Buffer>, TestErr
 fn a_host_buffer_holds_what_the_host_writes_into_it() -> Result<(), TestError> {
     let mut device = device()?;
     let buffer = upload_buffer(&device, 16)?;
-    buffer.write(&mut device.queue, 4, &[1, 2, 3, 4])?;
-    let held = read_buffer(&device.device, &mut device.queue, &buffer, 16)?;
+    let (device_ref, queue) = device.device_and_queue();
+    buffer.write(queue, 4, &[1, 2, 3, 4])?;
+    let held = read_buffer(device_ref, queue, &buffer, 16)?;
     assert_eq!(held.get(4..8), Some([1, 2, 3, 4].as_slice()));
     Ok(())
 }
@@ -37,7 +38,7 @@ fn a_gpu_only_buffer_refuses_every_host_access() -> Result<(), TestError> {
     let mut device = device()?;
     let buffer = host_buffer(&device, 16, uses, BufferMemoryKind::GpuOnly)?;
     assert!(matches!(
-        buffer.write(&mut device.queue, 0, &[1, 2, 3, 4]),
+        buffer.write(device.queue(), 0, &[1, 2, 3, 4]),
         Err(BufferError::GpuOnly)
     ));
     Ok(())
@@ -48,7 +49,7 @@ fn a_host_access_fails_outside_the_buffer() -> Result<(), TestError> {
     let mut device = device()?;
     let buffer = upload_buffer(&device, 16)?;
     assert!(matches!(
-        buffer.write(&mut device.queue, 14, &[5, 6, 7, 8]),
+        buffer.write(device.queue(), 14, &[5, 6, 7, 8]),
         Err(BufferError::Range {
             offset: 14,
             length: 4,
@@ -56,7 +57,7 @@ fn a_host_access_fails_outside_the_buffer() -> Result<(), TestError> {
         })
     ));
     assert!(matches!(
-        buffer.write(&mut device.queue, usize::MAX, &[5, 6]),
+        buffer.write(device.queue(), usize::MAX, &[5, 6]),
         Err(BufferError::Range {
             offset: usize::MAX,
             length: 2,
@@ -94,13 +95,13 @@ fn a_host_access_fails_while_a_pending_submission_uses_the_buffer() -> Result<()
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
     recording.copy_buffer_to_image(&buffer, &image, whole()?)?;
-    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let submitted = recording.finish()?.submit(device.queue())?;
     assert!(matches!(
-        buffer.write(&mut device.queue, 0, &[1]),
+        buffer.write(device.queue(), 0, &[1]),
         Err(BufferError::InUse)
     ));
-    let _commands: Commands = device.queue.wait_for(submitted)?;
-    buffer.write(&mut device.queue, 0, &[1])?;
+    let _commands: Commands = device.queue().wait_for(submitted)?;
+    buffer.write(device.queue(), 0, &[1])?;
     Ok(())
 }
 
@@ -202,12 +203,12 @@ fn a_dropped_submission_retires_its_buffer_and_image_once_the_queue_completes()
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
     recording.copy_buffer_to_image(&buffer, &image, whole()?)?;
-    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let submitted = recording.finish()?.submit(device.queue())?;
     drop((buffer, image));
     assert!(weak_buffer.upgrade().is_some());
     assert!(weak_image.upgrade().is_some());
     drop(submitted);
-    device.queue.wait_until_idle()?;
+    device.queue().wait_until_idle()?;
     assert!(weak_buffer.upgrade().is_none());
     assert!(weak_image.upgrade().is_none());
     Ok(())

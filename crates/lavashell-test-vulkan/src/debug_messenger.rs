@@ -34,4 +34,9 @@ impl DebugMessenger {
     pub fn errors(&self) -> Vec<String> {
         self.messages.errors()
     }
+
+    #[must_use]
+    pub fn take_errors(&self) -> Vec<String> {
+        self.messages.take_errors()
+    }
 }

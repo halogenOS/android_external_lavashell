@@ -21,8 +21,8 @@ fn a_timer_reads_the_time_of_each_span_its_recording_stamped_again_after_a_reset
             recording.stamp_timer(&timer, span, SpanEdge::Start)?;
             recording.stamp_timer(&timer, span, SpanEdge::End)?;
         }
-        let submitted = recording.finish()?.submit(&mut device.queue)?;
-        let (reclaimed, span_times) = device.queue.wait_for_timed(submitted, &timer)?;
+        let submitted = recording.finish()?.submit(device.queue())?;
+        let (reclaimed, span_times) = device.queue().wait_for_timed(submitted, &timer)?;
         assert!(matches!(
             span_times.as_slice(),
             [SpanTime::Elapsed(_), SpanTime::Elapsed(_)]
@@ -40,9 +40,9 @@ fn a_timer_reads_only_through_a_submission_that_reset_it_and_only_the_spans_it_s
     let untimed = Commands::new(&device)?
         .record()?
         .finish()?
-        .submit(&mut device.queue)?;
+        .submit(device.queue())?;
     assert!(matches!(
-        device.queue.wait_for_timed(untimed, &timer),
+        device.queue().wait_for_timed(untimed, &timer),
         Err(Error::TimerNotReset)
     ));
     let mut recording = Commands::new(&device)?.record()?;
@@ -50,8 +50,8 @@ fn a_timer_reads_only_through_a_submission_that_reset_it_and_only_the_spans_it_s
     recording.stamp_timer(&timer, 0, SpanEdge::Start)?;
     recording.stamp_timer(&timer, 0, SpanEdge::End)?;
     recording.stamp_timer(&timer, 1, SpanEdge::Start)?;
-    let submitted = recording.finish()?.submit(&mut device.queue)?;
-    let (_commands, span_times) = device.queue.wait_for_timed(submitted, &timer)?;
+    let submitted = recording.finish()?.submit(device.queue())?;
+    let (_commands, span_times) = device.queue().wait_for_timed(submitted, &timer)?;
     assert!(matches!(
         span_times.as_slice(),
         [SpanTime::Elapsed(_), SpanTime::Unstamped]
@@ -92,10 +92,10 @@ fn reading_a_reset_timer_span_that_was_never_written_returns_unavailable_without
     let timer = timer(&device, NonZeroU32::MIN)?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.reset_timer(&timer)?;
-    let submitted = recording.finish()?.submit(&mut device.queue)?;
-    let _commands = device.queue.wait_for(submitted)?;
+    let submitted = recording.finish()?.submit(device.queue())?;
+    let _commands = device.queue().wait_for(submitted)?;
     assert_eq!(
-        timer.read_stamped(&mut device.queue, 0)?,
+        timer.read_stamped(device.queue(), 0)?,
         SpanTime::Unavailable
     );
     Ok(())

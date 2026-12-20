@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::VulkanDrawBackend;
 use crate::external_sampling::SampledBindings;
 use crate::frame_path::{FramePath, RootPromotion, prepare_frame_path};
 use crate::frame_root::FrameRoot;
 use crate::output_encode::{OutputImage, SurfaceOutput};
 use crate::pipelines::TargetFormat;
 use crate::surface_state::{ResidentRoot, ResidentRootSpace, WorkingRoot};
-use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::test_device::{DeviceTestFailure, new_draw_backend, open_test_device};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, CanvasBackend, CompletedFrame, CornerRadii, DrawError, ExecutionPlan, FramePlanner,
     FrameSession, GlyphFaceId, GlyphMaskKey, GlyphMaskKind, GlyphMasks, GlyphPositioning, GlyphRun,
-    Paint, PathData, PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, ProgramLayer,
-    RoundedRect, RunGlyph, VectorPoint, WorkingColor,
+    Paint, PathData, PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, RoundedRect,
+    RunGlyph, VectorPoint, WorkingColor,
 };
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_ids::SurfaceKey;
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
-use lavashell_vulkan::{ColorFormat, Device, DeviceQueue, PipelineCache};
+use lavashell_vulkan::{ColorFormat, Device, DeviceQueue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -177,18 +177,15 @@ fn execute_and_wait(
 #[test]
 fn direct_srgb_skips_working_root_and_reclaims_it_after_rec2020_switches_back()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
-    let mut reader = Reader::new(&device)?;
-    let mut target = readable_srgb_target(&device, &mut queue, &mut reader)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
+    let mut reader = Reader::new(device)?;
+    let mut target = readable_srgb_target(device, queue, &mut reader)?;
     let direct = direct_srgb_plan()?;
     let promoted = partial_multiply_plan()?;
 
-    let first_frame = execute_and_wait(&mut backend, &mut queue, &mut target, &direct)?;
+    let first_frame = execute_and_wait(&mut backend, queue, &mut target, &direct)?;
     assert_eq!(first_frame.metrics.pass_count, 1);
     let surface_key = target.draw(|frame| frame.key().clone())?;
     {
@@ -202,20 +199,20 @@ fn direct_srgb_skips_working_root_and_reclaims_it_after_rec2020_switches_back()
         );
     }
 
-    let second_frame = execute_and_wait(&mut backend, &mut queue, &mut target, &promoted)?;
+    let second_frame = execute_and_wait(&mut backend, queue, &mut target, &promoted)?;
     assert!(second_frame.metrics.pass_count > 1);
     let root = resident_rec2020_root(&backend, &surface_key)?;
     let (weak_root, weak_descriptor) = (
         Arc::downgrade(root.resident().image()),
         Arc::downgrade(root.encode_set()),
     );
-    let first_promoted_pixels = reader.read(&target, &mut queue)?;
+    let first_promoted_pixels = reader.read(&target, queue)?;
     assert!(weak_root.upgrade().is_some());
     assert!(weak_descriptor.upgrade().is_some());
 
-    let third_frame = execute_and_wait(&mut backend, &mut queue, &mut target, &direct)?;
+    let third_frame = execute_and_wait(&mut backend, queue, &mut target, &direct)?;
     assert_eq!(third_frame.metrics.pass_count, 1);
-    drop(backend.reclaim_surface_timings(&mut queue, &surface_key)?);
+    drop(backend.reclaim_surface_timings(queue, &surface_key)?);
     {
         let rendered = backend
             .renders
@@ -229,7 +226,7 @@ fn direct_srgb_skips_working_root_and_reclaims_it_after_rec2020_switches_back()
     assert!(weak_root.upgrade().is_none());
     assert!(weak_descriptor.upgrade().is_none());
 
-    let fourth_frame = execute_and_wait(&mut backend, &mut queue, &mut target, &promoted)?;
+    let fourth_frame = execute_and_wait(&mut backend, queue, &mut target, &promoted)?;
     assert!(fourth_frame.metrics.pass_count > 1);
     {
         let rendered = backend
@@ -238,7 +235,7 @@ fn direct_srgb_skips_working_root_and_reclaims_it_after_rec2020_switches_back()
             .ok_or(DeviceTestFailure::Missing("re-promoted surface"))?;
         assert_eq!(rendered.state.root.space(), ResidentRootSpace::Rec2020);
     }
-    let second_promoted_pixels = reader.read(&target, &mut queue)?;
+    let second_promoted_pixels = reader.read(&target, queue)?;
     assert_eq!(second_promoted_pixels, first_promoted_pixels);
     Ok(())
 }
@@ -283,26 +280,18 @@ fn selected_path_for(
 #[test]
 fn failed_direct_srgb_frame_preserves_resident_rec2020_root_for_subsequent_rec2020_frame()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
-    let mut reader = Reader::new(&device)?;
-    let mut target = readable_srgb_target(&device, &mut queue, &mut reader)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
+    let mut reader = Reader::new(device)?;
+    let mut target = readable_srgb_target(device, queue, &mut reader)?;
     let direct = direct_srgb_plan()?;
     let promoted = partial_multiply_plan()?;
     let failing_direct = failing_direct_srgb_plan()?;
     let followup_rec2020 = partial_corner_multiply_plan()?;
 
-    drop(execute_and_wait(
-        &mut backend,
-        &mut queue,
-        &mut target,
-        &direct,
-    )?);
-    let promoted_frame = execute_and_wait(&mut backend, &mut queue, &mut target, &promoted)?;
+    drop(execute_and_wait(&mut backend, queue, &mut target, &direct)?);
+    let promoted_frame = execute_and_wait(&mut backend, queue, &mut target, &promoted)?;
     let surface_key = target.draw(|frame| frame.key().clone())?;
     assert_eq!(
         selected_path_for(&mut backend, &mut target, &surface_key, &failing_direct)?,
@@ -316,10 +305,10 @@ fn failed_direct_srgb_frame_preserves_resident_rec2020_root_for_subsequent_rec20
         Arc::downgrade(root.resident().image()),
         Arc::downgrade(root.encode_set()),
     );
-    let promoted_pixels = reader.read(&target, &mut queue)?;
+    let promoted_pixels = reader.read(&target, queue)?;
 
     let glyph_failure =
-        target.draw(|frame| backend.execute_plan(&mut frame.on(&mut queue), &failing_direct))?;
+        target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &failing_direct))?;
     assert!(matches!(
         glyph_failure,
         Err(DrawError::RasterizeGlyph { .. })
@@ -336,8 +325,7 @@ fn failed_direct_srgb_frame_preserves_resident_rec2020_root_for_subsequent_rec20
     assert!(Arc::ptr_eq(&surviving_descriptor, preserved.encode_set()));
     drop((surviving_image, surviving_descriptor));
 
-    let followup_frame =
-        execute_and_wait(&mut backend, &mut queue, &mut target, &followup_rec2020)?;
+    let followup_frame = execute_and_wait(&mut backend, queue, &mut target, &followup_rec2020)?;
     assert_eq!(
         followup_frame.metrics.pass_count,
         promoted_frame.metrics.pass_count - 1
@@ -351,7 +339,7 @@ fn failed_direct_srgb_frame_preserves_resident_rec2020_root_for_subsequent_rec20
         .ok_or(DeviceTestFailure::Missing("reused root descriptor"))?;
     assert!(Arc::ptr_eq(&reused_image, reused.resident().image()));
     assert!(Arc::ptr_eq(&reused_descriptor, reused.encode_set()));
-    let after_pixels = reader.read(&target, &mut queue)?;
+    let after_pixels = reader.read(&target, queue)?;
     for y in 16..48 {
         for x in 16..48 {
             assert_eq!(

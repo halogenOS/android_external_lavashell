@@ -3,9 +3,9 @@ use super::{PipelineKey, Pipelines, ResolvedPipeline, TargetFormat};
 use crate::FastHashMap;
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
-    DeviceTestFailure, create_render_target, open_test_device_and_queue, open_test_device_with,
+    DeviceTestFailure, PooledPipelines, create_render_target, new_draw_backend, open_test_device,
+    open_test_device_with,
 };
-use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, CanvasBackend, CornerRadii, DrawError, FramePlanner, FrameSession, Paint,
@@ -22,12 +22,8 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-fn new_pipelines(features: Features) -> Result<Pipelines, DeviceTestFailure> {
-    let device = open_test_device_with(features)?;
-    Ok(Pipelines::new(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-    )?)
+fn new_pipelines(features: Features) -> Result<PooledPipelines, DeviceTestFailure> {
+    PooledPipelines::open(features)
 }
 
 const COVERAGE_FOLDS_INTO_SOURCE: [BlendMode; 7] = [
@@ -169,12 +165,8 @@ fn a_device_without_dual_source_blending_gets_no_dual_source_pipeline()
 #[test]
 fn a_frame_of_one_solid_rect_builds_only_the_pipelines_it_draws_with()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
+    let mut device = open_test_device()?;
+    let mut backend = new_draw_backend(&mut device)?;
     let extent = PixelExtent::new(32, 32)?;
     let rect = RoundedRect::new(
         PixelRect::from_origin_size(4.0, 6.0, 20.0, 12.0)?,
@@ -190,8 +182,9 @@ fn a_frame_of_one_solid_rect_builds_only_the_pipelines_it_draws_with()
         width: extent.width(),
         height: extent.height(),
     };
-    let mut target = create_render_target(&device, &mut queue, size)?;
-    let _completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
+    let (device_ref, queue) = device.device_and_queue();
+    let mut target = create_render_target(device_ref, queue, size)?;
+    let _completed = backend.execute_plan(&mut target.on(queue), &plan)?;
     let pipelines = &backend.resources.pipelines;
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
     let rects = MenuGroup::Rects.group();
@@ -298,7 +291,9 @@ fn sharing_shapes_shares_pipeline_shapes_and_drops_shader_modules_after_prepare(
 #[test]
 fn prepare_multiple_keys_builds_all_merges_cache_and_releases_shader_modules()
 -> Result<(), DeviceTestFailure> {
-    let mut pipelines = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let device = open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let empty_cache = pipelines.cache_bytes()?;
     let device_refs_before = Arc::strong_count(pipelines.device());
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
@@ -332,9 +327,9 @@ fn prepare_multiple_keys_builds_all_merges_cache_and_releases_shader_modules()
 #[test]
 fn new_sequential_pipelines_builds_multiple_keys_and_drops_shader_modules()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let mut device = open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))?;
     let mut pipelines =
-        Pipelines::new_sequential(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+        Pipelines::new_sequential(device.seed_pipeline_cache()?, &ProgramLayer::default())?;
     let device_refs_before = Arc::strong_count(pipelines.device());
     let keys = [
         PipelineKey::Copy(TargetFormat::Rgba16F),
@@ -465,8 +460,9 @@ fn stage_three_failure_matches_error_order_and_keeps_built_pipelines_and_worker_
 
     let one_worker = NonZeroUsize::MIN;
     let two_workers = NonZeroUsize::MIN.saturating_add(1);
+    let device = open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))?;
 
-    let mut seq = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let mut seq = Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let seq_refs_before = Arc::strong_count(seq.device());
     let seq_resolved = build_resolved(&mut seq)?;
     let seq_error = seq
@@ -477,7 +473,7 @@ fn stage_three_failure_matches_error_order_and_keeps_built_pipelines_and_worker_
     assert_eq!(seq.pipelines_built(), 1);
     assert_eq!(Arc::strong_count(seq.device()), seq_refs_before);
 
-    let mut par = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let mut par = Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let par_refs_before = Arc::strong_count(par.device());
     let par_resolved = build_resolved(&mut par)?;
     let par_error = par

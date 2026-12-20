@@ -14,9 +14,7 @@ use ash::vk;
 use lavashell_draw::{PixelExtent, PixelRange, ProgramLayer, WorkingPixel};
 use lavashell_draw_gpu::CopyOutside;
 use lavashell_test_draw_reference::to_f16_bits;
-use lavashell_test_vulkan::{
-    DebugMessenger, open_test_device, open_test_device_reporting_render_area_tiles,
-};
+use lavashell_test_vulkan::{checkout_test_device, open_test_device_reporting_render_area_tiles};
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableHeldImage, ReadableImageRequest, Reader,
 };
@@ -234,10 +232,11 @@ fn copied_texels(
 }
 
 fn assert_copy_keeps_the_destination_around_the_rectangle(
-    (device, mut queue, messenger): (Arc<Device>, DeviceQueue, DebugMessenger),
+    device: &Arc<Device>,
+    queue: &mut DeviceQueue,
 ) -> Result<(), DeviceTestFailure> {
     let copied = copied();
-    let drawn = copied_texels(&device, &mut queue, &copied)?;
+    let drawn = copied_texels(device, queue, &copied)?;
     let differing: Vec<(u32, u32)> = (whole()?.pixels())
         .zip(drawn.iter().zip(&expected(&copied)?))
         .filter(|(_, (drawn, expected))| drawn != expected)
@@ -245,31 +244,35 @@ fn assert_copy_keeps_the_destination_around_the_rectangle(
         .collect();
     assert_eq!(differing, Vec::new());
     queue.wait_until_idle()?;
-    assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }
 
 #[test]
 fn a_copy_writes_the_source_inside_its_rectangle_and_keeps_the_destination_around_it()
 -> Result<(), DeviceTestFailure> {
-    assert_copy_keeps_the_destination_around_the_rectangle(open_test_device(Features::default())?)
+    let mut pooled = checkout_test_device(Features::default())?;
+    let (device, queue) = pooled.device_and_queue();
+    assert_copy_keeps_the_destination_around_the_rectangle(device, queue)
 }
 
 #[test]
 fn a_copy_over_render_areas_forced_to_32_by_16_tiles_keeps_the_destination_around_its_rectangle()
 -> Result<(), DeviceTestFailure> {
-    assert_copy_keeps_the_destination_around_the_rectangle(
-        open_test_device_reporting_render_area_tiles::<32, 16>(Features::default())?,
-    )
+    let (device, mut queue, messenger) =
+        open_test_device_reporting_render_area_tiles::<32, 16>(Features::default())?;
+    assert_copy_keeps_the_destination_around_the_rectangle(&device, &mut queue)?;
+    assert_eq!(messenger.errors(), Vec::<String>::new());
+    Ok(())
 }
 
 #[test]
 fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recording_submittable()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue, messenger) = open_test_device(Features::default())?;
-    let pipelines = copy_pipelines(&device)?;
-    let source = target(&device, &pipelines, 32, 32)?;
-    let destination = target(&device, &pipelines, WIDTH, HEIGHT)?;
+    let mut pooled = checkout_test_device(Features::default())?;
+    let (device, queue) = pooled.device_and_queue();
+    let pipelines = copy_pipelines(device)?;
+    let source = target(device, &pipelines, 32, 32)?;
+    let destination = target(device, &pipelines, WIDTH, HEIGHT)?;
     let mut pools = CopyPools::new(&pipelines)?;
     let mut sets = pools.one_copy_source_set()?;
     let mut copy = CopyPass {
@@ -277,9 +280,9 @@ fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recordin
         sets: &mut sets,
     };
     let area = rect_of(&copied())?;
-    let mut recording = Commands::new(&device)?.record()?;
-    recording.track_resident(&queue, source.resident())?;
-    recording.track_resident(&queue, destination.resident())?;
+    let mut recording = Commands::new(device)?.record()?;
+    recording.track_resident(queue, source.resident())?;
+    recording.track_resident(queue, destination.resident())?;
     let copied = copy.record(
         &mut recording,
         DrawTarget::Image(source.target()),
@@ -300,8 +303,7 @@ fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recordin
         ),
         "{copied:?}"
     );
-    let submitted = recording.finish()?.submit(&mut queue)?;
+    let submitted = recording.finish()?.submit(queue)?;
     let _idle: Commands = queue.wait_for(submitted)?;
-    assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }

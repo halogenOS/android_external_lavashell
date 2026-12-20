@@ -55,8 +55,8 @@ fn app_frame_pace_waits_for_both_samples_and_rejects_missed_vsync_spikes() {
 
 #[test]
 fn app_frame_pace_gates_probe_ticks_and_clears_once_calibrated() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
@@ -202,8 +202,8 @@ fn app_frame_pace_caps_effective_interval_by_refresh_cycle_during_consecutive_cp
         ProbeHeadroom::Available(Duration::from_millis(2))
     );
 
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());

@@ -45,6 +45,12 @@ impl DebugMessenger {
         let errors = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
         errors.clone()
     }
+
+    #[must_use]
+    pub fn take_errors(&self) -> Vec<String> {
+        let mut errors = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *errors)
+    }
 }
 
 impl Drop for DebugMessenger {

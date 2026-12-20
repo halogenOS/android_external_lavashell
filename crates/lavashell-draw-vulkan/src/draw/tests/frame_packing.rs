@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, new_draw_backend, open_test_device,
+};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, CornerRadii, DrawError, ExecutionPlan, FrameMetrics, FramePlanner, FrameSession,
-    Paint, PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RoundedRect, RoundedShadow,
-    ShadowInterior, SubmissionTimes, ThreadCpuStamp, TimingLabel, WorkingColor,
+    Paint, PixelExtent, PixelRect, PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior,
+    SubmissionTimes, ThreadCpuStamp, TimingLabel, WorkingColor,
 };
-use lavashell_vulkan::PipelineCache;
 use std::time::Duration;
 
 mod resident_leaves;
@@ -135,13 +135,12 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -152,7 +151,7 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
         let started = ThreadCpuStamp::now()?;
         plan_50_card_frame(label, extent, &mut session, &mut planner, &mut plan)?;
         let plan_time = started.until(ThreadCpuStamp::now()?);
-        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
+        let completed = backend.execute_plan(&mut target.on(queue), &plan)?;
         let gpu_times = (completed.timings?.finished.iter())
             .flat_map(|finished| &finished.passes)
             .map(|pass| pass.elapsed)

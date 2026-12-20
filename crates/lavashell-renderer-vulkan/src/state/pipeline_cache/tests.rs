@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::state::tests::{
     RecordedEvents, RecordingControl, attach_recording, frame, registered, scene, setup,
-    stop_cache_writer, surface,
+    setup_without_cache, stop_cache_writer, surface,
 };
 use crate::state::{RendererState, StartError};
 use crate::test_cache_store::MemoryCacheStore;
@@ -132,7 +132,7 @@ fn a_renderer_that_builds_no_pipeline_writes_no_cache_entry() -> Result<(), Test
 
 #[test]
 fn a_renderer_without_a_cache_store_opens_no_pipeline_cache_writer() -> Result<(), TestError> {
-    let mut state = started(&setup())?;
+    let mut state = started(&setup_without_cache())?;
     draw_one_frame(&mut state)?;
     drop(state);
     Ok(())

@@ -70,16 +70,17 @@ fn run_program(local: vec2<f32>) -> vec4<f32> {
 
 fn pipelines_for(
     register: impl FnOnce(&mut Store),
-) -> Result<Result<Pipelines, VulkanDrawError>, DeviceTestFailure> {
+) -> Result<Result<PooledPipelines, VulkanDrawError>, DeviceTestFailure> {
     let mut store = Store::default();
     register(&mut store);
     let programs = ProgramLayer::registered_in(&store)?;
-    let device = open_test_device_with(Features::new([
-        DeviceFeature::DualSourceBlending,
-        DeviceFeature::RobustBufferAccess,
-    ]))?;
-    let cache = PipelineCache::new(&device, None)?;
-    Ok(Pipelines::new(cache, &programs))
+    PooledPipelines::open_with_programs(
+        Features::new([
+            DeviceFeature::DualSourceBlending,
+            DeviceFeature::RobustBufferAccess,
+        ]),
+        &programs,
+    )
 }
 
 #[test]

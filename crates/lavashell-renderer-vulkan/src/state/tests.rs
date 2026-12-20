@@ -169,7 +169,7 @@ impl RendererStreams for FailingStreams {
     fn adopt_streams(&mut self, (): ()) {}
 }
 
-pub(super) fn setup() -> RendererSetup {
+pub(super) fn setup_without_cache() -> RendererSetup {
     RendererSetup {
         fonts: create_unregistered_fonts(lavashell_renderer::SystemFonts::default()),
         text: TextConfiguration::QUARTER_PIXEL,
@@ -180,6 +180,17 @@ pub(super) fn setup() -> RendererSetup {
         cache_writers: lavashell_platform::CacheOutlets::default(),
         exported_surfaces: None,
         gpu_progress: None,
+    }
+}
+
+pub(super) fn setup() -> RendererSetup {
+    let mut cache_writers = lavashell_platform::CacheOutlets::default();
+    if let Some(outlet) = crate::test_presenting::shared_pipeline_cache_outlet() {
+        cache_writers.set(CacheEntry::PipelineCache, outlet);
+    }
+    RendererSetup {
+        cache_writers,
+        ..setup_without_cache()
     }
 }
 

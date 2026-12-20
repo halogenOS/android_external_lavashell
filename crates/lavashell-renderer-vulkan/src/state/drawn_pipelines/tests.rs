@@ -68,6 +68,9 @@ fn started_without_probes(
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     let writer = start_writer(&slot)?;
     let mut cache_writers = CacheOutlets::default();
+    if let Some(outlet) = crate::test_presenting::shared_pipeline_cache_outlet() {
+        cache_writers.set(CacheEntry::PipelineCache, outlet);
+    }
     if let Some(outlet) = writer.outlet() {
         cache_writers.set(CacheEntry::DrawnPipelines, outlet);
     }

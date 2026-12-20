@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{register, start_backend};
 use crate::pipelines::{PipelineKey, TargetFormat};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, Clip, ClipShape, ClipSide, CornerRadii, DrawError, ExecutionPlan, FramePlanner,
@@ -82,7 +82,9 @@ const fn shape_key(group: ShaderGroup) -> PipelineKey {
 #[test]
 fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_restart()
 -> Result<(), RegisterTestError> {
-    let (device, mut queue) = open_test_device_and_queue()?;
+    let mut pooled = open_test_device()?;
+    let initial_cache = pooled.seed_pipeline_cache()?.bytes()?;
+    let (device, queue) = pooled.device_and_queue();
     let mut registered = Store::default();
     register(&mut registered);
     let rect = rect_plan()?;
@@ -91,8 +93,11 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     let clipped_key = shape_key(MenuGroup::Clipped.group());
 
     let mut first_offered = Store::default();
-    first_offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(&device)));
-    first_offered.layer(|layer: &mut OfferedPipelineCache| layer.offer(Vec::new()));
+    first_offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(device)));
+    first_offered.layer(|layer: &mut OfferedPipelineCache| {
+        layer.offer(initial_cache.clone());
+        layer.offer_writer(lavashell_test_vulkan::pipeline_cache_outlet());
+    });
     first_offered.layer(|layer: &mut OfferedShaderCalibration| {
         layer.set_probes(ShaderProbes::Forbidden);
     });
@@ -103,12 +108,12 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
         .recorded()
         .clone();
 
-    let mut first = start_backend(&registered, &first_offered, &device)?;
-    let mut target = create_render_target(&device, &mut queue, EXTENT)?;
-    let first_rect = first.draw_frame(&mut target, &mut queue, &rect)?;
+    let mut first = start_backend(&registered, &first_offered, device)?;
+    let mut target = create_render_target(device, queue, EXTENT)?;
+    let first_rect = first.draw_frame(&mut target, queue, &rect)?;
     assert!(first_rect.submission.is_some());
     queue.wait_until_idle()?;
-    let first_clipped = first.draw_frame(&mut target, &mut queue, &clipped)?;
+    let first_clipped = first.draw_frame(&mut target, queue, &clipped)?;
     assert!(first_clipped.submission.is_some());
     queue.wait_until_idle()?;
     first.retire_surface(target.key());
@@ -118,8 +123,11 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     drop(first);
 
     let mut second_offered = Store::default();
-    second_offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(&device)));
-    second_offered.layer(|layer: &mut OfferedPipelineCache| layer.offer(Vec::new()));
+    second_offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(device)));
+    second_offered.layer(|layer: &mut OfferedPipelineCache| {
+        layer.offer(initial_cache);
+        layer.offer_writer(lavashell_test_vulkan::pipeline_cache_outlet());
+    });
     second_offered.layer(|layer: &mut OfferedShaderCalibration| {
         layer.set_probes(ShaderProbes::Forbidden);
     });
@@ -130,13 +138,13 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
         .recorded()
         .clone();
 
-    let mut second = start_backend(&registered, &second_offered, &device)?;
+    let mut second = start_backend(&registered, &second_offered, device)?;
     assert_eq!(second.pipelines().pipelines_built(), 0);
     assert!(!second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
 
-    let mut second_target = create_render_target(&device, &mut queue, EXTENT)?;
-    let frame_one = second.draw_frame(&mut second_target, &mut queue, &rect)?;
+    let mut second_target = create_render_target(device, queue, EXTENT)?;
+    let frame_one = second.draw_frame(&mut second_target, queue, &rect)?;
     assert!(frame_one.submission.is_some());
     queue.wait_until_idle()?;
     assert!(second.pipelines().is_built(rects_key));
@@ -144,7 +152,7 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     let built_after_frame_one = second.pipelines().pipelines_built();
 
     while !second.pipelines().is_built(clipped_key) {
-        let drawn = second.draw_frame(&mut second_target, &mut queue, &rect)?;
+        let drawn = second.draw_frame(&mut second_target, queue, &rect)?;
         assert!(drawn.submission.is_some());
         queue.wait_until_idle()?;
     }
@@ -154,7 +162,7 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     );
     let built_before_clipped = second.pipelines().pipelines_built();
 
-    let frame_clipped = second.draw_frame(&mut second_target, &mut queue, &clipped)?;
+    let frame_clipped = second.draw_frame(&mut second_target, queue, &clipped)?;
     assert!(frame_clipped.submission.is_some());
     queue.wait_until_idle()?;
     second.retire_surface(second_target.key());

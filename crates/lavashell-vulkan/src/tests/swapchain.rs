@@ -19,21 +19,21 @@ unsafe impl Window for HeadlessWindow {
     }
 }
 
-fn headless_swapchain() -> Result<(RequireNoReportedErrors, DeviceQueue, Swapchain), TestError> {
-    let extensions = Surface::instance_extensions(ash::ext::headless_surface::NAME);
-    let (instance, errors) = validated_instance(vk::API_VERSION_1_1, &extensions)?;
-    let surface = Surface::new(&instance, Arc::new(HeadlessWindow))?;
-    let (physical, queue_family) = sole_graphics_device(&instance)?;
-    let (device, mut queue) = Device::create(
-        physical,
-        &DeviceRequest {
-            queue_family,
-            extensions: &Swapchain::device_extensions(),
-            features: Features::new([DeviceFeature::SwapchainMaintenance]),
-        },
-    )?;
-    let capabilities = surface.capabilities(&device)?;
-    let format = (surface.formats(&device)?.first().copied()).ok_or(TestError::NoSurfaceFormat)?;
+struct PooledSwapchain {
+    swapchain: Swapchain,
+    device: PooledDevice,
+}
+
+impl PooledSwapchain {
+    fn queue_and_swapchain(&mut self) -> (&mut DeviceQueue, &mut Swapchain) {
+        (self.device.queue(), &mut self.swapchain)
+    }
+}
+
+fn create_swapchain(device: &Arc<Device>, queue: &mut DeviceQueue) -> Result<Swapchain, TestError> {
+    let surface = Surface::new(device.instance(), Arc::new(HeadlessWindow))?;
+    let capabilities = surface.capabilities(device)?;
+    let format = (surface.formats(device)?.first().copied()).ok_or(TestError::NoSurfaceFormat)?;
     let request = SwapchainRequest {
         min_image_count: capabilities.min_image_count,
         format,
@@ -43,16 +43,56 @@ fn headless_swapchain() -> Result<(RequireNoReportedErrors, DeviceQueue, Swapcha
         composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
         present_mode: vk::PresentModeKHR::FIFO,
     };
-    let swapchain = Swapchain::new(&mut queue, &surface, request, None)?;
+    Ok(Swapchain::new(queue, &surface, request, None)?)
+}
+
+fn headless_swapchain() -> Result<PooledSwapchain, TestError> {
+    static SWAPCHAIN_POOL: SlotPool<PooledDeviceSlot> = SlotPool::new(POOL_CAPACITY);
+    let extensions = Surface::instance_extensions(ash::ext::headless_surface::NAME);
+    let mut device = pooled_device_through(
+        &SWAPCHAIN_POOL,
+        vk::API_VERSION_1_1,
+        &extensions,
+        |physical, queue_family| {
+            Device::create(
+                physical,
+                &DeviceRequest {
+                    queue_family,
+                    extensions: &Swapchain::device_extensions(),
+                    features: Features::new([DeviceFeature::SwapchainMaintenance]),
+                },
+            )
+        },
+    )?;
+    let (device_ref, queue) = device.device_and_queue();
+    let swapchain = create_swapchain(device_ref, queue)?;
+    Ok(PooledSwapchain { swapchain, device })
+}
+
+fn isolated_headless_swapchain()
+-> Result<(RequireNoReportedErrors, DeviceQueue, Swapchain), TestError> {
+    let extensions = Surface::instance_extensions(ash::ext::headless_surface::NAME);
+    let (instance, errors) = validated_instance(vk::API_VERSION_1_1, &extensions)?;
+    let (physical, queue_family) = sole_graphics_device(&instance)?;
+    let (device, mut queue) = Device::create(
+        physical,
+        &DeviceRequest {
+            queue_family,
+            extensions: &Swapchain::device_extensions(),
+            features: Features::new([DeviceFeature::SwapchainMaintenance]),
+        },
+    )?;
+    let swapchain = create_swapchain(&device, &mut queue)?;
     Ok((errors, queue, swapchain))
 }
 
 #[test]
 fn a_swapchain_hands_out_each_image_once_while_none_is_presented() -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
     let mut indices = Vec::new();
     let mut held = Vec::new();
-    while let Acquisition::Image(image) = swapchain.acquire(&mut queue)? {
+    while let Acquisition::Image(image) = swapchain.acquire(queue)? {
         assert!(!indices.contains(&image.index()));
         indices.push(image.index());
         held.push(image);
@@ -66,13 +106,14 @@ fn a_swapchain_hands_out_each_image_once_while_none_is_presented() -> Result<(),
 
 #[test]
 fn dropping_an_unpresented_acquired_image_releases_it_without_blocking() -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let held = held_until_not_ready(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let held = held_until_not_ready(queue, swapchain)?;
     let count = held.len();
     assert!(count > 0);
     drop(held);
     queue.wait_until_idle()?;
-    let reacquired = held_until_not_ready(&mut queue, &mut swapchain)?;
+    let reacquired = held_until_not_ready(queue, swapchain)?;
     assert_eq!(reacquired.len(), count);
     Ok(())
 }
@@ -124,8 +165,8 @@ fn held_until_not_ready(
 
 #[test]
 fn a_frame_drawn_for_another_swapchain_is_not_presented() -> Result<(), TestError> {
-    let (_drawn_for_errors, mut drawn_for_queue, mut drawn_for) = headless_swapchain()?;
-    let (_other_errors, mut other_queue, mut other) = headless_swapchain()?;
+    let (_drawn_for_errors, mut drawn_for_queue, mut drawn_for) = isolated_headless_swapchain()?;
+    let (_other_errors, mut other_queue, mut other) = isolated_headless_swapchain()?;
     let image = acquired(&mut drawn_for_queue, &mut drawn_for)?;
     let drawing = presentable(&image)?.submit_for_presentation(&mut drawn_for_queue, image)?;
     assert!(matches!(
@@ -137,14 +178,15 @@ fn a_frame_drawn_for_another_swapchain_is_not_presented() -> Result<(), TestErro
 
 #[test]
 fn a_recording_of_another_image_is_not_submitted_for_presentation() -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let mut held = held_until_not_ready(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let mut held = held_until_not_ready(queue, swapchain)?;
     let (Some(drawn), Some(presented)) = (held.pop(), held.pop()) else {
         return Err(TestError::NoSwapchainImage);
     };
     let recorded = presentable(&drawn)?;
     assert!(matches!(
-        recorded.submit_for_presentation(&mut queue, presented),
+        recorded.submit_for_presentation(queue, presented),
         Err(Error::ForeignObject)
     ));
     Ok(())
@@ -152,14 +194,13 @@ fn a_recording_of_another_image_is_not_submitted_for_presentation() -> Result<()
 
 #[test]
 fn a_recording_that_leaves_the_image_unpresentable_is_not_submitted() -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let image = acquired(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let image = acquired(queue, swapchain)?;
     let mut recording = Commands::new(image.image().device())?.record()?;
     recording.discard(image.image(), vk::ImageLayout::GENERAL)?;
     assert!(matches!(
-        recording
-            .finish()?
-            .submit_for_presentation(&mut queue, image),
+        recording.finish()?.submit_for_presentation(queue, image),
         Err(Error::NotPresentable(vk::ImageLayout::GENERAL))
     ));
     Ok(())
@@ -168,31 +209,33 @@ fn a_recording_that_leaves_the_image_unpresentable_is_not_submitted() -> Result<
 #[test]
 fn the_next_acquisition_reuses_the_semaphores_of_the_oldest_completed_frame()
 -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let first = acquired(&mut queue, &mut swapchain)?;
-    let second = acquired(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let first = acquired(queue, swapchain)?;
+    let second = acquired(queue, swapchain)?;
     let oldest = semaphores(&first);
     assert_ne!(oldest, semaphores(&second));
-    present(&mut queue, &mut swapchain, first)?;
-    present(&mut queue, &mut swapchain, second)?;
+    present(queue, swapchain, first)?;
+    present(queue, swapchain, second)?;
     queue.wait_until_idle()?;
-    assert_eq!(oldest, semaphores(&acquired(&mut queue, &mut swapchain)?));
+    assert_eq!(oldest, semaphores(&acquired(queue, swapchain)?));
     Ok(())
 }
 
 #[test]
 fn the_semaphores_of_a_not_ready_acquisition_are_reused_by_the_next_acquisition()
 -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let held = held_until_not_ready(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let held = held_until_not_ready(queue, swapchain)?;
     let presented = held.iter().map(semaphores).collect::<Vec<_>>();
     for image in held {
-        present(&mut queue, &mut swapchain, image)?;
+        present(queue, swapchain, image)?;
     }
     queue.wait_until_idle()?;
-    let after_not_ready = acquired(&mut queue, &mut swapchain)?;
+    let after_not_ready = acquired(queue, swapchain)?;
     assert!(!presented.contains(&semaphores(&after_not_ready)));
-    let after_reuse = acquired(&mut queue, &mut swapchain)?;
+    let after_reuse = acquired(queue, swapchain)?;
     assert_eq!(presented.first(), Some(&semaphores(&after_reuse)));
     Ok(())
 }
@@ -220,12 +263,13 @@ fn draw_into(queue: &mut DeviceQueue, target: &mut RenderTarget) -> Result<Submi
 #[test]
 fn a_frame_drawn_into_the_render_target_of_a_swapchain_image_is_presented() -> Result<(), TestError>
 {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
-    let mut target = presenting_target(&mut queue, &mut swapchain)?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
+    let mut target = presenting_target(queue, swapchain)?;
     assert!(!target.keeps_its_pixels());
-    let drawn = draw_into(&mut queue, &mut target)?;
+    let drawn = draw_into(queue, &mut target)?;
     let (_shown_or_out_of_date, completion) =
-        swapchain.present(&mut queue, target.into_presentation()?, None)?;
+        swapchain.present(queue, target.into_presentation()?, None)?;
     queue.wait_for_submission(&completion)?;
     let _idle_commands: Commands = queue.wait_for(drawn)?;
     Ok(())
@@ -234,13 +278,14 @@ fn a_frame_drawn_into_the_render_target_of_a_swapchain_image_is_presented() -> R
 #[test]
 fn the_render_target_of_a_swapchain_image_takes_one_frame_and_presents_only_after_it()
 -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
     assert!(matches!(
-        presenting_target(&mut queue, &mut swapchain)?.into_presentation(),
+        presenting_target(queue, swapchain)?.into_presentation(),
         Err(Error::RenderTarget(RenderTargetError::NotDrawn))
     ));
-    let mut target = presenting_target(&mut queue, &mut swapchain)?;
-    let _drawn = draw_into(&mut queue, &mut target)?;
+    let mut target = presenting_target(queue, swapchain)?;
+    let _drawn = draw_into(queue, &mut target)?;
     let mut recording = Commands::new(target.image().device())?.record()?;
     assert!(matches!(
         recording.track_render_target(&target),
@@ -252,15 +297,16 @@ fn the_render_target_of_a_swapchain_image_takes_one_frame_and_presents_only_afte
 #[test]
 fn display_timing_queries_return_empty_and_timed_present_requires_the_extension()
 -> Result<(), TestError> {
-    let (_errors, mut queue, mut swapchain) = headless_swapchain()?;
+    let mut pooled = headless_swapchain()?;
+    let (queue, swapchain) = pooled.queue_and_swapchain();
     assert!(!swapchain.supports_display_timing());
-    assert_eq!(swapchain.refresh_cycle_duration(&mut queue)?, None);
-    assert_eq!(swapchain.take_past_presentation_timings(&mut queue)?, []);
-    let image = acquired(&mut queue, &mut swapchain)?;
-    let drawing = presentable(&image)?.submit_for_presentation(&mut queue, image)?;
+    assert_eq!(swapchain.refresh_cycle_duration(queue)?, None);
+    assert_eq!(swapchain.take_past_presentation_timings(queue)?, []);
+    let image = acquired(queue, swapchain)?;
+    let drawing = presentable(&image)?.submit_for_presentation(queue, image)?;
     assert!(matches!(
         swapchain.present(
-            &mut queue,
+            queue,
             drawing,
             Some(PresentTiming {
                 present_id: 1,

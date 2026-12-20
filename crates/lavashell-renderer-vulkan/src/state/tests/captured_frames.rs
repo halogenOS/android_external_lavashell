@@ -55,6 +55,7 @@ pub(super) fn capturing<C: SurfaceControl, S>(
     let device = state.gpu.device();
     let mut offered = Store::default();
     offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(device)));
+    crate::test_presenting::offer_shared_pipeline_cache(&mut offered);
     let (sender, receiver) = drain_queue();
     state.backend = Box::new(CapturingBackend {
         presenting: select_backend::<PresentingBackend>(registered, &offered)?.value,

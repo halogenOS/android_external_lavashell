@@ -80,16 +80,10 @@ fn a_draw_reading_sixteen_mib_past_the_end_of_a_storage_buffer_completes_and_kee
         "color_at_pushed_index",
     )?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
-    set.write_storage_buffer(
-        3,
-        &color_buffer(
-            &fixture.device.device,
-            &mut fixture.device.queue,
-            &BUFFER_COLORS,
-        )?,
-    )?;
+    let (device_ref, queue) = fixture.device.device_and_queue();
+    set.write_storage_buffer(3, &color_buffer(device_ref, queue, &BUFFER_COLORS)?)?;
     let set = Arc::new(set);
-    let mut recording = Commands::new(&fixture.device)?.record()?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
     recording.record_cleared_render_pass(&fixture.framebuffer, unorm(GREEN), |drawing| {
         drawing.bind_pipeline(&pipeline)?;
@@ -98,7 +92,7 @@ fn a_draw_reading_sixteen_mib_past_the_end_of_a_storage_buffer_completes_and_kee
         drawing.push_constants(ShaderStage::Fragment, &index)?;
         drawing.draw(6, 1, 0)
     })?;
-    let pixels = read_back(&mut fixture.device.queue, recording, &fixture.image)?;
+    let pixels = read_back(queue, recording, &fixture.image)?;
     let below_the_draw = pixels.get(pixels.len() / 2..);
     assert_eq!(below_the_draw, Some(GREEN.repeat(8).as_slice()));
     Ok(())

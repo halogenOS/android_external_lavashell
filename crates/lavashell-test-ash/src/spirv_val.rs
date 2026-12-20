@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std::collections::HashSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpirvValError {
@@ -10,7 +12,19 @@ pub enum SpirvValError {
     Refused { diagnostics: String },
 }
 
+fn validated_modules() -> &'static Mutex<HashSet<Box<[u32]>>> {
+    static VALIDATED: OnceLock<Mutex<HashSet<Box<[u32]>>>> = OnceLock::new();
+    VALIDATED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 pub fn validate_spirv_words(words: &[u32]) -> Result<(), SpirvValError> {
+    if validated_modules()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(words)
+    {
+        return Ok(());
+    }
     let mut validator = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.1", "-"])
         .stdin(Stdio::piped())
@@ -24,6 +38,10 @@ pub fn validate_spirv_words(words: &[u32]) -> Result<(), SpirvValError> {
     }
     let verdict = validator.wait_with_output().map_err(SpirvValError::Run)?;
     if verdict.status.success() {
+        validated_modules()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend([Box::from(words)]);
         Ok(())
     } else {
         Err(SpirvValError::Refused {

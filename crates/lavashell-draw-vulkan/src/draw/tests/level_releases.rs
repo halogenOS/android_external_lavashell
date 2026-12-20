@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::VulkanDrawBackend;
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, new_draw_backend, open_test_device,
+};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, DrawError, ExecutionPlan, FramePlanner, FrameSession, ImageBrush, ImageHandle,
-    ImageSampling, ImageSource, PixelExtent, PixelRect, ProgramLayer, WorkingImage, WorkingPixel,
+    ImageSampling, ImageSource, PixelExtent, PixelRect, WorkingImage, WorkingPixel,
 };
-use lavashell_vulkan::{DeviceQueue, PipelineCache, RenderTarget};
+use lavashell_vulkan::{DeviceQueue, RenderTarget};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -75,26 +77,22 @@ fn draw_on_every_slot(
 #[test]
 fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surface_draws_no_more()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let extent = vk::Extent2D {
         width: SIDE,
         height: SIDE,
     };
-    let mut target =
-        create_render_target(&device, &mut queue, extent)?.with_image_count(IN_FLIGHT_DEPTH);
+    let mut target = create_render_target(device, queue, extent)?.with_image_count(IN_FLIGHT_DEPTH);
     let (held, uploaded) = (gradient_image(64, 48)?, gradient_image(64, 48)?);
     let warm = mipmapped_pair([&held, &held])?;
     let generating = mipmapped_pair([&held, &uploaded])?;
-    draw_on_every_slot(&mut backend, &mut queue, &mut target, &warm)?;
+    draw_on_every_slot(&mut backend, queue, &mut target, &warm)?;
     queue.wait_until_idle()?;
-    draw_on_every_slot(&mut backend, &mut queue, &mut target, &warm)?;
+    draw_on_every_slot(&mut backend, queue, &mut target, &warm)?;
     queue.wait_until_idle()?;
-    let _generating_frame = backend.execute_plan(&mut target.on(&mut queue), &generating)?;
+    let _generating_frame = backend.execute_plan(&mut target.on(queue), &generating)?;
     let while_generating = device.memory_in_use().allocations;
     queue.wait_until_idle()?;
     let once_released = device.memory_in_use().allocations;
@@ -102,7 +100,7 @@ fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surfa
         while_generating > once_released,
         "{while_generating} {once_released}"
     );
-    draw_on_every_slot(&mut backend, &mut queue, &mut target, &generating)?;
+    draw_on_every_slot(&mut backend, queue, &mut target, &generating)?;
     queue.wait_until_idle()?;
     assert_eq!(device.memory_in_use().allocations, once_released);
     Ok(())

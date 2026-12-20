@@ -89,6 +89,10 @@ fn start_exported_renderer(
         HeadlessPresentation::without_surfaces(),
         Arc::new(store),
     );
+    let mut cache_writers = lavashell_platform::CacheOutlets::default();
+    if let Some(outlet) = crate::test_presenting::shared_pipeline_cache_outlet() {
+        cache_writers.set(lavashell_platform::CacheEntry::PipelineCache, outlet);
+    }
     let setup = RendererSetup {
         fonts: create_unregistered_fonts(SystemFonts::default()),
         text: TextConfiguration::QUARTER_PIXEL,
@@ -96,7 +100,7 @@ fn start_exported_renderer(
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
-        cache_writers: lavashell_platform::CacheOutlets::default(),
+        cache_writers,
         exported_surfaces: Some(queue),
         gpu_progress: None,
     };

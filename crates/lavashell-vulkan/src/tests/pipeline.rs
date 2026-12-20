@@ -449,7 +449,7 @@ fn a_worker_pipeline_cache_merges_into_the_owned_cache() -> Result<(), TestError
     let restored = PipelineCache::new(&fixture.device, Some(&merged_bytes))?;
     let rebuilt = fixture.masked_into(restored.cache_ref())?;
     assert!(Arc::ptr_eq(rebuilt.render_pass(), &fixture.pass));
-    let other_device = device()?;
+    let other_device = isolated_device()?;
     let other_cache = PipelineCache::new(&other_device, None)?;
     let foreign_worker = other_cache.worker_copy()?;
     assert!(matches!(
@@ -554,12 +554,12 @@ fn pipeline_cache_bytes_of_another_device_or_cut_short_do_not_count_as_written_f
 #[test]
 fn an_offered_cache_keeps_its_initial_bytes_for_each_device_opened_from_it() -> Result<(), TestError>
 {
-    let lost = device()?;
+    let lost = isolated_device()?;
     let initial = PipelineCache::new(&lost, None)?.bytes()?;
     let mut offered = OfferedPipelineCache::default();
     offered.offer(initial.clone());
     assert_eq!(offered.initial(), Some(initial.as_slice()));
-    let replacement = device()?;
+    let replacement = isolated_device()?;
     let restored = PipelineCache::new(&replacement, offered.initial())?;
     assert!(Arc::ptr_eq(restored.device(), &replacement));
     let properties = replacement.physical_device().properties();

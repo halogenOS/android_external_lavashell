@@ -2,16 +2,16 @@
 use crate::frame_path::frame_pipelines;
 use crate::pipelines::{PipelineKey, TargetFormat};
 use crate::steps::Step;
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
-use crate::{BackendStores, VulkanDrawBackend};
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, new_draw_backend, open_test_device,
+};
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, CanvasBackend, CornerRadii, FramePlanner, FrameSession, Group,
-    Paint, PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RoundedRect, UnitInterval,
-    WorkingColor, WorkingTargetId,
+    Paint, PixelExtent, PixelRect, PositiveScalar, RoundedRect, UnitInterval, WorkingColor,
+    WorkingTargetId,
 };
 use lavashell_test_draw_gpu::steps::{backdrop, blended, composite, copy_of, fades};
-use lavashell_vulkan::PipelineCache;
 use std::collections::BTreeSet;
 
 mod frame_packing;
@@ -24,15 +24,12 @@ const SIDE: u32 = 64;
 #[test]
 fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope_drew_on()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = VulkanDrawBackend::with_stores(
-        PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-        BackendStores::default(),
-    )?;
+    let mut pooled = open_test_device()?;
+    let mut backend = new_draw_backend(&mut pooled)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut target = create_render_target(
-        &device,
-        &mut queue,
+        device,
+        queue,
         vk::Extent2D {
             width: SIDE,
             height: SIDE,
@@ -62,7 +59,7 @@ fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope
         });
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let _completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
+    let _completed = backend.execute_plan(&mut target.on(queue), &plan)?;
 
     let steps = &backend.resources.frame.steps;
     let (backdrop_at, group_target, fades) = (steps.iter().enumerate())

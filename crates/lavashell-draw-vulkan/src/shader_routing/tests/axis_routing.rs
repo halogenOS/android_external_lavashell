@@ -2,23 +2,24 @@
 use super::{SIDE, gradient, read_working, readable_working_target, rounded, solid};
 use crate::VulkanDrawBackend;
 use crate::pipelines::Pipelines;
-use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
+use crate::test_device::{DeviceTestFailure, open_test_device};
 use lavashell_draw::{
     Clip, ClipShape, ClipSide, FillRule, FramePlanner, FrameSession, PathCommand, PathContour,
     PathData, PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RetainedLeaf, RoundedRect,
     RoundedShadow, ShadowInterior, VectorPoint, WorkingColor,
 };
 use lavashell_draw_shaders::Partition;
+use lavashell_test_vulkan::record_pipeline_cache_bytes;
 use lavashell_test_vulkan_readback::Reader;
-use lavashell_vulkan::PipelineCache;
 use std::sync::Arc;
 
 #[test]
 fn outside_drop_shadow_and_exact_containment_match_under_full_and_specialized_partitions()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut pooled = open_test_device()?;
+    let cache = pooled.seed_pipeline_cache()?;
     let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));
@@ -70,16 +71,19 @@ fn outside_drop_shadow_and_exact_containment_match_under_full_and_specialized_pa
         });
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
+    let mut reader = Reader::new(device)?;
+    let mut target = readable_working_target(device, queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         backend.route_by(Arc::new(Partition::specialized()));
-        let specialized = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
+        let specialized = read_working(&mut backend, queue, &mut reader, &mut target, &plan)?;
         assert_eq!(specialized, full);
         Ok(())
     });
+    if let Ok(bytes) = backend.pipelines().cache_bytes() {
+        record_pipeline_cache_bytes(bytes);
+    }
     backend.retire_surface(target.key());
     checked
 }

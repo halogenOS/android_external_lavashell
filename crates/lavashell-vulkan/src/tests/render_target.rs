@@ -37,21 +37,21 @@ fn a_render_target_carries_its_pixels_from_one_submission_into_the_next() -> Res
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
     let (_created, mut target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
     )?;
     assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
+        read_back_target(device.queue(), &mut target)?,
         RED.repeat(16)
     );
     let mut recording = Commands::new(&device)?.record()?;
     recording.track_render_target(&target)?;
     recording.clear(target.image(), clear_value(GREEN))?;
-    let _drawn = (recording.finish()?).submit_with_render_target(&mut device.queue, &mut target)?;
+    let _drawn = (recording.finish()?).submit_with_render_target(device.queue(), &mut target)?;
     assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
+        read_back_target(device.queue(), &mut target)?,
         GREEN.repeat(16)
     );
     Ok(())
@@ -65,7 +65,7 @@ fn a_render_target_is_not_made_from_a_recording_that_leaves_its_image_elsewhere(
     let copied_from = ImageState::new(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, QueueFamily::Device);
     recording.transition(&image, copied_from)?;
     let made = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
@@ -82,7 +82,7 @@ fn a_recording_that_tracked_a_render_target_runs_only_with_that_target() -> Resu
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
     let (_created, target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
@@ -90,12 +90,12 @@ fn a_recording_that_tracked_a_render_target_runs_only_with_that_target() -> Resu
     let mut recording = Commands::new(&device)?.record()?;
     recording.track_render_target(&target)?;
     assert!(matches!(
-        recording.finish()?.submit(&mut device.queue),
+        recording.finish()?.submit(device.queue()),
         Err(Error::RenderTarget(RenderTargetError::NotSubmitted))
     ));
     let (recording, image) = cleared(&device, GREEN)?;
     let (_created, mut other) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
@@ -105,7 +105,7 @@ fn a_recording_that_tracked_a_render_target_runs_only_with_that_target() -> Resu
     assert!(matches!(
         recording
             .finish()?
-            .submit_with_render_target(&mut device.queue, &mut other),
+            .submit_with_render_target(device.queue(), &mut other),
         Err(Error::RenderTarget(RenderTargetError::NotTracked))
     ));
     Ok(())
@@ -116,7 +116,7 @@ fn a_recording_tracks_a_render_target_once() -> Result<(), TestError> {
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
     let (_created, target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
@@ -133,8 +133,8 @@ fn a_recording_tracks_a_render_target_once() -> Result<(), TestError> {
 #[test]
 fn a_held_image_becomes_a_render_target_that_keeps_what_was_drawn_into_it() -> Result<(), TestError>
 {
-    let mut producer = device()?;
-    let mut consumer = device()?;
+    let mut producer = isolated_device()?;
+    let mut consumer = isolated_device()?;
     let description = ImageDescription {
         format: vk::Format::R8G8B8A8_UNORM,
         extent: vk::Extent2D {
@@ -187,34 +187,32 @@ fn hosted(
 fn a_hosted_render_target_leaves_what_was_drawn_into_it_in_its_exit_state() -> Result<(), TestError>
 {
     let mut device = device()?;
-    let (image, mut target) = hosted(&device.device, &mut device.queue)?;
-    let mut recording = Commands::new(&device)?.record()?;
+    let (device_ref, queue) = device.device_and_queue();
+    let (image, mut target) = hosted(device_ref, queue)?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     recording.track_render_target(&target)?;
     recording.clear(target.image(), clear_value(GREEN))?;
     let recorded = recording.finish()?;
     assert_eq!(recorded.final_state(&image), Some(TRANSFER_SOURCE));
-    let submitted = recorded.submit_with_render_target(&mut device.queue, &mut target)?;
-    let _drawn: Commands = device.queue.wait_for(submitted)?;
-    let mut recording = Commands::new(&device)?.record()?;
+    let submitted = recorded.submit_with_render_target(queue, &mut target)?;
+    let _drawn: Commands = queue.wait_for(submitted)?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     // SAFETY: The submission of the hosted target above completed and left the image in its exit state.
     unsafe { recording.assume(&image, TRANSFER_SOURCE) }?;
-    assert_eq!(
-        read_back(&mut device.queue, recording, &image)?,
-        GREEN.repeat(16)
-    );
+    assert_eq!(read_back(queue, recording, &image)?, GREEN.repeat(16));
     Ok(())
 }
 
 #[test]
 fn a_hosted_render_target_takes_one_frame() -> Result<(), TestError> {
     let mut device = device()?;
-    let (_image, mut target) = hosted(&device.device, &mut device.queue)?;
-    let mut recording = Commands::new(&device)?.record()?;
+    let (device_ref, queue) = device.device_and_queue();
+    let (_image, mut target) = hosted(device_ref, queue)?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     recording.track_render_target(&target)?;
-    let submitted =
-        (recording.finish()?).submit_with_render_target(&mut device.queue, &mut target)?;
-    let _drawn: Commands = device.queue.wait_for(submitted)?;
-    let mut recording = Commands::new(&device)?.record()?;
+    let submitted = (recording.finish()?).submit_with_render_target(queue, &mut target)?;
+    let _drawn: Commands = queue.wait_for(submitted)?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     assert!(matches!(
         recording.track_render_target(&target),
         Err(Error::RenderTarget(RenderTargetError::Drawn))
@@ -224,7 +222,7 @@ fn a_hosted_render_target_takes_one_frame() -> Result<(), TestError> {
 
 #[test]
 fn a_hosted_render_target_refuses_a_ready_semaphore_of_another_device() -> Result<(), TestError> {
-    let (device, mut other) = (device()?, device()?);
+    let (device, mut other) = (isolated_device()?, isolated_device()?);
     let image = image(&device, vk::Format::R8G8B8A8_UNORM, TRANSFER)?;
     let host = HostImage::discarding(&image, TRANSFER_SOURCE, other.queue.signal_semaphore()?);
     assert!(matches!(
@@ -240,11 +238,11 @@ fn a_host_image_from_a_recording_enters_its_render_target_with_the_pixels_the_re
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
     let (_cleared, host) =
-        (recording.finish()?).submit_as_host_image(&mut device.queue, &image, TRANSFER_SOURCE)?;
+        (recording.finish()?).submit_as_host_image(device.queue(), &image, TRANSFER_SOURCE)?;
     let mut target = RenderTarget::hosted(SurfaceKey::unique(), host, SRGB)?;
     assert!(target.starts_from_its_pixels());
     assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
+        read_back_target(device.queue(), &mut target)?,
         RED.repeat(16)
     );
     Ok(())
@@ -253,7 +251,8 @@ fn a_host_image_from_a_recording_enters_its_render_target_with_the_pixels_the_re
 #[test]
 fn a_discarded_host_image_does_not_start_from_its_pixels() -> Result<(), TestError> {
     let mut device = device()?;
-    let (_image, target) = hosted(&device.device, &mut device.queue)?;
+    let (device_ref, queue) = device.device_and_queue();
+    let (_image, target) = hosted(device_ref, queue)?;
     assert!(!target.starts_from_its_pixels());
     Ok(())
 }
@@ -281,21 +280,17 @@ fn a_recording_that_discards_the_image_of_a_kept_render_target_refuses_to_submit
 -> Result<(), TestError> {
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
+    let (device_ref, queue) = device.device_and_queue();
     let (_created, mut target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        queue,
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
     )?;
     assert!(refused_as_render_target_discard(&submit_discard(
-        &device.device,
-        &mut device.queue,
-        &image
+        device_ref, queue, &image
     )));
-    assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
-        RED.repeat(16)
-    );
+    assert_eq!(read_back_target(queue, &mut target)?, RED.repeat(16));
     Ok(())
 }
 
@@ -308,17 +303,17 @@ fn a_recording_that_discarded_an_image_before_it_became_a_render_target_refuses_
     early.discard(&image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
     let early = early.finish()?;
     let (_created, mut target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        device.queue(),
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
     )?;
     let early_result = early
-        .submit(&mut device.queue)
-        .and_then(|submitted| device.queue.wait_for(submitted));
+        .submit(device.queue())
+        .and_then(|submitted| device.queue().wait_for(submitted));
     assert!(refused_as_render_target_discard(&early_result));
     assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
+        read_back_target(device.queue(), &mut target)?,
         RED.repeat(16)
     );
     Ok(())
@@ -329,23 +324,17 @@ fn a_recording_that_discards_the_image_of_a_host_image_refuses_to_submit() -> Re
 {
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
+    let (device_ref, queue) = device.device_and_queue();
     let (_cleared, host) =
-        (recording.finish()?).submit_as_host_image(&mut device.queue, &image, TRANSFER_SOURCE)?;
+        (recording.finish()?).submit_as_host_image(queue, &image, TRANSFER_SOURCE)?;
     assert!(refused_as_render_target_discard(&submit_discard(
-        &device.device,
-        &mut device.queue,
-        &image
+        device_ref, queue, &image
     )));
     let mut target = RenderTarget::hosted(SurfaceKey::unique(), host, SRGB)?;
     assert!(refused_as_render_target_discard(&submit_discard(
-        &device.device,
-        &mut device.queue,
-        &image
+        device_ref, queue, &image
     )));
-    assert_eq!(
-        read_back_target(&mut device.queue, &mut target)?,
-        RED.repeat(16)
-    );
+    assert_eq!(read_back_target(queue, &mut target)?, RED.repeat(16));
     Ok(())
 }
 
@@ -353,15 +342,16 @@ fn a_recording_that_discards_the_image_of_a_host_image_refuses_to_submit() -> Re
 fn an_image_is_discarded_again_once_its_render_target_is_gone() -> Result<(), TestError> {
     let mut device = device()?;
     let (recording, image) = cleared(&device, RED)?;
+    let (device_ref, queue) = device.device_and_queue();
     let (created, target) = (recording.finish()?).submit_as_render_target(
-        &mut device.queue,
+        queue,
         &image,
         vk::ImageLayout::GENERAL,
         SRGB,
     )?;
-    let _idle_commands: Commands = device.queue.wait_for(created)?;
+    let _idle_commands: Commands = queue.wait_for(created)?;
     drop(target);
-    let _discarded_commands: Commands = submit_discard(&device.device, &mut device.queue, &image)?;
+    let _discarded_commands: Commands = submit_discard(device_ref, queue, &image)?;
     Ok(())
 }
 

@@ -5,8 +5,9 @@ use std::num::NonZeroU32;
 
 const YCBCR: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
-fn converting_device() -> Result<ValidatedDevice, TestError> {
-    validated_device(|physical, queue_family| {
+fn converting_device() -> Result<PooledDevice, TestError> {
+    static CONVERTING_POOL: SlotPool<PooledDeviceSlot> = SlotPool::new(POOL_CAPACITY);
+    pooled_device(&CONVERTING_POOL, |physical, queue_family| {
         let offered = physical.features();
         let mut requests = DeviceFeatureRequests::default();
         requests.request(RequestableFeature::SamplerYcbcrConversion);

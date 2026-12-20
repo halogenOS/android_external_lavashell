@@ -9,7 +9,7 @@ use lavashell_draw::{BlendMode, Program, ProgramId, ProgramLayer, ReadsCoverage}
 use lavashell_draw_shaders::{
     BlendRoute, BlurStep, Brushing, MenuGroup, ProgramBrushing, ShaderGroup,
 };
-use lavashell_vulkan::PipelineCache;
+use lavashell_test_vulkan::record_pipeline_cache_bytes;
 
 struct UnregisteredTestProgram;
 
@@ -122,8 +122,8 @@ fn controlled_compiler(worker_cache: Arc<WorkerPipelineCache>) -> ControlledComp
 #[test]
 fn compiler_builds_each_key_and_sends_incremental_replies_without_merging_on_worker_thread()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -152,8 +152,8 @@ fn compiler_builds_each_key_and_sends_incremental_replies_without_merging_on_wor
 
 #[test]
 fn live_frame_requests_preempt_queued_startup_prebuild_keys() -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -186,8 +186,8 @@ fn live_frame_requests_preempt_queued_startup_prebuild_keys() -> Result<(), Comp
 #[test]
 fn already_built_notice_skips_queued_prebuild_keys_without_compiling()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -213,8 +213,8 @@ fn already_built_notice_skips_queued_prebuild_keys_without_compiling()
 #[test]
 fn a_stopped_compiler_sends_stopped_reply_whose_built_pipelines_merge_on_adoption()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -259,8 +259,8 @@ fn a_stopped_compiler_sends_stopped_reply_whose_built_pipelines_merge_on_adoptio
 #[test]
 fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let renderer_cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let renderer_cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(renderer_cache, &ProgramLayer::default())?;
     let worker_cache = pipelines.worker_cache()?;
     let ControlledCompiler {
@@ -327,8 +327,8 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
 #[test]
 fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_pipelines()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = pipelines.worker_cache()?;
     let worker_pipelines = pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -363,7 +363,7 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
     pipelines.merge_worker_cache(&worker_cache, 1)?;
     assert_eq!(pipelines.pipelines_built(), 1);
 
-    let drop_cache = PipelineCache::new(&device, None)?;
+    let drop_cache = device.seed_pipeline_cache()?;
     let mut drop_pipelines = Pipelines::new(drop_cache, &ProgramLayer::default())?;
     let mut compiler = AsyncCompiler::new()
         .request(&mut drop_pipelines, vec![rects, curves])
@@ -397,7 +397,7 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
     assert!(drop_pipelines.pipelines_built() >= 1);
     assert!(drop_pipelines.is_built(rects));
 
-    let stop_merge_cache = PipelineCache::new(&device, None)?;
+    let stop_merge_cache = device.seed_pipeline_cache()?;
     let mut stop_merge_pipelines = Pipelines::new(stop_merge_cache, &ProgramLayer::default())?;
     let mut stop_merge_compiler = AsyncCompiler::new()
         .request(&mut stop_merge_pipelines, vec![rects])
@@ -424,8 +424,8 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
 #[test]
 fn worker_prebuilds_every_persistable_pipeline_kind_and_merges_on_adoption()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let renderer_cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let renderer_cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(renderer_cache, &ProgramLayer::default())?;
     let keys = vec![
         shape_key(MenuGroup::Rects.group()),
@@ -444,18 +444,18 @@ fn worker_prebuilds_every_persistable_pipeline_kind_and_merges_on_adoption()
     for key in keys {
         assert!(pipelines.is_built(key));
     }
+    record_pipeline_cache_bytes(pipelines.cache_bytes()?);
     drop(compiler);
     Ok(())
 }
 
 #[test]
 fn delivery_failure_drains_and_merges_already_arrived_replies() -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
+    let mut device = open_test_device()?;
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
 
-    let mut pipelines =
-        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(device.seed_pipeline_cache()?, &ProgramLayer::default())?;
     let worker_cache = pipelines.worker_cache()?;
     let mut worker_pipelines = pipelines.sharing_shapes(Arc::clone(&worker_cache));
     let mut modules = crate::FastHashMap::default();
@@ -477,7 +477,7 @@ fn delivery_failure_drains_and_merges_already_arrived_replies() -> Result<(), Co
     assert!(!wakes_rx.take_arrived()?.is_empty());
 
     let mut request_pipelines =
-        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+        Pipelines::new(device.seed_pipeline_cache()?, &ProgramLayer::default())?;
     let ControlledCompiler {
         compiler: request_compiler,
         commands_rx: request_commands_rx,
@@ -500,8 +500,8 @@ fn delivery_failure_drains_and_merges_already_arrived_replies() -> Result<(), Co
 #[test]
 fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));
@@ -569,8 +569,8 @@ fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
 #[test]
 fn compiler_reuses_program_modules_across_burst_and_clears_them_when_idle_or_stopped()
 -> Result<(), CompileTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let main_pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let worker_cache = main_pipelines.worker_cache()?;
     let worker_pipelines = main_pipelines.sharing_shapes(Arc::clone(&worker_cache));

@@ -61,7 +61,7 @@ fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_
     let uses = BufferUses::new([BufferUse::Storage]);
     let size = u64::try_from(colors.len()).map_err(TestError::ContentsLength)?;
     let stored = host_buffer(&fixture.device, size, uses, BufferMemoryKind::HostUpload)?;
-    stored.write(&mut fixture.device.queue, 0, &colors)?;
+    stored.write(fixture.device.queue(), 0, &colors)?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
     set.write_storage_buffer(3, &stored)?;
     let set = Arc::new(set);
@@ -74,7 +74,7 @@ fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_
     })?;
     let expected = [BLUE.repeat(8), GREEN.repeat(8)].concat();
     assert_eq!(
-        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
+        read_back(fixture.device.queue(), recording, &fixture.image)?,
         expected
     );
     Ok(())
@@ -113,13 +113,11 @@ fn a_set_layout_declared_out_of_binding_order_samples_the_image_written_to_its_b
     let picture = image(&fixture.device, vk::Format::R8G8B8A8_UNORM, usage)?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
     set.write_sampler(2, &Sampler::linear_clamp(&fixture.device)?)?;
-    set.write_storage_buffer(
-        0,
-        &color_buffer(&fixture.device.device, &mut fixture.device.queue, &[RED])?,
-    )?;
+    let (device_ref, queue) = fixture.device.device_and_queue();
+    set.write_storage_buffer(0, &color_buffer(device_ref, queue, &[RED])?)?;
     set.write_sampled_image(1, &ImageView::new(&picture)?, SampledLayout::ShaderReadOnly)?;
     let set = Arc::new(set);
-    let mut recording = Commands::new(&fixture.device)?.record()?;
+    let mut recording = Commands::new(device_ref)?.record()?;
     recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
     recording.discard(&picture, vk::ImageLayout::GENERAL)?;
     recording.clear(&picture, clear_value(BLUE))?;
@@ -134,10 +132,7 @@ fn a_set_layout_declared_out_of_binding_order_samples_the_image_written_to_its_b
         drawing.draw(6, 1, 0)
     })?;
     let expected = [BLUE.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(
-        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
-        expected
-    );
+    assert_eq!(read_back(queue, recording, &fixture.image)?, expected);
     Ok(())
 }
 
@@ -160,18 +155,9 @@ fn a_pool_allocates_every_set_it_holds_when_several_bindings_share_a_descriptor_
     let sets = (columns.iter())
         .map(|&color| {
             let mut set = pool.allocate()?;
-            set.write_storage_buffer(
-                0,
-                &color_buffer(&fixture.device.device, &mut fixture.device.queue, &[GREEN])?,
-            )?;
-            set.write_storage_buffer(
-                3,
-                &color_buffer(
-                    &fixture.device.device,
-                    &mut fixture.device.queue,
-                    &[GREEN, color],
-                )?,
-            )?;
+            let (device_ref, queue) = fixture.device.device_and_queue();
+            set.write_storage_buffer(0, &color_buffer(device_ref, queue, &[GREEN])?)?;
+            set.write_storage_buffer(3, &color_buffer(device_ref, queue, &[GREEN, color])?)?;
             Ok(Arc::new(set))
         })
         .collect::<Result<Vec<_>, TestError>>()?;
@@ -188,7 +174,7 @@ fn a_pool_allocates_every_set_it_holds_when_several_bindings_share_a_descriptor_
     })?;
     let expected = [columns.concat().repeat(2), GREEN.repeat(8)].concat();
     assert_eq!(
-        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
+        read_back(fixture.device.queue(), recording, &fixture.image)?,
         expected
     );
     Ok(())

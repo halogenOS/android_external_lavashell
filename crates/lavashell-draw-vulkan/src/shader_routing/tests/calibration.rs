@@ -4,23 +4,27 @@ use super::*;
 #[test]
 fn every_menu_partition_draws_the_working_pixels_the_full_group_draws()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut pooled = open_test_device()?;
+    let cache = pooled.seed_pipeline_cache()?;
     let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
+    let (device, queue) = pooled.device_and_queue();
     let plan = every_class_scene()?;
-    let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
+    let mut reader = Reader::new(device)?;
+    let mut target = readable_working_target(device, queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         let smallest_serving = |_menu, _needs| Some(0);
         for members in MenuGroups::partitions() {
             backend.route_by(Arc::new(Partition::of(members, smallest_serving)));
-            let drawn = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
+            let drawn = read_working(&mut backend, queue, &mut reader, &mut target, &plan)?;
             assert!(drawn == full, "{members:?}");
         }
         Ok(())
     });
+    if let Ok(bytes) = backend.pipelines().cache_bytes() {
+        lavashell_test_vulkan::record_pipeline_cache_bytes(bytes);
+    }
     backend.retire_surface(target.key());
     checked
 }
@@ -28,9 +32,10 @@ fn every_menu_partition_draws_the_working_pixels_the_full_group_draws()
 #[test]
 fn axis_rrect_band_and_cutout_draw_identical_working_pixels_under_full_and_specialized_partitions()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut pooled = open_test_device()?;
+    let cache = pooled.seed_pipeline_cache()?;
     let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
+    let (device, queue) = pooled.device_and_queue();
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));
@@ -66,16 +71,19 @@ fn axis_rrect_band_and_cutout_draw_identical_working_pixels_under_full_and_speci
         });
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
+    let mut reader = Reader::new(device)?;
+    let mut target = readable_working_target(device, queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         backend.route_by(Arc::new(Partition::specialized()));
-        let specialized = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
+        let specialized = read_working(&mut backend, queue, &mut reader, &mut target, &plan)?;
         assert_eq!(specialized, full);
         Ok(())
     });
+    if let Ok(bytes) = backend.pipelines().cache_bytes() {
+        lavashell_test_vulkan::record_pipeline_cache_bytes(bytes);
+    }
     backend.retire_surface(target.key());
     checked
 }
@@ -97,7 +105,7 @@ fn a_stored_calibration_routes_the_first_frame_by_its_partition_without_probing(
     );
     let _drawn_pixels_are_not_the_subject = working(
         &mut stored.backend,
-        &mut stored.queue,
+        stored.device.queue(),
         &every_class_scene()?,
     )?;
     assert!(matches!(
@@ -135,7 +143,7 @@ fn a_calibration_stored_by_another_driver_is_measured_again_from_the_specialized
     ));
     let _drawn_pixels_are_not_the_subject = working(
         &mut stored.backend,
-        &mut stored.queue,
+        stored.device.queue(),
         &every_class_scene()?,
     )?;
     assert!(matches!(
@@ -160,9 +168,9 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
         )?)
     })?;
     let plan = every_class_scene()?;
-    let full = working(&mut stored.backend, &mut stored.queue, &plan)?;
+    let full = working(&mut stored.backend, stored.device.queue(), &plan)?;
     for _ in 1..FRAMES_BETWEEN_EVALUATIONS {
-        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
+        drawn(&mut stored.backend, stored.device.queue(), &plan)?;
     }
     let built_by_the_renderer = stored.backend.resources.pipelines.pipelines_built();
     let Some(CalibrationState::Calibrated {
@@ -182,10 +190,10 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
         .iter()
         .any(|&key| !stored.backend.resources.pipelines.is_built(key))
     {
-        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
+        drawn(&mut stored.backend, stored.device.queue(), &plan)?;
     }
     assert_eq!(
-        working(&mut stored.backend, &mut stored.queue, &plan)?,
+        working(&mut stored.backend, stored.device.queue(), &plan)?,
         full
     );
     assert!(
@@ -210,8 +218,8 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
 #[test]
 fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_specialized_partition_and_then_probes()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = without_a_stored_calibration(&mut pooled, ShaderProbes::Allowed)?;
     assert_eq!(
         *backend.resources.routing.partition,
         Partition::specialized()
@@ -221,7 +229,7 @@ fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_special
         Some(CalibrationState::BeforeAFinishedFrame)
     ));
     let _drawn_pixels_are_not_the_subject =
-        working(&mut backend, &mut queue, &every_class_scene()?)?;
+        working(&mut backend, pooled.queue(), &every_class_scene()?)?;
     assert!(matches!(
         calibration_of(&mut backend),
         Some(CalibrationState::Probing(ProbeLink {
@@ -235,8 +243,8 @@ fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_special
 #[test]
 fn a_backend_without_a_stored_calibration_starts_probing_only_once_one_of_its_frames_finished()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let (device, mut queue) = crate::test_device::open_isolated_test_device_and_queue()?;
+    let mut backend = without_a_stored_calibration_on(&device, ShaderProbes::Allowed)?;
     let plan = every_class_scene()?;
     let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
     submitted(&mut backend, &mut queue, &mut target, &plan)?;
@@ -260,10 +268,10 @@ fn a_backend_without_a_stored_calibration_starts_probing_only_once_one_of_its_fr
 #[test]
 fn a_backend_forbidden_to_probe_without_a_stored_calibration_keeps_the_specialized_partition_and_never_probes()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Forbidden)?;
-    drawn(&mut backend, &mut queue, &every_class_scene()?)?;
-    drawn(&mut backend, &mut queue, &every_class_scene()?)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = without_a_stored_calibration(&mut pooled, ShaderProbes::Forbidden)?;
+    drawn(&mut backend, pooled.queue(), &every_class_scene()?)?;
+    drawn(&mut backend, pooled.queue(), &every_class_scene()?)?;
     assert_eq!(
         *backend.resources.routing.partition,
         Partition::specialized()
@@ -285,7 +293,7 @@ fn a_backend_forbidden_to_probe_routes_by_its_stored_calibration_and_never_probe
     })?;
     let plan = every_class_scene()?;
     for _ in 0..=FRAMES_BETWEEN_EVALUATIONS {
-        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
+        drawn(&mut stored.backend, stored.device.queue(), &plan)?;
     }
     assert_eq!(
         stored.backend.resources.routing.partition.members(),
@@ -299,13 +307,14 @@ fn a_backend_forbidden_to_probe_routes_by_its_stored_calibration_and_never_probe
 #[test]
 fn shader_routing_begin_shutdown_and_poll_shutdown_reap_probe_link_cleanly()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue) = open_test_device_and_queue()?;
-    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let mut pooled = open_test_device()?;
+    let mut backend = without_a_stored_calibration(&mut pooled, ShaderProbes::Allowed)?;
+    let (device, queue) = pooled.device_and_queue();
     let plan = every_class_scene()?;
-    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
-    submitted(&mut backend, &mut queue, &mut target, &plan)?;
+    let mut target = create_render_target(device, queue, SIDE_EXTENT)?;
+    submitted(&mut backend, queue, &mut target, &plan)?;
     queue.wait_until_idle()?;
-    submitted(&mut backend, &mut queue, &mut target, &plan)?;
+    submitted(&mut backend, queue, &mut target, &plan)?;
     backend.retire_surface(target.key());
     assert!(matches!(
         calibration_of(&mut backend),
@@ -347,13 +356,15 @@ fn calibrated_costs_arriving_while_draining_are_published_and_reaped()
     use crate::shader_routing::probe_link::ProbeRun;
     use lavashell_actor::{mailbox, spawn_background};
 
-    let (device, queue) = open_test_device_and_queue()?;
+    let (device, queue) = crate::test_device::open_isolated_test_device_and_queue()?;
     let properties = device.physical_device().properties();
     let key = CalibrationKey::of(&properties);
     let measured = MeasuredShaderCalibration::default();
     let store = CalibrationStore::new(key, measured.clone());
-    let mut pipelines =
-        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(
+        lavashell_vulkan::PipelineCache::new(&device, None)?,
+        &ProgramLayer::default(),
+    )?;
     let cache_bytes = pipelines.cache_bytes()?;
     let (requests_tx, requests_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawError;
 use crate::output_encode::surface_encoding;
-use crate::pipelines::WORKING_FORMAT;
+use crate::pipelines::{Pipelines, WORKING_FORMAT};
+use crate::{BackendStores, VulkanDrawBackend, VulkanDrawError};
 use ash::vk;
-use lavashell_draw::{DrawError, ProgramRegisteredTwice, ScalarError};
+use lavashell_draw::{DrawError, ProgramLayer, ProgramRegisteredTwice, ScalarError};
 use lavashell_enum_values::FlagSet;
 use lavashell_ids::SurfaceKey;
 use lavashell_test_vulkan::{
-    DebugMessenger, HeadlessWindow, TestDeviceError, open_test_device as open_validated_device,
-    sole_graphics_device,
+    DebugMessenger, HeadlessWindow, PooledTestDevice, TestDeviceError,
+    checkout_test_device as checkout_validated_device, open_test_device as open_validated_device,
+    pipeline_cache_outlet, record_pipeline_cache_bytes, sole_graphics_device,
 };
 use lavashell_vulkan::{
     Acquisition, ColorFormat, Commands, Device, DeviceFeature, DeviceQueue, DeviceRequest,
     Features, Image, ImageDescription, ImageState, Instance, InstanceRequest, QueueFamily,
     RenderTarget, Surface, Swapchain, SwapchainRequest,
 };
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -55,23 +57,88 @@ pub(crate) enum DeviceTestFailure {
     ChannelClosed(#[from] lavashell_actor::Closed),
 }
 
-pub(crate) fn open_test_device() -> Result<Arc<Device>, DeviceTestFailure> {
+pub(crate) fn open_test_device() -> Result<PooledTestDevice, DeviceTestFailure> {
     open_test_device_with(Features::new([DeviceFeature::RobustBufferAccess]))
 }
 
-pub(crate) fn open_test_device_with(features: Features) -> Result<Arc<Device>, DeviceTestFailure> {
-    let (device, queue, messenger) = open_validated_device(features)?;
-    queue.retire_device();
-    assert_eq!(messenger.errors(), Vec::<String>::new());
-    Ok(device)
+pub(crate) fn open_test_device_with(
+    features: Features,
+) -> Result<PooledTestDevice, DeviceTestFailure> {
+    Ok(checkout_validated_device(features)?)
 }
 
-pub(crate) fn open_test_device_and_queue() -> Result<(Arc<Device>, DeviceQueue), DeviceTestFailure>
-{
+pub(crate) fn open_isolated_test_device_and_queue()
+-> Result<(Arc<Device>, DeviceQueue), DeviceTestFailure> {
     let (device, queue, messenger) =
         open_validated_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
     assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok((device, queue))
+}
+
+pub(crate) fn new_draw_backend(
+    device: &mut PooledTestDevice,
+) -> Result<VulkanDrawBackend, DeviceTestFailure> {
+    Ok(VulkanDrawBackend::with_stores(
+        device.seed_pipeline_cache()?,
+        &ProgramLayer::default(),
+        BackendStores {
+            pipeline_cache: Some(pipeline_cache_outlet()),
+            ..BackendStores::default()
+        },
+    )?)
+}
+
+pub(crate) struct PooledPipelines {
+    pipelines: Pipelines,
+    _device: PooledTestDevice,
+}
+
+impl PooledPipelines {
+    pub(crate) fn open(features: Features) -> Result<Self, DeviceTestFailure> {
+        let mut device = open_test_device_with(features)?;
+        let cache = device.seed_pipeline_cache()?;
+        let pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
+        Ok(Self {
+            pipelines,
+            _device: device,
+        })
+    }
+
+    pub(crate) fn open_with_programs(
+        features: Features,
+        programs: &ProgramLayer,
+    ) -> Result<Result<Self, VulkanDrawError>, DeviceTestFailure> {
+        let mut device = open_test_device_with(features)?;
+        let cache = device.seed_pipeline_cache()?;
+        Ok(Pipelines::new(cache, programs).map(|pipelines| Self {
+            pipelines,
+            _device: device,
+        }))
+    }
+}
+
+impl Deref for PooledPipelines {
+    type Target = Pipelines;
+
+    fn deref(&self) -> &Pipelines {
+        &self.pipelines
+    }
+}
+
+impl DerefMut for PooledPipelines {
+    fn deref_mut(&mut self) -> &mut Pipelines {
+        &mut self.pipelines
+    }
+}
+
+impl Drop for PooledPipelines {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Ok(bytes) = self.pipelines.cache_bytes()
+        {
+            record_pipeline_cache_bytes(bytes);
+        }
+    }
 }
 
 const WORKING_SPACE: vk::ColorSpaceKHR = vk::ColorSpaceKHR::BT2020_LINEAR_EXT;

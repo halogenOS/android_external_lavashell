@@ -4,7 +4,7 @@ use crate::VulkanDrawError;
 use crate::test_device::{DeviceTestFailure, open_test_device};
 use lavashell_actor::{Receiver, mailbox};
 use lavashell_draw_shaders::MenuGroup;
-use lavashell_vulkan::PipelineCache;
+use lavashell_test_vulkan::PooledTestDevice;
 use std::sync::mpsc;
 
 #[derive(Debug, thiserror::Error)]
@@ -33,14 +33,15 @@ enum CalibrationTestFailure {
 
 fn started_worker() -> Result<
     (
+        PooledTestDevice,
         ProbeWorker,
         Receiver<ProbeReply>,
         mpsc::Receiver<GpuProgress>,
     ),
     CalibrationTestFailure,
 > {
-    let device = open_test_device()?;
-    let cache_bytes = PipelineCache::new(&device, None)?.bytes()?;
+    let mut device = open_test_device()?;
+    let cache_bytes = device.seed_pipeline_cache()?.bytes()?;
     let (replies_to, replies) = mailbox();
     let (progress_tx, progress_rx) = mpsc::channel();
     let progress = Outlet::new(move |update: GpuProgress| {
@@ -49,11 +50,8 @@ fn started_worker() -> Result<
         }
         Ok(())
     });
-    Ok((
-        ProbeWorker::start(device, cache_bytes, replies_to, Some(progress)),
-        replies,
-        progress_rx,
-    ))
+    let worker = ProbeWorker::start(Arc::clone(&device), cache_bytes, replies_to, Some(progress));
+    Ok((device, worker, replies, progress_rx))
 }
 
 fn no_reply_arrived(replies: &Receiver<ProbeReply>) -> bool {
@@ -84,7 +82,7 @@ fn draw_and_finish(
 #[test]
 fn every_clear_and_warm_up_frame_draws_on_a_device_and_retains_one_plan_per_scene()
 -> Result<(), CalibrationTestFailure> {
-    let (mut worker, replies, progress_rx) = started_worker()?;
+    let (_device, mut worker, replies, progress_rx) = started_worker()?;
     assert!(matches!(
         worker.session,
         ProbeSessionState::Unstarted { .. }
@@ -163,7 +161,7 @@ fn every_clear_and_warm_up_frame_draws_on_a_device_and_retains_one_plan_per_scen
 #[test]
 fn real_device_calibration_completes_and_prices_every_served_class()
 -> Result<(), CalibrationTestFailure> {
-    let (mut worker, replies, progress_rx) = started_worker()?;
+    let (_device, mut worker, replies, progress_rx) = started_worker()?;
     let mut ticks = 0_usize;
     loop {
         let flow = worker.handle(ProbeRequest::Tick { gpu_headroom: None })?;
@@ -208,7 +206,7 @@ fn real_device_calibration_completes_and_prices_every_served_class()
 #[test]
 fn stop_request_drains_in_flight_probe_and_replies_stopped_without_blocking()
 -> Result<(), CalibrationTestFailure> {
-    let (mut worker, replies, progress_rx) = started_worker()?;
+    let (_device, mut worker, replies, progress_rx) = started_worker()?;
     assert_eq!(
         worker.handle(ProbeRequest::Tick { gpu_headroom: None })?,
         Flow::Continue
@@ -238,7 +236,7 @@ fn stop_request_drains_in_flight_probe_and_replies_stopped_without_blocking()
 #[test]
 fn stop_before_first_tick_stops_without_starting_a_sibling_device()
 -> Result<(), CalibrationTestFailure> {
-    let (mut worker, replies, progress_rx) = started_worker()?;
+    let (_device, mut worker, replies, progress_rx) = started_worker()?;
     drop(progress_rx);
     assert_eq!(worker.handle(ProbeRequest::Stop)?, Flow::Stop);
     assert!(matches!(worker.session, ProbeSessionState::Finished));

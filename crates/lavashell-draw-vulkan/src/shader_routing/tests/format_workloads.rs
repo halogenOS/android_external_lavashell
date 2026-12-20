@@ -8,7 +8,7 @@ use lavashell_draw::{BlendMode, PixelExtent, ProgramLayer};
 use lavashell_draw_gpu::DrawnShading;
 use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, MenuGroups};
 use lavashell_enum_values::FlagSet;
-use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
+use lavashell_vulkan::{MeasuredShaderCalibration, ShaderProbes};
 use std::sync::Arc;
 
 const FINISHED_FRAME: SubmittedFrame<'static> = SubmittedFrame {
@@ -22,8 +22,8 @@ const FINISHED_FRAME: SubmittedFrame<'static> = SubmittedFrame {
 #[test]
 fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let costs = smaller_groups_much_faster()?;

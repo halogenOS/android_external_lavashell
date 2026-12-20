@@ -2,7 +2,7 @@
 use super::{PipelineKey, Pipelines, TargetFormat};
 use crate::resources::{ReservedSets, SetPool};
 use crate::sampled_state::SAMPLED;
-use crate::test_device::DeviceTestFailure;
+use crate::test_device::{DeviceTestFailure, open_test_device_with};
 use ash::vk;
 use lavashell_draw::{BlurEdgeMode, PixelExtent, ProgramLayer, WorkingPixel};
 use lavashell_draw_shaders::records::BlurConstants;
@@ -10,12 +10,12 @@ use lavashell_draw_shaders::shader_codes::ShaderCode;
 use lavashell_draw_shaders::{BlurStep, COVER_TRIANGLE_VERTICES, ShaderResource};
 use lavashell_enum_values::FlagSet;
 use lavashell_test_draw_reference::{from_f16_bits, to_f16_bits};
-use lavashell_test_vulkan::open_test_device;
+use lavashell_test_vulkan::record_pipeline_cache_bytes;
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, Reader};
 use lavashell_vulkan::{
     Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, Commands, CopyExtent,
     CopyRegion, Device, DeviceFeature, DeviceQueue, Features, Framebuffer, Image, ImageDescription,
-    ImageView, PipelineCache, SampledLayout, ShaderStage,
+    ImageView, SampledLayout, ShaderStage,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
@@ -351,12 +351,11 @@ fn verify_convolve_case(
 #[test]
 fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
 -> Result<(), DeviceTestFailure> {
-    let (device, mut queue, messenger) = open_test_device(Features::new([
+    let mut device = open_test_device_with(Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::RobustBufferAccess,
     ]))?;
-    let mut pipelines =
-        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(device.seed_pipeline_cache()?, &ProgramLayer::default())?;
     let formats = [TargetFormat::Rgba16F, TargetFormat::Rgba8Srgb];
     let steps = [
         BlurStep::ConvolveRows,
@@ -368,6 +367,7 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
             .into_iter()
             .map(move |step| PipelineKey::Blur(step, format))
     }))?;
+    record_pipeline_cache_bytes(pipelines.cache_bytes()?);
     let mut reader = Reader::new(&device)?;
 
     for format in formats {
@@ -375,7 +375,7 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
         for edge in BlurEdgeMode::ALL {
             for case in [(2_u32, 1.2_f32), (3_u32, 1.6_f32)] {
                 verify_convolve_case(
-                    &mut queue,
+                    device.queue(),
                     &pipelines,
                     &mut reader,
                     format,
@@ -387,7 +387,5 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
         }
     }
 
-    queue.wait_until_idle()?;
-    assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }

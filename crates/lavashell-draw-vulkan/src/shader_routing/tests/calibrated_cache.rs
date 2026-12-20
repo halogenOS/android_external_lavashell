@@ -13,11 +13,11 @@ use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
 #[test]
 fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(), DeviceTestFailure>
 {
-    let device = open_test_device()?;
-    let renderer_cache = PipelineCache::new(&device, None)?;
+    let mut device = open_test_device()?;
+    let renderer_cache = device.seed_pipeline_cache()?;
     let mut pipelines = Pipelines::new(renderer_cache, &ProgramLayer::default())?;
     let (sibling_device, sibling_queue) = device.create_sibling(None)?;
-    let sibling_cache = PipelineCache::new(&sibling_device, None)?;
+    let sibling_cache = PipelineCache::new(&sibling_device, Some(&pipelines.cache_bytes()?))?;
     let mut probe_pipelines = Pipelines::new(sibling_cache, &ProgramLayer::default())?;
     let key = PipelineKey::Draw(
         Brushing::Shape,
