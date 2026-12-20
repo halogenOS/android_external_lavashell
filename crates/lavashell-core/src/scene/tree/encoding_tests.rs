@@ -57,6 +57,11 @@ fn changes_read_back_one_at_a_time_as_the_same_changes() -> TestResult {
             .into(),
         ),
         translation_alignment: TranslationAlignment::Pixel,
+        stretch: Some(Box::new(Slot::Value(EdgeStretch::along(
+            square(),
+            Axis::Vertical,
+            damp_stretch(0.5),
+        )))),
     };
     let leaf = fill(square());
     let changes = [
@@ -87,6 +92,10 @@ fn changes_read_back_one_at_a_time_as_the_same_changes() -> TestResult {
         Change::SetSlot {
             id: SceneNodeId(1),
             slot: SlotChange::TranslationAlignment(group.translation_alignment),
+        },
+        Change::SetSlot {
+            id: SceneNodeId(1),
+            slot: SlotChange::Stretch(group.stretch.as_deref().cloned()),
         },
     ];
     let mut tree = SceneTree::default();
@@ -126,6 +135,32 @@ fn a_rotate_motion_reads_back_with_the_same_angle_and_pivot() -> TestResult {
     assert_eq!(
         decoded.at(Duration::from_millis(100)),
         Affine::rotate_about(pivot, Radians::TAU)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stretch_motion_reads_back_and_evaluates_identically() -> TestResult {
+    let spring = StretchSpring::new(
+        0.6,
+        crate::units::DpPerSecond::ZERO,
+        100.dp(),
+        crate::units::Density::ONE,
+        Duration::from_millis(20),
+    )
+    .ok_or(TestError::Absent("stretch spring"))?;
+    let motion = EdgeStretchMotion {
+        bounds: square(),
+        axis: Axis::Vertical,
+        timing: Timing::from_start(Duration::from_millis(100)),
+        curve: StretchCurve::Spring(spring),
+    };
+    let slot = Slot::Motion(Box::new(motion));
+    let decoded: Slot<EdgeStretch> = read(&slot)?;
+    assert!(decoded == slot);
+    assert_eq!(
+        decoded.at(Duration::from_millis(150)),
+        slot.at(Duration::from_millis(150))
     );
     Ok(())
 }

@@ -264,6 +264,50 @@ fn presented_reports_live_nodes_and_clamp_translation_snapping() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_stretch_motion_reports_next_change_after_its_delay_until_it_finishes() -> TestResult {
+    let bounds = Rect::new(Dp::ZERO, Dp::ZERO, Dp::new(100.0), Dp::new(100.0));
+    let spring = StretchSpring::new(
+        0.0,
+        crate::units::DpPerSecond::new(-1000.0),
+        Dp::new(100.0),
+        crate::units::Density::ONE,
+        Duration::from_millis(80),
+    )
+    .ok_or(TestError::Absent("delayed stretch spring"))?;
+    let total = spring.total_duration();
+    let motion = EdgeStretchMotion {
+        bounds,
+        axis: Axis::Vertical,
+        timing: FROM_START,
+        curve: StretchCurve::Spring(spring),
+    };
+    let mut tree = SceneTree::default();
+    tree.apply_change(
+        SceneTree::ROOT,
+        Change::Insert {
+            id: SceneNodeId(1),
+            parent: None,
+            index: 0,
+            node: Node::Group(Group {
+                stretch: Some(Box::new(Slot::Motion(Box::new(motion)))),
+                ..Group::default()
+            }),
+        },
+    )?;
+    let snapshot = tree.snapshot();
+    assert_eq!(
+        snapshot.next_change(START + Duration::from_millis(20)),
+        Some(START + Duration::from_millis(80))
+    );
+    assert_eq!(
+        snapshot.next_change(START + Duration::from_millis(100)),
+        Some(START + Duration::from_millis(100))
+    );
+    assert_eq!(snapshot.next_change(START + total), None);
+    Ok(())
+}
+
 struct SnappingRecorder(Vec<(NodeKey, bool)>);
 
 impl PaintVisitor<'_> for SnappingRecorder {

@@ -110,7 +110,7 @@ fn a_smooth_scroll_during_a_fling_moves_on_from_where_the_fling_is() -> TestResu
 }
 
 #[test]
-fn a_smooth_scroll_during_a_bounce_eases_the_content_back_from_where_it_shows() -> TestResult {
+fn a_smooth_scroll_during_a_stretch_clears_stretch_and_scrolls_smoothly() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::smooth(&scroll, linear(100))?;
     scroll.jump_to(600.dp());
@@ -118,22 +118,22 @@ fn a_smooth_scroll_during_a_bounce_eases_the_content_back_from_where_it_shows() 
     touching.swipe(10.dp(), 6, 60)?;
     let end = scroll.maximum();
     let mut ms = 70;
-    while scroll.overscroll() < LIST_HEIGHT / 4.0 {
+    while scroll.stretch_distance() == 0.0 && ms < LAST_FRAME_MS {
         touching.show(ms)?;
         ms += 10;
     }
-    let passed = shown(&scroll);
+    assert!(scroll.stretch_distance() < 0.0);
     wheel(&mut touching.view, -40.dp());
-    let mut positions = vec![passed];
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    let mut positions = vec![end];
     touching.settle(ms, |touching| {
         positions.push(-touching.content_shift()?);
         Ok(())
     })?;
-    assert!(positions[1] > end);
     assert!(positions.windows(2).all(|pair| pair[1] <= pair[0]));
     assert_eq!(
-        (scroll.offset(), scroll.overscroll()),
-        (end - 40.dp(), Dp::ZERO)
+        (scroll.offset(), scroll.stretch_distance()),
+        (end - 40.dp(), 0.0)
     );
     Ok(())
 }
@@ -166,42 +166,45 @@ fn a_finger_that_catches_a_fling_drags_the_list_on_from_where_it_stopped() -> Te
 }
 
 #[test]
-fn a_press_on_a_bouncing_list_activates_the_row_shown_under_it() -> TestResult {
+fn a_finger_catching_an_active_stretch_freezes_pull_without_activating_a_row() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
-    scroll.jump_to(600.dp());
-    touching.show(0)?;
-    touching.swipe(10.dp(), 6, 60)?;
-    let mut ms = 70;
-    while scroll.overscroll() < LIST_HEIGHT / 4.0 {
-        touching.show(ms)?;
-        ms += 10;
-    }
-    let press = Point::new(50.dp(), 10.dp());
-    let row = row_at(press.y + shown(&scroll)).required("a row under the press")?;
-    assert_ne!(Some(row), row_at(press.y + scroll.offset()));
-    press_and_release_at(&mut touching.view, press);
-    assert_eq!(touching.activated(), [row]);
+    touching.swipe(-10.dp(), 10, 100)?;
+    touching.show(120)?;
+    let caught_pull = scroll.stretch_distance();
+    assert!(caught_pull > 0.0 && scroll.is_moving());
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 120)));
+    assert_f64_within(scroll.stretch_distance(), caught_pull, FLING_ROUNDING);
+    assert!(!scroll.is_moving());
+    touching
+        .view
+        .input(InputEvent::TouchUp(finger_at_millis(touch(2), at, 130)));
+    touching.settle(140, |_| Ok(()))?;
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert_eq!(touching.activated(), Vec::<usize>::new());
     Ok(())
 }
 
 #[test]
-fn a_press_on_a_stretched_list_activates_the_row_shown_under_it() -> TestResult {
+fn a_press_on_a_stretched_list_activates_the_row_shown_under_the_stretched_coordinate() -> TestResult
+{
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
     let from = Point::new(50.dp(), 10.dp());
     let view = &mut touching.view;
     view.input(InputEvent::TouchDown(finger_at_millis(touch(1), from, 0)));
-    let pulled = from.offset(Dp::ZERO, 80.dp());
+    let pulled = from.offset(Dp::ZERO, SLOP + LIST_HEIGHT);
     view.input(InputEvent::TouchMove(finger_at_millis(
         touch(1),
         pulled,
         10,
     )));
     touching.show(10)?;
-    let stretched = -scroll.overscroll();
-    assert!(stretched > ROW_HEIGHT / 2.0);
-    let press = Point::new(50.dp(), ROW_HEIGHT + stretched / 2.0);
+    assert_f64_within(scroll.stretch_distance(), 1.0, FLING_ROUNDING);
+    let press = Point::new(50.dp(), ROW_HEIGHT + 1.dp());
     press_and_release_at(&mut touching.view, press);
     assert_eq!(touching.activated(), [0]);
     Ok(())
@@ -225,8 +228,10 @@ fn a_fling_leaves_the_scroll_free_to_bind_its_smooth_scroll_to_any_motion() -> T
 }
 
 fn scene_shift_at(touching: &mut Touching, ms: u64) -> Result<Dp, TestError> {
-    let [_root, content, ..] = &touching.scene.at(ms).groups()[..] else {
-        return Err(TestError::Absent("the root and the content as groups"));
+    let [_root, _stretch, content, ..] = &touching.scene.at(ms).groups()[..] else {
+        return Err(TestError::Absent(
+            "the root, stretch, and content as groups",
+        ));
     };
     Ok(-content.transform.translation.y)
 }
@@ -357,9 +362,13 @@ fn peek_offset_moves_and_release_during_a_scene_driven_fling_use_the_mid_fling_p
     let expected = scene_shift_at(&mut touching, 200)?;
     let kinetics = crate::scroll::Kinetics::new(
         crate::platform::fixture::facts().scroll_physics,
-        Density::ONE.to_dp(crate::scroll::EDGE_GRAVITY),
+        Density::ONE,
     );
-    scroll.release(touching.view.motion(), DpPerSecond::new(1000.0), kinetics);
+    scroll.release(
+        touching.view.motion(),
+        DpPerSecond::new(1000.0),
+        Some(kinetics),
+    );
     assert_f64_within(scroll.offset().get(), expected.get(), FLING_ROUNDING);
     Ok(())
 }
@@ -393,7 +402,7 @@ fn pressing_after_a_scene_driven_fling_visibly_ends_activates_instead_of_catchin
         .record_presentation(Duration::from_millis(LAST_FRAME_MS));
     clock.set(Duration::from_millis(LAST_FRAME_MS));
     assert!(!scroll.is_moving());
-    assert!(!scroll.passes_edges());
+    assert_eq!(scroll.stretch_distance(), 0.0);
     let press = Point::new(50.dp(), 10.dp());
     let expected_row = row_at(press.y + rested).required("a row under the press")?;
     assert_ne!(Some(expected_row), row_at(press.y + start));

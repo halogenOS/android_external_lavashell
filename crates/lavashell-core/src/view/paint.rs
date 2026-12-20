@@ -234,7 +234,8 @@ impl View {
             s.height,
         );
         self.register_hit(index, clips);
-        let scroll = self.scroll_content(index, Playback::in_slot_if(groups.is_empty()));
+        let playback = Playback::in_slot_if(groups.is_empty());
+        let scroll = self.scroll_content(index, playback);
         let viewport = opened.surfaces.rect(rect);
         if scroll.is_some() {
             let unwind = &mut opened.unwind;
@@ -275,10 +276,14 @@ impl View {
         let start = Point::new(rect.x, rect.y);
         let content = scroll.map(|scroll| {
             let culling = self.scroll_culling(index, &scroll, viewport, start, &inside, transform);
-            (self.open_content(index, scroll, transform), culling)
+            let stretch = self.open_stretch(index, viewport, transform, playback);
+            let open = self.open_content(index, scroll, transform);
+            (stretch, open, culling)
         });
-        let inner = content.as_ref().map_or(transform, |((_, inner), _)| *inner);
-        if let Some((_, culling)) = content.as_ref() {
+        let inner = content
+            .as_ref()
+            .map_or(transform, |(_, (_, inner), _)| *inner);
+        if let Some((_, _, culling)) = content.as_ref() {
             let inherited = inside.for_children(index, shift, culling.content.shown_from(inner));
             self.paint_scrolled_children(index, start, inner, inherited, culling.covers, text);
         } else {
@@ -286,8 +291,11 @@ impl View {
             self.paint_children(index, start, inner, inherited, text);
         }
         self.paint_flights_around(index, inner);
-        if let Some(((open, _), _)) = content {
+        if let Some((stretch, (open, _), _)) = content {
             self.close_group(open);
+            if let Some(stretch) = stretch {
+                self.close_group(stretch);
+            }
         }
         if let Some(outer) = outer {
             let content = self.painting.close_items(outer);

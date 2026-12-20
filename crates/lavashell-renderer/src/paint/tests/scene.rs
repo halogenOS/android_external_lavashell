@@ -22,6 +22,7 @@ fn grouped(transform: Affine, opacity: f64, clip: Option<RoundedRect>) -> Node {
         opacity,
         clip,
         scope: None,
+        stretch: None,
     };
     Node::Group(values.into())
 }

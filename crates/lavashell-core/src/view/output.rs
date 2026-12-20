@@ -8,11 +8,12 @@ pub(super) use canvas::{Canvas, Scope};
 pub(super) use shown::Shown;
 
 use super::retained::RetainedCanvases;
+use super::scroll_followers::FollowedSlots;
 use crate::geometry::Point;
 use crate::scene::tree::{Group, GroupValues, ImageLeaf, NamespaceId, Slot, StreamLeaf};
 use crate::scene::{Affine, DrawCommand};
 use crate::ui::NodeId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(super) enum Painted {
@@ -85,7 +86,7 @@ pub(super) enum PaintedLeaf {
 #[derive(Clone, Copy)]
 pub(in crate::view) struct ShownFrame<'a> {
     pub items: &'a [Painted],
-    pub followed: &'a BTreeMap<GroupId, Slot<Affine>>,
+    pub followed: &'a FollowedSlots,
     pub presented: &'a [(GroupId, GroupSlots)],
     pub component_slots: &'a ComponentSlots,
     pub canvases: &'a RetainedCanvases,
@@ -103,6 +104,7 @@ pub(super) enum GroupId {
     Component(NodeId),
     Presence(NodeId),
     Animated { node: NodeId, step: usize },
+    Stretch(NodeId),
     Content(NodeId),
     Above(NodeId),
     Flight(NodeId),

@@ -428,6 +428,11 @@ wire_enums! {
         2 => Clip,
         3 => Scope,
         4 => TranslationAlignment,
+        5 => Stretch,
+    }
+    "StretchCurve" for lavashell_core::scene::tree::StretchCurve {
+        0 => Spring,
+        1 => Destretch,
     }
     "SurfaceAccess" for crate::SurfaceAccess {
         0 => Cpu,

@@ -4,14 +4,13 @@ use super::input::InputRouting;
 use super::moving::Moving;
 use super::output::GroupId;
 use super::propagation::{Bubble, Delivery};
-use super::scroll_followers::active_clamp;
 use super::{InputEvent, View};
 use crate::geometry::{Axis, Point, Rect, Scale};
 use crate::platform::SCROLL_PHYSICS;
 use crate::preferences::{MOTION, MotionPreference};
 use crate::scene::Transform;
 use crate::scene::tree::Clamp;
-use crate::scroll::{EDGE_GRAVITY, Kinetics, ScrollState, Stretch, largest_offset};
+use crate::scroll::{Kinetics, ScrollState, largest_offset};
 use crate::ui::{InputKind, Node, NodeId};
 use crate::units::{Dp, DpPerSecond};
 use crate::view::layout::Layout;
@@ -41,28 +40,14 @@ impl ScrollGeometry {
     }
 }
 
-pub(super) fn base_content_clamp(node: &Node, layout: &Layout) -> Option<(Clamp, Dp)> {
+pub(super) fn content_clamp(node: &Node, layout: &Layout) -> Option<Clamp> {
     let axis = node.scroll_axis()?;
     let viewport = axis.length(layout.innermost_layer());
-    let stretch = Stretch::within(viewport).map_or(Dp::ZERO, Stretch::limit);
-    let clamp = Clamp {
+    Some(Clamp {
         min: Dp::ZERO,
         max: largest_offset(viewport, axis.length(layout.content)),
         axis,
         scale: -1.0,
-    };
-    Some((clamp, stretch))
-}
-
-pub(super) fn content_clamp(
-    node: &Node,
-    layout: &Layout,
-    state: Option<&ScrollState>,
-) -> Option<Clamp> {
-    let (clamp, stretch) = base_content_clamp(node, layout)?;
-    Some(match state {
-        Some(state) => active_clamp(state, clamp, stretch),
-        None => clamp,
     })
 }
 
@@ -100,7 +85,7 @@ impl HeldScrolls {
 
     pub fn content_shift(&self, node: &Node, layout: &Layout) -> Point {
         let state = self.of(node);
-        content_clamp(node, layout, state).map_or(Point::default(), |clamp| {
+        content_clamp(node, layout).map_or(Point::default(), |clamp| {
             clamp.translation(state.map_or(Dp::ZERO, ScrollState::unclamped_offset))
         })
     }
@@ -256,8 +241,10 @@ impl View {
         if self.root_values.value(&MOTION).get() == MotionPreference::Reduced {
             return None;
         }
-        let gravity = self.density.get().to_dp(EDGE_GRAVITY);
-        Kinetics::new(self.root_values.value(&SCROLL_PHYSICS).get(), gravity)
+        Some(Kinetics::new(
+            self.root_values.value(&SCROLL_PHYSICS).get(),
+            self.density.get(),
+        ))
     }
 }
 

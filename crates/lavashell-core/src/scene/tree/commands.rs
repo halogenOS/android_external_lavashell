@@ -22,6 +22,7 @@ impl GroupValues {
             opacity: _read_through_its_fade,
             clip,
             scope,
+            stretch: _applied_by_renderer_group,
         } = self;
         out.push(DrawCommand::Save);
         if *transform != Affine::IDENTITY {

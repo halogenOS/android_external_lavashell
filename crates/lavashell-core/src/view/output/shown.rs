@@ -6,16 +6,17 @@ mod tests;
 
 use super::{ComponentSlots, GroupId, Painted, PaintedLeaf, ShownFrame};
 use crate::scene::tree::{
-    Change, Content, Group, NamespaceId, Node, Packet, SceneNodeId, SceneTree, Slot, SlotChange,
+    Change, Content, Group, NamespaceId, Node, Packet, SceneNodeId, SceneTree, SlotChange,
 };
-use crate::scene::{Affine, ChangeSink, DrawCommand, SinkId};
+use crate::scene::{ChangeSink, DrawCommand, SinkId};
 use crate::ui::NodeId;
 use crate::view::FrameError;
 use crate::view::retained::RetainedCanvases;
+use crate::view::scroll_followers::FollowedSlots;
 use diff::{Counters, NodeIdentity, mirrored_key, replacement};
 use groups::{FilledParent, PlacementCursor};
 use lavashell_ids::IdCounter;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -84,7 +85,7 @@ impl Shown {
 
     pub fn update_slots_and_canvases<S: ChangeSink>(
         &mut self,
-        followed: Option<&BTreeMap<GroupId, Slot<Affine>>>,
+        followed: Option<&FollowedSlots>,
         dirty: &[NodeId],
         canvases: &RetainedCanvases,
         sink: &mut S,
@@ -201,13 +202,21 @@ impl Shown {
 
     fn send_followed<S: ChangeSink>(
         &mut self,
-        followed: &BTreeMap<GroupId, Slot<Affine>>,
+        followed: &FollowedSlots,
         sink: &mut S,
     ) -> Result<(), FrameError<S::Error>> {
-        for (group, transform) in followed {
+        for (group, transform) in &followed.transforms {
             self.set_slots(*group, sink, |shown| {
                 (shown.transform != *transform)
                     .then(|| SlotChange::Transform(transform.clone()))
+                    .into_iter()
+                    .collect()
+            })?;
+        }
+        for (group, stretch) in &followed.stretches {
+            self.set_slots(*group, sink, |shown| {
+                (shown.stretch.as_deref() != stretch.as_ref())
+                    .then(|| SlotChange::Stretch(stretch.clone()))
                     .into_iter()
                     .collect()
             })?;

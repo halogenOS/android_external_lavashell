@@ -33,6 +33,10 @@ fn a_packet_and_each_slot_overwrite_their_own_field_of_the_node() -> TestResult 
         set_slot(SlotChange::Clip(None)).effect(),
         overwrites(ChangeField::Clip)
     );
+    assert_eq!(
+        set_slot(SlotChange::Stretch(None)).effect(),
+        overwrites(ChangeField::Stretch)
+    );
     Ok(())
 }
 

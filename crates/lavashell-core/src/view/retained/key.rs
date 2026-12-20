@@ -57,7 +57,7 @@ pub(super) struct SubtreeCacheData {
 }
 
 pub(super) enum SubtreePaintPlan {
-    Reuse(Reprojected),
+    Reuse(Box<Reprojected>),
     Repaint {
         subtree: SubtreeCacheData,
         dynamic: Box<DynamicPaintKey>,
@@ -76,7 +76,7 @@ impl View {
     ) -> SubtreePaintPlan {
         let fast_matches = self.can_reuse_painting_fast(id, presented, inherited, culling);
         if fast_matches && let Some(reprojected) = self.reproject_painting(id, place) {
-            return SubtreePaintPlan::Reuse(reprojected);
+            return SubtreePaintPlan::Reuse(Box::new(reprojected));
         }
         let current_subtree = self.tree_index.revision().is_some_and(|revision| {
             let composition = self.composition_revision();
@@ -105,7 +105,7 @@ impl View {
                     && current
                     && let Some(reprojected) = self.reproject_painting(id, place)
                 {
-                    return SubtreePaintPlan::Reuse(reprojected);
+                    return SubtreePaintPlan::Reuse(Box::new(reprojected));
                 }
             }
             if let Some(old) = self.retained.paintings.remove(&id) {
@@ -155,7 +155,7 @@ impl View {
                 })
                 && let Some(reprojected) = self.reproject_painting(id, place)
             {
-                return SubtreePaintPlan::Reuse(reprojected);
+                return SubtreePaintPlan::Reuse(Box::new(reprojected));
             }
         }
         SubtreePaintPlan::Repaint {

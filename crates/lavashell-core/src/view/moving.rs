@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::output::GroupId;
+use super::scroll_followers::FollowedSlots;
 use crate::geometry::{Point, Rect};
-use crate::scene::tree::Slot;
+use crate::scene::tree::{EdgeStretch, Slot};
 use crate::scene::{Affine, Transform};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,6 +14,7 @@ pub(super) struct MovingGroup {
     outer: Transform,
     transform: Slot<Affine>,
     painted: Transform,
+    stretch: Option<Slot<EdgeStretch>>,
     follower: bool,
 }
 
@@ -40,6 +42,20 @@ impl MovingGroup {
     fn shown_at(&self, now: Duration) -> Affine {
         self.delta(self.transform.at(now))
     }
+
+    fn stretch_at(&self, now: Duration) -> Option<EdgeStretch> {
+        let stretch = self.stretch.as_ref()?.at(now);
+        stretch.is_active().then(|| EdgeStretch {
+            bounds: self.outer.rect(stretch.bounds),
+            x: stretch.x,
+            y: stretch.y,
+        })
+    }
+}
+
+struct StretchCache {
+    own_shown: Vec<Affine>,
+    shown_stretch: BTreeMap<GroupId, EdgeStretch>,
 }
 
 pub(super) struct Moving {
@@ -50,6 +66,7 @@ pub(super) struct Moving {
     in_non_follower: bool,
     shown: BTreeMap<GroupId, Affine>,
     follower_shown: BTreeMap<GroupId, Affine>,
+    stretch_cache: Option<Box<StretchCache>>,
     around: Affine,
 }
 
@@ -63,6 +80,7 @@ impl Default for Moving {
             in_non_follower: false,
             shown: BTreeMap::new(),
             follower_shown: BTreeMap::new(),
+            stretch_cache: None,
             around: Affine::IDENTITY,
         }
     }
@@ -108,6 +126,31 @@ impl Moving {
             outer,
             transform: transform.clone(),
             painted: Transform::IDENTITY,
+            stretch: None,
+            follower: false,
+        });
+        GroupMotion::Moving {
+            around: self.current.replace(id),
+            around_follower: self.current_follower,
+        }
+    }
+
+    pub fn open_stretch(
+        &mut self,
+        id: GroupId,
+        outer: Transform,
+        stretch: Option<EdgeStretch>,
+    ) -> GroupMotion {
+        let Some(stretch) = stretch.filter(EdgeStretch::is_active) else {
+            return GroupMotion::Still;
+        };
+        self.groups.push(MovingGroup {
+            id,
+            parent: self.current,
+            outer,
+            transform: Slot::Value(Affine::IDENTITY),
+            painted: Transform::IDENTITY,
+            stretch: Some(Slot::Value(stretch)),
             follower: false,
         });
         GroupMotion::Moving {
@@ -136,6 +179,29 @@ impl Moving {
         self.push_group(id, outer, transform, now, true)
     }
 
+    pub fn follow_stretch(
+        &mut self,
+        id: GroupId,
+        outer: Transform,
+        stretch: Option<&Slot<EdgeStretch>>,
+    ) -> GroupMotion {
+        self.groups.push(MovingGroup {
+            id,
+            parent: self.current,
+            outer,
+            transform: Slot::Value(Affine::IDENTITY),
+            painted: Transform::IDENTITY,
+            stretch: stretch.cloned(),
+            follower: true,
+        });
+        let around = self.current.replace(id);
+        let around_follower = self.current_follower.replace(id);
+        GroupMotion::Moving {
+            around,
+            around_follower,
+        }
+    }
+
     fn push_group(
         &mut self,
         id: GroupId,
@@ -153,6 +219,7 @@ impl Moving {
             outer,
             transform: transform.clone(),
             painted,
+            stretch: None,
             follower,
         });
         let around = self.current.replace(id);
@@ -183,7 +250,9 @@ impl Moving {
     }
 
     pub fn has_active_motion(&self) -> bool {
-        self.groups.iter().any(|group| group.transform.moves())
+        self.groups
+            .iter()
+            .any(|group| group.transform.moves() || group.stretch.as_ref().is_some_and(Slot::moves))
     }
 
     pub fn inside(&self) -> Self {
@@ -217,6 +286,7 @@ impl Moving {
         }
         false
     }
+
     pub fn at_rest(&self, transform: Transform) -> Transform {
         self.at_rest_in(None, transform)
     }
@@ -258,10 +328,13 @@ impl Moving {
             }));
     }
 
-    pub fn rebind(&mut self, slots: &BTreeMap<GroupId, Slot<Affine>>) {
+    pub fn rebind(&mut self, slots: &FollowedSlots) {
         for group in &mut self.groups {
-            if let Some(slot) = slots.get(&group.id) {
+            if let Some(slot) = slots.transforms.get(&group.id) {
                 group.transform = slot.clone();
+            }
+            if let Some(stretch) = slots.stretches.get(&group.id) {
+                group.stretch = stretch.clone();
             }
         }
     }
@@ -275,9 +348,19 @@ impl Moving {
     pub fn present(&mut self, now: Duration) {
         self.shown.clear();
         self.follower_shown.clear();
+        let has_stretch = self.groups.iter().any(|group| group.stretch.is_some());
+        let mut own_shown = if has_stretch {
+            Vec::with_capacity(self.groups.len())
+        } else {
+            Vec::new()
+        };
+        let mut shown_stretch = BTreeMap::new();
         for group in &self.groups {
             let parent = (group.parent).map_or(Affine::IDENTITY, |parent| self.shown[&parent]);
             let shown = group.shown_at(now);
+            if has_stretch {
+                own_shown.push(shown);
+            }
             let _none_after_the_clear = self.shown.insert(group.id, compose(parent, shown));
             let parent_follower =
                 (group.parent).map_or(Affine::IDENTITY, |parent| self.follower_shown[&parent]);
@@ -289,37 +372,119 @@ impl Moving {
             let _none_after_the_clear = self
                 .follower_shown
                 .insert(group.id, compose(parent_follower, own_follower));
+            if let Some(stretch) = group.stretch_at(now) {
+                let _none_after_the_clear = shown_stretch.insert(group.id, stretch);
+            }
         }
+        self.stretch_cache = (!shown_stretch.is_empty()).then(|| {
+            Box::new(StretchCache {
+                own_shown,
+                shown_stretch,
+            })
+        });
+    }
+
+    fn chain_of(&self, mut group: Option<GroupId>) -> Vec<usize> {
+        let mut chain = Vec::new();
+        while let Some(id) = group {
+            let Some((index, entry)) = self
+                .groups
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, entry)| entry.id == id)
+            else {
+                break;
+            };
+            chain.push(index);
+            group = entry.parent;
+        }
+        chain
     }
 
     pub fn painted(&self, group: Option<GroupId>, at: Point) -> Point {
-        let Some(shown) = self.map(group) else {
-            return at;
+        let Some(cache) = self.stretch_cache.as_deref() else {
+            let Some(shown) = self.map(group) else {
+                return at;
+            };
+            if shown == Affine::IDENTITY {
+                return at;
+            }
+            return shown.inverse().map_or(at, |inverse| inverse.map_point(at));
         };
-        if shown == Affine::IDENTITY {
-            return at;
+        let chain = self.chain_of(group);
+        let mut point = at;
+        for &index in chain.iter().rev() {
+            let id = self.groups[index].id;
+            if let Some(stretch) = cache.shown_stretch.get(&id) {
+                point = stretch.map_screen_to_content(point);
+            }
+            if let Some(&delta) = cache.own_shown.get(index)
+                && delta != Affine::IDENTITY
+            {
+                let Some(inverse) = delta.inverse() else {
+                    return at;
+                };
+                point = inverse.map_point(point);
+            }
         }
-        shown.inverse().map_or(at, |inverse| inverse.map_point(at))
+        point
     }
 
     pub fn shown(&self, group: Option<GroupId>, rect: Rect) -> Rect {
-        let Some(shown) = self.map(group) else {
-            return rect;
+        let Some(cache) = self.stretch_cache.as_deref() else {
+            let Some(shown) = self.map(group) else {
+                return rect;
+            };
+            if shown == Affine::IDENTITY {
+                return rect;
+            }
+            return shown.map_rect(rect);
         };
-        if shown == Affine::IDENTITY {
-            return rect;
+        let chain = self.chain_of(group);
+        let mut rect = rect;
+        for &index in &chain {
+            if let Some(&delta) = cache.own_shown.get(index)
+                && delta != Affine::IDENTITY
+            {
+                rect = delta.map_rect(rect);
+            }
+            let id = self.groups[index].id;
+            if let Some(stretch) = cache.shown_stretch.get(&id) {
+                rect = stretch.map_content_rect_to_screen(rect);
+            }
         }
-        shown.map_rect(rect)
+        rect
     }
 
     pub fn shown_follower(&self, group: Option<GroupId>, rect: Rect) -> Rect {
-        let Some(shown) = group.and_then(|group| self.follower_shown.get(&group).copied()) else {
-            return rect;
+        let Some(cache) = self.stretch_cache.as_deref() else {
+            let Some(shown) = group.and_then(|group| self.follower_shown.get(&group).copied())
+            else {
+                return rect;
+            };
+            if shown == Affine::IDENTITY {
+                return rect;
+            }
+            return shown.map_rect(rect);
         };
-        if shown == Affine::IDENTITY {
-            return rect;
+        let chain = self.chain_of(group);
+        let mut rect = rect;
+        for &index in &chain {
+            let entry = &self.groups[index];
+            if !entry.follower {
+                continue;
+            }
+            if let Some(&delta) = cache.own_shown.get(index)
+                && delta != Affine::IDENTITY
+            {
+                rect = delta.map_rect(rect);
+            }
+            if let Some(stretch) = cache.shown_stretch.get(&entry.id) {
+                rect = stretch.map_content_rect_to_screen(rect);
+            }
         }
-        shown.map_rect(rect)
+        rect
     }
 
     pub fn is_within(&self, mut group: Option<GroupId>, ancestor: GroupId) -> bool {
@@ -351,11 +516,11 @@ impl Moving {
 mod tests {
     use super::*;
     use crate::animation::{Animatable, MotionSpec, Playing, Program, Timing, Tween, Vector};
-    use crate::geometry::Viewport;
-    use crate::scene::tree::TransformMotion;
+    use crate::geometry::{Axis, Viewport};
+    use crate::scene::tree::{TransformMotion, damp_stretch};
     use crate::test_error::{Required, TestResult};
     use crate::ui::NodeId;
-    use crate::units::Dp;
+    use crate::units::{Dp, DpExt};
 
     #[test]
     fn input_maps_through_the_inverse_while_a_group_slot_rotates() -> TestResult {
@@ -396,5 +561,34 @@ mod tests {
         moving.present(Duration::ZERO);
         let at = Point::new(Dp::new(10.0), Dp::new(20.0));
         assert_eq!(moving.painted(Some(group), at), at);
+    }
+
+    #[test]
+    fn stretch_group_maps_hit_points_and_shown_bounds_with_exact_hwui_formulas() {
+        let bounds = Rect::new(0.dp(), 0.dp(), 100.dp(), 100.dp());
+        let stretch = EdgeStretch::along(bounds, Axis::Vertical, damp_stretch(1.0));
+        let stretch_id = GroupId::Stretch(NodeId(1));
+        let content_id = GroupId::Content(NodeId(1));
+        let mut moving = Moving::default();
+        let stretch_open =
+            moving.follow_stretch(stretch_id, Transform::IDENTITY, Some(&Slot::Value(stretch)));
+        let content_open = moving.follow_scroll(
+            content_id,
+            Transform::IDENTITY,
+            &Slot::Value(Affine::IDENTITY),
+            Duration::ZERO,
+        );
+        moving.close(content_open);
+        moving.close(stretch_open);
+        moving.present(Duration::ZERO);
+
+        let row = Rect::new(0.dp(), 0.dp(), 100.dp(), 40.dp());
+        let shown = moving.shown(Some(content_id), row);
+        assert_eq!(shown, stretch.map_content_rect_to_screen(row));
+        assert!(shown.height > 41.dp());
+        let hit = Point::new(50.dp(), 41.dp());
+        let mapped = moving.painted(Some(content_id), hit);
+        assert!(mapped.y < 40.dp());
+        assert_eq!(mapped, stretch.map_screen_to_content(hit));
     }
 }

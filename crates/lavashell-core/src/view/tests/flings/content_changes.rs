@@ -19,7 +19,7 @@ fn shown_positions(
     let mut positions = Vec::new();
     touching.settle(from_ms, |touching| {
         let position = -touching.content_shift()?;
-        assert_f64_within(position.get(), shown(scroll).get(), FLING_ROUNDING);
+        assert_f64_within(position.get(), scroll.offset().get(), FLING_ROUNDING);
         positions.push(position);
         Ok(())
     })?;
@@ -35,33 +35,33 @@ fn a_fling_toward_an_end_that_moves_away_carries_on_into_the_new_content() -> Te
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = flinging_from(&scroll, 600.dp(), 10.dp())?;
     let earlier_end = scroll.maximum();
-    assert!(shown(&scroll) < earlier_end);
+    assert!(scroll.offset() < earlier_end);
     touching.rows.count.set(ROWS * 2);
     let positions = shown_positions(&mut touching, &scroll, 80)?;
     assert_eq!(scroll.maximum(), content_end(ROWS * 2)?);
     assert!(positions.windows(2).all(|pair| pair[1] >= pair[0]));
     assert!(scroll.offset() > earlier_end + LIST_HEIGHT / 2.0);
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     Ok(())
 }
 
 #[test]
-fn content_that_grows_under_a_bounce_keeps_what_the_bounce_shows() -> TestResult {
+fn content_that_grows_under_an_end_stretch_clears_the_stretch_at_the_old_end() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = flinging_from(&scroll, 600.dp(), 10.dp())?;
     let earlier_end = scroll.maximum();
     let mut ms = 80;
-    while scroll.overscroll() < LIST_HEIGHT / 4.0 {
+    while scroll.stretch_distance() == 0.0 && ms < LAST_FRAME_MS {
         touching.show(ms)?;
         ms += 10;
     }
-    let bounced = shown(&scroll);
+    assert!(scroll.stretch_distance() < 0.0);
+    assert_eq!(scroll.offset(), earlier_end);
     touching.rows.count.set(ROWS * 2);
     let positions = shown_positions(&mut touching, &scroll, ms)?;
-    assert!(positions.windows(2).all(|pair| pair[1] >= pair[0]));
-    assert!(positions.iter().all(|position| *position >= bounced));
-    assert!(bounced > earlier_end && scroll.offset() > bounced);
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert!(positions.iter().all(|position| *position == earlier_end));
+    assert_eq!(scroll.offset(), earlier_end);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     Ok(())
 }
 
@@ -71,12 +71,12 @@ fn content_that_shrinks_under_a_fling_toward_its_end_stops_the_fling_at_the_new_
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = flinging_from(&scroll, 600.dp(), 10.dp())?;
     let fewer = ROWS * 3 / 4;
-    assert!(shown(&scroll) > content_end(fewer)?);
+    assert!(scroll.offset() > content_end(fewer)?);
     touching.rows.count.set(fewer);
     let positions = shown_positions(&mut touching, &scroll, 80)?;
     let end = content_end(fewer)?;
     assert!(positions.iter().all(|position| *position == end));
-    assert_eq!((scroll.offset(), scroll.overscroll()), (end, Dp::ZERO));
+    assert_eq!((scroll.offset(), scroll.stretch_distance()), (end, 0.0));
     Ok(())
 }
 
@@ -87,13 +87,13 @@ fn content_that_shrinks_under_a_fling_toward_its_start_moves_it_on_from_the_new_
     let mut touching = flinging_from(&scroll, 600.dp(), -10.dp())?;
     let fewer = ROWS * 3 / 4;
     let end = content_end(fewer)?;
-    assert!(shown(&scroll) > end);
+    assert!(scroll.offset() > end);
     touching.rows.count.set(fewer);
     let positions = shown_positions(&mut touching, &scroll, 80)?;
     assert!(positions.iter().all(|position| *position <= end));
     assert!(positions.windows(2).all(|pair| pair[1] <= pair[0]));
     assert!(scroll.offset() < end - LIST_HEIGHT / 2.0 && scroll.offset() > Dp::ZERO);
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     Ok(())
 }
 

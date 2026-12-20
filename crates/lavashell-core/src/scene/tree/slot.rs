@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Namespaces, NodeKey, Presence, PresenceMap, Presented, SharedScope};
+use super::{EdgeStretch, Namespaces, NodeKey, Presence, PresenceMap, Presented, SharedScope};
 use crate::animation::{Animatable, Playing};
 use crate::geometry::{Axis, Point};
 use crate::scene::{Affine, fade_of_opacity};
@@ -49,7 +49,7 @@ impl<T: SlotValue> Slot<T> {
     }
 }
 
-mod sealed {
+pub(super) mod sealed {
     pub trait Sealed {}
 }
 
@@ -191,6 +191,8 @@ pub struct Group {
     pub scope: Option<SharedScope>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub translation_alignment: TranslationAlignment,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stretch: Option<Box<Slot<EdgeStretch>>>,
 }
 
 impl Default for Group {
@@ -206,6 +208,7 @@ impl Group {
             opacity: self.opacity.at(now),
             clip: self.clip.as_ref().map(|clip| clip.at(now)),
             scope: self.scope.as_ref(),
+            stretch: self.stretch.as_ref().map(|stretch| stretch.at(now)),
         }
     }
 
@@ -218,6 +221,7 @@ impl Group {
         self.transform.moves()
             || self.opacity.moves()
             || self.clip.as_ref().is_some_and(Slot::moves)
+            || self.stretch.as_deref().is_some_and(Slot::moves)
     }
 
     pub(crate) fn snaps_translation(&self) -> bool {
@@ -230,10 +234,15 @@ impl Group {
 
     fn next_change(&self, now: Duration) -> Option<Duration> {
         let clip = self.clip.as_ref().and_then(|clip| clip.next_change(now));
+        let stretch = self
+            .stretch
+            .as_ref()
+            .and_then(|stretch| stretch.next_change(now));
         [
             self.transform.next_change(now),
             self.opacity.next_change(now),
             clip,
+            stretch,
         ]
         .into_iter()
         .flatten()
@@ -247,6 +256,7 @@ pub(super) struct GroupValuesRef<'a> {
     pub opacity: f64,
     pub clip: Option<RoundedRect>,
     pub scope: Option<&'a SharedScope>,
+    pub stretch: Option<EdgeStretch>,
 }
 
 impl GroupValuesRef<'_> {
@@ -256,6 +266,7 @@ impl GroupValuesRef<'_> {
             opacity: self.opacity,
             clip: self.clip,
             scope: self.scope.cloned(),
+            stretch: self.stretch,
         }
     }
 }
@@ -267,17 +278,20 @@ impl PartialEq<GroupValues> for GroupValuesRef<'_> {
             opacity,
             clip,
             scope,
+            stretch,
         } = *self;
         let GroupValues {
             transform: other_transform,
             opacity: other_opacity,
             clip: other_clip,
             scope: other_scope,
+            stretch: other_stretch,
         } = other;
         transform == *other_transform
             && PartialEq::eq(&opacity, other_opacity)
             && clip == *other_clip
             && scope == other_scope.as_ref()
+            && stretch == *other_stretch
     }
 }
 
@@ -287,6 +301,7 @@ pub struct GroupValues {
     pub opacity: f64,
     pub clip: Option<RoundedRect>,
     pub scope: Option<SharedScope>,
+    pub stretch: Option<EdgeStretch>,
 }
 
 impl GroupValues {
@@ -303,6 +318,7 @@ impl Default for GroupValues {
             opacity: 1.0,
             clip: None,
             scope: None,
+            stretch: None,
         }
     }
 }
@@ -315,6 +331,7 @@ impl From<GroupValues> for Group {
             clip: values.clip.map(Slot::Value),
             scope: values.scope,
             translation_alignment: TranslationAlignment::Exact,
+            stretch: values.stretch.map(|stretch| Box::new(Slot::Value(stretch))),
         }
     }
 }

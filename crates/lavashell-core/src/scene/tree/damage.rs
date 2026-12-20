@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::order::{StoredGraft, StoredGroup, StoredLeaf, StoredVisitor};
 use super::slot::GroupValuesRef;
-use super::{ContentGeneration, GroupValues, NamespaceId, NodeKey, Presented, Rect, VisibleArea};
+use super::{
+    ContentGeneration, EdgeStretch, GroupValues, NamespaceId, NodeKey, Presented, Rect, VisibleArea,
+};
 use crate::geometry::Viewport;
+use crate::retained::Extent;
 use crate::units::Dp;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -230,8 +233,20 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
     fn group(&mut self, group: StoredGroup<'p>) -> Enclosing {
         let clipped = self.scope.area.clip(group.values.clip, group.world);
         let scope = group.values.scope.map(Deref::deref);
-        let output =
+        let scope_output =
             scope.and_then(|scope| clipped.filtered_output(scope, group.world, self.pixel));
+        let stretch_output = group
+            .values
+            .stretch
+            .filter(EdgeStretch::is_active)
+            .and_then(|stretch| {
+                clipped.show_extent(Extent::from(stretch.bounds), group.world, self.pixel)
+            });
+        let output = match (scope_output, stretch_output) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (Some(rect), None) | (None, Some(rect)) => Some(rect),
+            (None, None) => None,
+        };
         let enclosed = Enclosing {
             changed: self.scope.changed,
             area: clipped.scope(scope, group.world),

@@ -35,13 +35,21 @@ fn motions(changes: &[Change]) -> usize {
             Change::Insert {
                 node: Node::Group(group),
                 ..
-            } => usize::from(plays(&group.transform)) + usize::from(plays(&group.opacity)),
+            } => {
+                usize::from(plays(&group.transform))
+                    + usize::from(plays(&group.opacity))
+                    + usize::from(group.stretch.as_deref().is_some_and(plays))
+            }
             Change::SetSlot {
                 slot: SlotChange::Transform(slot),
                 ..
             } => usize::from(plays(slot)),
             Change::SetSlot {
                 slot: SlotChange::Opacity(slot),
+                ..
+            } => usize::from(plays(slot)),
+            Change::SetSlot {
+                slot: SlotChange::Stretch(Some(slot)),
                 ..
             } => usize::from(plays(slot)),
             _ => 0,
@@ -294,8 +302,10 @@ fn a_smooth_scroll_toward_the_end_plays_in_the_slot_of_the_content_clamped_to_it
         for ms in (10..=2_500).step_by(10) {
             show_frame(&mut scene, &mut view, WINDOW_SIZE, ms)?;
             passed |= animation.get() > scroll.maximum();
-            let [_root, content, ..] = &scene.groups()[..] else {
-                return Err(TestError::Absent("the root and the content as groups"));
+            let [_root, _stretch, content, ..] = &scene.groups()[..] else {
+                return Err(TestError::Absent(
+                    "the root, stretch, and content as groups",
+                ));
             };
             assert_eq!(
                 content.transform.translation,

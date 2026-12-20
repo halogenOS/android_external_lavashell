@@ -161,6 +161,10 @@ impl<T: Animatable> Playing<T> {
         self.scheduled.program()
     }
 
+    pub(crate) const fn timing(&self) -> Timing {
+        self.timing
+    }
+
     pub fn at(&self, now: Duration) -> T {
         let sample = self.scheduled.sample(self.timing.elapsed(now));
         (sample.frame.as_ref())

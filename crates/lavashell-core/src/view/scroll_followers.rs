@@ -3,49 +3,87 @@ use super::View;
 use super::moving::Moving;
 use super::output::GroupId;
 use super::sweep::Sweep;
+use crate::geometry::Rect;
 use crate::reactive::{Phase, Scope, untracked};
 use crate::scene::Affine;
-use crate::scene::tree::{Clamp, Slot, TransformMotion};
+use crate::scene::tree::{Clamp, EdgeStretch, Slot, TransformMotion};
 use crate::scroll::{ScrollSlot, ScrollState};
 use crate::ui::NodeId;
-use crate::units::Dp;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[derive(Default)]
+pub(in crate::view) struct FollowedSlots {
+    pub transforms: BTreeMap<GroupId, Slot<Affine>>,
+    pub stretches: BTreeMap<GroupId, Option<Slot<EdgeStretch>>>,
+}
+
 #[derive(Clone)]
-pub(super) struct ScrollFollower {
+pub(super) enum ScrollFollower {
+    Transform(TransformFollower),
+    Stretch(StretchFollower),
+}
+
+#[derive(Clone)]
+pub(super) struct TransformFollower {
     pub group: GroupId,
     scroll: ScrollState,
     clamp: Clamp,
-    stretch: Dp,
     pub component: Option<NodeId>,
     pub painted: Slot<Affine>,
     covers: Option<Sweep>,
 }
 
+#[derive(Clone)]
+pub(super) struct StretchFollower {
+    pub group: GroupId,
+    scroll: ScrollState,
+    bounds: Rect,
+    pub component: Option<NodeId>,
+    pub painted: Option<Slot<EdgeStretch>>,
+}
+
 impl ScrollFollower {
-    pub fn new(group: GroupId, scroll: ScrollState, clamp: Clamp, stretch: Dp) -> Self {
-        let painted = untracked(|| scroll_slot(&scroll, clamp, stretch));
-        Self {
+    pub fn transform(group: GroupId, scroll: ScrollState, clamp: Clamp) -> Self {
+        let painted = untracked(|| scroll_slot(&scroll, clamp));
+        Self::Transform(TransformFollower {
             group,
             scroll,
             clamp,
-            stretch,
             component: None,
             painted,
             covers: None,
-        }
+        })
+    }
+
+    pub fn stretch(group: GroupId, scroll: ScrollState, bounds: Rect) -> Self {
+        let painted = untracked(|| scroll.stretch_slot(bounds));
+        Self::Stretch(StretchFollower {
+            group,
+            scroll,
+            bounds,
+            component: None,
+            painted,
+        })
     }
 
     pub fn in_component(self, id: NodeId) -> Self {
-        Self {
-            component: self.component.or(Some(id)),
-            ..self
+        match self {
+            Self::Transform(follower) => Self::Transform(TransformFollower {
+                component: follower.component.or(Some(id)),
+                ..follower
+            }),
+            Self::Stretch(follower) => Self::Stretch(StretchFollower {
+                component: follower.component.or(Some(id)),
+                ..follower
+            }),
         }
     }
+}
 
+impl TransformFollower {
     fn slot(&self) -> Slot<Affine> {
-        scroll_slot(&self.scroll, self.clamp, self.stretch)
+        scroll_slot(&self.scroll, self.clamp)
     }
 
     fn unsettled(&self, slot: &Slot<Affine>) -> bool {
@@ -59,20 +97,13 @@ impl ScrollFollower {
     }
 }
 
-pub(super) fn active_clamp(scroll: &ScrollState, clamp: Clamp, stretch: Dp) -> Clamp {
-    if stretch > Dp::ZERO && scroll.passes_edges() {
-        Clamp {
-            min: clamp.min - stretch,
-            max: clamp.max + stretch,
-            ..clamp
-        }
-    } else {
-        clamp
+impl StretchFollower {
+    fn slot(&self) -> Option<Slot<EdgeStretch>> {
+        self.scroll.stretch_slot(self.bounds)
     }
 }
 
-fn scroll_slot(scroll: &ScrollState, clamp: Clamp, stretch: Dp) -> Slot<Affine> {
-    let clamp = active_clamp(scroll, clamp, stretch);
+fn scroll_slot(scroll: &ScrollState, clamp: Clamp) -> Slot<Affine> {
     match scroll.slot_state() {
         ScrollSlot::Moving(playing) => Slot::Motion(Box::new(TransformMotion::Clamp {
             offset: (*playing).clone(),
@@ -98,7 +129,7 @@ pub(super) enum Settling {
 pub(super) struct ScrollFollowers {
     groups: Vec<ScrollFollower>,
     scope: Scope,
-    slots: BTreeMap<GroupId, Slot<Affine>>,
+    slots: FollowedSlots,
     presentation: Option<Duration>,
     unsettled: bool,
 }
@@ -109,8 +140,10 @@ impl ScrollFollowers {
     }
 
     pub fn record_culling(&mut self, group: GroupId, covers: Sweep) {
-        let painted = (self.groups.iter_mut()).rfind(|follower| follower.group == group);
-        if let Some(follower) = painted {
+        let painted = (self.groups.iter_mut()).rfind(|follower| {
+            matches!(follower, ScrollFollower::Transform(follower) if follower.group == group)
+        });
+        if let Some(ScrollFollower::Transform(follower)) = painted {
             follower.covers = Some(covers);
         }
     }
@@ -146,8 +179,11 @@ impl ScrollFollowers {
     pub fn settling(&self, presentation: Presentation) -> impl Iterator<Item = Settling> + '_ {
         let presented = presentation == Presentation::New;
         self.groups.iter().filter_map(move |follower| {
+            let ScrollFollower::Transform(follower) = follower else {
+                return None;
+            };
             let slot = untracked(|| follower.slot());
-            let last = self.slots.get(&follower.group);
+            let last = self.slots.transforms.get(&follower.group);
             let stable = last.is_none_or(|last| last.moves() || presented && *last == slot);
             (follower.shows_culled_children(&slot) || follower.unsettled(&slot) && stable)
                 .then_some(match follower.component {
@@ -163,6 +199,9 @@ impl ScrollFollowers {
 
     pub fn shows_culled_children(&self) -> bool {
         self.groups.iter().any(|follower| {
+            let ScrollFollower::Transform(follower) = follower else {
+                return false;
+            };
             let slot = untracked(|| follower.slot());
             follower.shows_culled_children(&slot)
         })
@@ -173,10 +212,17 @@ impl ScrollFollowers {
     }
 
     pub fn changed_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
-        self.groups.iter().filter_map(|follower| {
-            let slot = untracked(|| follower.slot());
-            let last = self.slots.get(&follower.group);
-            (last != Some(&slot)).then_some(follower.group)
+        self.groups.iter().filter_map(|follower| match follower {
+            ScrollFollower::Transform(follower) => {
+                let slot = untracked(|| follower.slot());
+                let last = self.slots.transforms.get(&follower.group);
+                (last != Some(&slot)).then_some(follower.group)
+            }
+            ScrollFollower::Stretch(follower) => {
+                let slot = untracked(|| follower.slot());
+                let last = self.slots.stretches.get(&follower.group);
+                (last != Some(&slot)).then_some(follower.group)
+            }
         })
     }
 
@@ -184,14 +230,29 @@ impl ScrollFollowers {
         let scope = self.scope.clone();
         let groups = &self.groups;
         let slots = scope.track(Phase::Paint, || {
-            (groups.iter())
-                .map(|follower| (follower.group, follower.slot()))
-                .collect::<BTreeMap<_, _>>()
+            let mut transforms = BTreeMap::new();
+            let mut stretches = BTreeMap::new();
+            for follower in groups {
+                match follower {
+                    ScrollFollower::Transform(follower) => {
+                        let _replaced = transforms.insert(follower.group, follower.slot());
+                    }
+                    ScrollFollower::Stretch(follower) => {
+                        let _replaced = stretches.insert(follower.group, follower.slot());
+                    }
+                }
+            }
+            FollowedSlots {
+                transforms,
+                stretches,
+            }
         });
-        self.unsettled = (self.groups.iter()).any(|follower| {
-            slots
+        self.unsettled = (self.groups.iter()).any(|follower| match follower {
+            ScrollFollower::Transform(follower) => slots
+                .transforms
                 .get(&follower.group)
-                .is_some_and(|slot| follower.unsettled(slot))
+                .is_some_and(|slot| follower.unsettled(slot)),
+            ScrollFollower::Stretch(_) => false,
         });
         moving.rebind(&slots);
         self.slots = slots;
@@ -205,7 +266,7 @@ impl ScrollFollowers {
         self.scope.is_dirty() || self.shows_culled_children()
     }
 
-    pub fn slots(&self) -> &BTreeMap<GroupId, Slot<Affine>> {
+    pub fn slots(&self) -> &FollowedSlots {
         &self.slots
     }
 }

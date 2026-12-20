@@ -119,19 +119,24 @@ impl Touching {
     }
 
     fn content_shift(&self) -> Result<Dp, TestError> {
-        let [_root, content, ..] = &self.scene.groups()[..] else {
-            return Err(TestError::Absent("the root and the content as groups"));
+        let [_root, _stretch, content, ..] = &self.scene.groups()[..] else {
+            return Err(TestError::Absent(
+                "the root, stretch, and content as groups",
+            ));
         };
         Ok(content.transform.translation.y)
+    }
+
+    fn stretch_y(&self) -> Result<f64, TestError> {
+        let [_root, stretch, ..] = &self.scene.groups()[..] else {
+            return Err(TestError::Absent("the root and stretch groups"));
+        };
+        Ok(stretch.stretch.map_or(0.0, |stretch| stretch.y))
     }
 
     fn activated(&self) -> Vec<usize> {
         self.rows.activated.get()
     }
-}
-
-fn shown(scroll: &ScrollState) -> Dp {
-    scroll.offset() + scroll.overscroll()
 }
 
 fn fling_distance_at_1000_dp_per_second() -> Dp {
@@ -190,40 +195,49 @@ fn dragging_past_the_start_stretches_the_content_and_lifting_springs_it_back() -
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
     touching.swipe(-10.dp(), 10, 100)?;
-    let stretched = scroll.overscroll();
-    assert!(stretched < Dp::ZERO && stretched > -(100.dp() - SLOP));
+    let stretched = scroll.stretch_distance();
+    assert!(stretched > 0.0 && stretched <= 1.0);
     assert_eq!(scroll.offset(), Dp::ZERO);
-    assert_eq!(touching.content_shift()?, -stretched);
-    let mut shifts = Vec::new();
-    touching.settle(160, |touching| {
-        shifts.push(touching.content_shift()?);
+    assert_eq!(touching.content_shift()?, Dp::ZERO);
+    assert!(touching.stretch_y()? > 0.0);
+    let mut intensities = Vec::new();
+    touching.settle(110, |touching| {
+        assert_eq!(touching.content_shift()?, Dp::ZERO);
+        intensities.push(touching.stretch_y()?);
         Ok(())
     })?;
-    assert!(shifts.windows(2).all(|pair| pair[1] <= pair[0]));
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert!(
+        intensities
+            .windows(2)
+            .all(|pair| pair[1] <= pair[0] + 1e-12)
+    );
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert_eq!(touching.stretch_y()?, 0.0);
     assert_eq!(touching.content_shift()?, Dp::ZERO);
     Ok(())
 }
 
 #[test]
-fn a_fling_into_the_end_passes_it_and_settles_back_at_the_end() -> TestResult {
+fn a_fling_into_the_end_clamps_offset_and_absorbs_into_stretch() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
     scroll.jump_to(600.dp());
     touching.show(0)?;
     touching.swipe(10.dp(), 6, 60)?;
     let end = scroll.maximum();
-    let mut furthest = Dp::ZERO;
+    let mut strongest = 0.0_f64;
     touching.settle(70, |touching| {
         let shift = touching.content_shift()?;
-        assert_f64_within(shift.get(), -shown(&scroll).get(), FLING_ROUNDING);
-        assert!(-shift >= 600.dp() && -shift <= end + LIST_HEIGHT / 2.0);
-        assert!(scroll.overscroll() >= Dp::ZERO);
-        furthest = furthest.max(scroll.overscroll());
+        assert_f64_within(shift.get(), -scroll.offset().get(), FLING_ROUNDING);
+        assert!(-shift >= 600.dp() && -shift <= end);
+        assert!(scroll.stretch_distance() <= 0.0);
+        strongest = strongest.min(touching.stretch_y()?);
         Ok(())
     })?;
-    assert!(furthest > LIST_HEIGHT / 4.0 && furthest <= LIST_HEIGHT / 2.0);
-    assert_eq!((scroll.offset(), scroll.overscroll()), (end, Dp::ZERO));
+    assert!(strongest < -0.01);
+    assert_eq!(scroll.offset(), end);
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert_eq!(touching.stretch_y()?, 0.0);
     assert_eq!(touching.content_shift()?, -end);
     Ok(())
 }
@@ -238,7 +252,83 @@ fn with_reduced_motion_a_swipe_neither_flings_nor_stretches() -> TestResult {
     assert_eq!(scroll.offset(), 60.dp() - SLOP);
     scroll.jump_to(Dp::ZERO);
     touching.swipe(-10.dp(), 6, 60)?;
-    assert_eq!((scroll.offset(), scroll.overscroll()), (Dp::ZERO, Dp::ZERO));
+    assert_eq!(
+        (scroll.offset(), scroll.stretch_distance()),
+        (Dp::ZERO, 0.0)
+    );
+    Ok(())
+}
+
+#[test]
+fn dragging_back_while_stretched_consumes_stretch_before_scrolling_content() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
+    let from = Point::new(50.dp(), 20.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(1), from, 0)));
+    let pulled = from.offset(Dp::ZERO, SLOP + 40.dp());
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(1),
+        pulled,
+        10,
+    )));
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    assert_f64_within(scroll.stretch_distance(), 0.4, FLING_ROUNDING);
+
+    let partially_back = pulled.offset(Dp::ZERO, -25.dp());
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(1),
+        partially_back,
+        20,
+    )));
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    assert_f64_within(scroll.stretch_distance(), 0.15, FLING_ROUNDING);
+
+    let past_zero = partially_back.offset(Dp::ZERO, -35.dp());
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(1),
+        past_zero,
+        30,
+    )));
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert_f64_within(scroll.offset().get(), 20.0, FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn strong_fling_away_from_stretch_destretches_then_scrolls_content() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
+    let from = Point::new(50.dp(), 20.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(1), from, 0)));
+    let pulled = from.offset(Dp::ZERO, SLOP + 60.dp());
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(1),
+        pulled,
+        10,
+    )));
+    touching.show(10)?;
+    assert_f64_within(scroll.stretch_distance(), 0.6, FLING_ROUNDING);
+    let mut at = pulled;
+    for step in 1..=3_u64 {
+        at = at.offset(Dp::ZERO, -15.dp());
+        let ms = 10 + step * 10;
+        touching
+            .view
+            .input(InputEvent::TouchMove(finger_at_millis(touch(1), at, ms)));
+        touching.show(ms)?;
+    }
+    assert!(scroll.stretch_distance() > 0.0);
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    touching
+        .view
+        .input(InputEvent::TouchUp(finger_at_millis(touch(1), at, 40)));
+    touching.settle(50, |_| Ok(()))?;
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert!(scroll.offset() > 100.dp());
     Ok(())
 }
 
@@ -280,9 +370,12 @@ fn a_cancelled_touch_that_stretched_the_content_springs_it_back() -> TestResult 
         pulled,
         10,
     )));
-    assert!(scroll.overscroll() < Dp::ZERO);
+    assert!(scroll.stretch_distance() > 0.0);
     view.input(InputEvent::TouchCancel(touch(1)));
     touching.settle(10, |_| Ok(()))?;
-    assert_eq!((scroll.offset(), scroll.overscroll()), (Dp::ZERO, Dp::ZERO));
+    assert_eq!(
+        (scroll.offset(), scroll.stretch_distance()),
+        (Dp::ZERO, 0.0)
+    );
     Ok(())
 }

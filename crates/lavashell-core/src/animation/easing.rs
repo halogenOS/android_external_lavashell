@@ -100,6 +100,12 @@ pub(crate) struct CurveCut {
     pub slope: Finite,
 }
 
+pub(crate) struct CurveSplit {
+    pub before: Easing,
+    pub after: CubicBezier,
+    pub time: Positive,
+}
+
 impl CubicBezier {
     pub(crate) const fn checked(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<Self, EasingError> {
         let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
@@ -159,6 +165,51 @@ impl CubicBezier {
             easing,
             time,
             slope: self.slope(t),
+        }))
+    }
+
+    pub(crate) fn split_at_progress(
+        self,
+        progress: Positive,
+    ) -> Result<Option<CurveSplit>, EasingError> {
+        let t = parameter_at(self.y1, self.y2, Finite::from(progress));
+        let [Ok(time), Ok(reached)] = [
+            unit_cubic(t, self.x1, self.x2),
+            unit_cubic(t, self.y1, self.y2),
+        ]
+        .map(|end| Positive::try_new(end.get())) else {
+            return Ok(None);
+        };
+        let [Ok(rem_time), Ok(rem_reached)] = [
+            Positive::try_new((Finite::ONE - Finite::from(time)).get()),
+            Positive::try_new((Finite::ONE - Finite::from(reached)).get()),
+        ] else {
+            return Ok(None);
+        };
+        let between = |from: Finite, to: Finite| from + (to - from) * t;
+        let [q0_x, q0_y] = [self.x1 * t, self.y1 * t];
+        let [q1_x, q1_y] = [between(self.x1, self.x2), between(self.y1, self.y2)];
+        let [q2_x, q2_y] = [between(self.x2, Finite::ONE), between(self.y2, Finite::ONE)];
+        let [r0_x, r0_y] = [between(q0_x, q1_x), between(q0_y, q1_y)];
+        let [r1_x, r1_y] = [between(q1_x, q2_x), between(q1_y, q2_y)];
+        let before = Easing::cubic_bezier(
+            (q0_x / time).get(),
+            (q0_y / reached).get(),
+            (r0_x / time).get(),
+            (r0_y / reached).get(),
+        )?;
+        let time_f = Finite::from(time);
+        let reached_f = Finite::from(reached);
+        let after = Self::checked(
+            ((r1_x - time_f) / rem_time).get(),
+            ((r1_y - reached_f) / rem_reached).get(),
+            ((q2_x - time_f) / rem_time).get(),
+            ((q2_y - reached_f) / rem_reached).get(),
+        )?;
+        Ok(Some(CurveSplit {
+            before,
+            after,
+            time,
         }))
     }
 
@@ -301,6 +352,36 @@ mod tests {
         }
         let slope = whole.sample(Finite::from(cut.time)).1;
         assert_f64_within(cut.slope.get(), slope.get(), BISECTION_ROUNDING);
+        Ok(())
+    }
+
+    #[test]
+    fn a_curve_split_at_a_progress_matches_both_halves_of_the_curve() -> TestResult {
+        let Easing::CubicBezier(curve) = cubic_bezier!(0.175, 0.5, 0.35, 1.0) else {
+            return Err(crate::test_error::TestError::Absent("a cubic Bezier"));
+        };
+        let progress = Positive::try_new(0.25)?;
+        let split = curve
+            .split_at_progress(progress)?
+            .ok_or(crate::test_error::TestError::Absent("a split"))?;
+        let whole = Easing::CubicBezier(curve);
+        let after = Easing::CubicBezier(split.after);
+        let t_split = split.time.get();
+        for step in 0..=10 {
+            let along = Finite::try_new(f64::from(step) / 10.0)?;
+            let first = split.before.sample(along).0.get() * 0.25;
+            let expected_first = whole
+                .sample(Finite::try_new(along.get() * t_split)?)
+                .0
+                .get();
+            assert_f64_within(first, expected_first, BISECTION_ROUNDING);
+            let second = 0.25 + after.sample(along).0.get() * 0.75;
+            let expected_second = whole
+                .sample(Finite::try_new(t_split + along.get() * (1.0 - t_split))?)
+                .0
+                .get();
+            assert_f64_within(second, expected_second, BISECTION_ROUNDING);
+        }
         Ok(())
     }
 

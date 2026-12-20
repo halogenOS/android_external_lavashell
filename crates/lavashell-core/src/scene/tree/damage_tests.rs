@@ -79,6 +79,34 @@ fn a_moved_group_damages_its_old_and_new_mapped_bounds_and_a_removed_one_its_las
 }
 
 #[test]
+fn changing_a_group_stretch_slot_damages_its_bounds() -> TestResult {
+    let bounds = Rect::new(10.dp(), 10.dp(), 80.dp(), 60.dp());
+    let mut tree = presented([
+        insert(1, None, 0, Node::Group(Group::default())),
+        insert(
+            2,
+            Some(1),
+            0,
+            fill(Rect::new(10.dp(), 10.dp(), 20.dp(), 20.dp()))?,
+        ),
+    ])?;
+    let stretch = EdgeStretch::along(bounds, crate::geometry::Axis::Vertical, damp_stretch(0.6));
+    tree.apply([Change::SetSlot {
+        id: SceneNodeId(1),
+        slot: SlotChange::Stretch(Some(Slot::Value(stretch))),
+    }])?;
+    let expected = Rect::new(9.dp(), 9.dp(), 82.dp(), 62.dp());
+    assert_eq!(tree.damage(Duration::ZERO), Some(expected));
+    assert_eq!(tree.damage(Duration::ZERO), None);
+    tree.apply([Change::SetSlot {
+        id: SceneNodeId(1),
+        slot: SlotChange::Stretch(None),
+    }])?;
+    assert_eq!(tree.damage(Duration::ZERO), Some(expected));
+    Ok(())
+}
+
+#[test]
 fn a_rotated_packet_damages_its_mapped_footprint_only() -> TestResult {
     let turned = Affine {
         xx: 0.0,

@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::scene::Affine;
+use crate::scene::tree::EdgeStretch;
 
 fn transform_slots(changes: &[Change]) -> Vec<Slot<Affine>> {
     (changes.iter())
         .filter_map(|change| match change {
             Change::SetSlot {
                 slot: SlotChange::Transform(slot),
+                ..
+            } => Some(slot.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn stretch_slots(changes: &[Change]) -> Vec<Option<Slot<EdgeStretch>>> {
+    (changes.iter())
+        .filter_map(|change| match change {
+            Change::SetSlot {
+                slot: SlotChange::Stretch(slot),
                 ..
             } => Some(slot.clone()),
             _ => None,
@@ -102,7 +115,65 @@ fn a_multi_frame_touch_drag_and_fling_updates_only_the_scroll_slot_without_compo
     assert!(!view.needs_compose());
     assert!(view.needs_slot_update());
     let fling = frame(&mut scene, &mut view, WINDOW_SIZE, 40)?;
+    assert_eq!(fling.len(), 2);
+    assert_eq!(motions(&fling), 2);
+    assert_eq!(transform_slots(&fling).len(), 1);
+    assert_eq!(stretch_slots(&fling).len(), 1);
+    assert!(!view.needs_frame());
+    assert_unchanged_work(before, view.stats());
+
+    let edge_rest = view.next_deadline().required("the edge hit deadline")?;
+    let edge_rest_ms = edge_rest.as_secs() * 1_000 + u64::from(edge_rest.subsec_millis());
+    let reached_edge = frame(&mut scene, &mut view, WINDOW_SIZE, edge_rest_ms + 1)?;
+    assert_eq!(reached_edge.len(), 1);
+    assert!(transform_slots(&reached_edge) == [translated(-100.dp())]);
+    assert_eq!(motions(&reached_edge), 0);
+    assert!(!view.needs_frame());
+    assert_unchanged_work(before, view.stats());
+
+    let stretch_rest = view
+        .next_deadline()
+        .required("the stretch absorb rest deadline")?;
+    let stretch_rest_ms = stretch_rest.as_secs() * 1_000 + u64::from(stretch_rest.subsec_millis());
+    let settled = frame(&mut scene, &mut view, WINDOW_SIZE, stretch_rest_ms + 1)?;
+    assert_eq!(settled.len(), 1);
+    assert!(stretch_slots(&settled) == [None]);
+    assert_eq!(motions(&settled), 0);
+    assert!(!view.needs_frame());
+    assert_eq!(view.next_deadline(), None);
+    assert_unchanged_work(before, view.stats());
+    Ok(())
+}
+
+#[test]
+fn an_in_bounds_fling_updates_only_the_transform_slot_without_stretch() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let mut scene = Scene::default();
+    let mut view = scrollable_rows(&scroll, 5, &[]);
+    show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
+    let before = view.stats();
+
+    view.input(InputEvent::TouchDown(finger_at_millis(
+        touch(1),
+        Point::new(50.dp(), 80.dp()),
+        0,
+    )));
+    for (ms, y) in [(10, 69.dp()), (20, 66.dp()), (30, 63.dp())] {
+        view.input(InputEvent::TouchMove(finger_at_millis(
+            touch(1),
+            Point::new(50.dp(), y),
+            ms,
+        )));
+        let _changes = frame(&mut scene, &mut view, WINDOW_SIZE, ms)?;
+    }
+    view.input(InputEvent::TouchUp(finger_at_millis(
+        touch(1),
+        Point::new(50.dp(), 63.dp()),
+        35,
+    )));
+    let fling = frame(&mut scene, &mut view, WINDOW_SIZE, 40)?;
     assert_eq!(fling.len(), 1);
+    assert!(stretch_slots(&fling).is_empty());
     assert_eq!(motions(&fling), 1);
     assert!(!view.needs_frame());
     assert_unchanged_work(before, view.stats());
@@ -283,9 +354,9 @@ fn wheel_scrolling_past_the_end_clamps_without_overscroll_or_jump_on_drag_or_gro
         delta: Point::new(Dp::ZERO, 150.dp()),
     });
     assert_eq!(scroll.offset(), 100.dp());
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     let _slot_changes = frame(&mut scene, &mut view, WINDOW_SIZE, 10)?;
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
 
     view.input(InputEvent::TouchDown(finger_at_millis(
         touch(1),
@@ -297,7 +368,7 @@ fn wheel_scrolling_past_the_end_clamps_without_overscroll_or_jump_on_drag_or_gro
         Point::new(50.dp(), 68.dp()),
         30,
     )));
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     assert_eq!(scroll.offset(), 90.dp());
     view.input(InputEvent::TouchUp(finger_at_millis(
         touch(1),
@@ -307,11 +378,11 @@ fn wheel_scrolling_past_the_end_clamps_without_overscroll_or_jump_on_drag_or_gro
 
     scroll.jump_to(500.dp());
     assert_eq!(scroll.offset(), 100.dp());
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     rows.set(10);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 40)?;
     assert_eq!(scroll.offset(), 100.dp());
-    assert_eq!(scroll.overscroll(), Dp::ZERO);
+    assert_eq!(scroll.stretch_distance(), 0.0);
     Ok(())
 }
 
@@ -441,15 +512,18 @@ fn overscroll_stretch_and_rebound_run_through_scroll_slots_without_composing() -
         Point::new(50.dp(), 60.dp()),
         10,
     )));
-    assert!(scroll.overscroll() < Dp::ZERO);
+    assert!(scroll.stretch_distance() > 0.0);
+    assert_eq!(scroll.offset(), Dp::ZERO);
     assert!(!view.needs_compose());
     assert!(view.needs_slot_update());
     let stretched = frame(&mut scene, &mut view, WINDOW_SIZE, 10)?;
     assert_eq!(stretched.len(), 1);
-    let [Slot::Value(affine)] = transform_slots(&stretched)[..] else {
+    assert!(transform_slots(&stretched).is_empty());
+    let [Some(Slot::Value(edge_stretch))] = stretch_slots(&stretched)[..] else {
         return Err(TestError::Absent("one stretched value slot"));
     };
-    assert!(affine.translation.y > Dp::ZERO);
+    assert!(edge_stretch.y > 0.0);
+    assert_eq!(edge_stretch.x, 0.0);
     assert_unchanged_work(before, view.stats());
 
     view.input(InputEvent::TouchUp(finger_at_millis(
@@ -462,6 +536,19 @@ fn overscroll_stretch_and_rebound_run_through_scroll_slots_without_composing() -
     let rebound = frame(&mut scene, &mut view, WINDOW_SIZE, 25)?;
     assert_eq!(rebound.len(), 1);
     assert_eq!(motions(&rebound), 1);
+    assert!(!view.needs_frame());
+    assert_unchanged_work(before, view.stats());
+
+    let rest = view
+        .next_deadline()
+        .required("the stretch spring rest deadline")?;
+    let rest_ms = rest.as_secs() * 1_000 + u64::from(rest.subsec_millis());
+    let settled = frame(&mut scene, &mut view, WINDOW_SIZE, rest_ms + 1)?;
+    assert_eq!(settled.len(), 1);
+    assert!(stretch_slots(&settled) == [None]);
+    assert_eq!(motions(&settled), 0);
+    assert!(!view.needs_frame());
+    assert_eq!(view.next_deadline(), None);
     assert_unchanged_work(before, view.stats());
     Ok(())
 }

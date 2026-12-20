@@ -260,7 +260,7 @@ impl View {
                         culling: presented.culling,
                         target_slot,
                     };
-                    self.place_painting(target, reprojected, text);
+                    self.place_painting(target, *reprojected, text);
                     self.close_outer_layers(outer);
                     if inlined_in_parent {
                         self.painting.inline_depth -= 1;

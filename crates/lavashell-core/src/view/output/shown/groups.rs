@@ -101,6 +101,7 @@ impl Shown {
             group.clip.as_ref(),
             group.scope.as_ref(),
             group.translation_alignment,
+            group.stretch.as_deref(),
         );
         for slot in slots {
             self.change(Change::SetSlot { id, slot }, sink)?;
@@ -125,6 +126,7 @@ impl Shown {
                 let transform = Slot::Value(values.transform);
                 let opacity = Slot::Value(values.opacity);
                 let clip = values.clip.map(Slot::Value);
+                let stretch = values.stretch.map(Slot::Value);
                 diff_group_slots(
                     shown,
                     &transform,
@@ -132,6 +134,7 @@ impl Shown {
                     clip.as_ref(),
                     values.scope.as_ref(),
                     TranslationAlignment::Exact,
+                    stretch.as_ref(),
                 )
             },
             sink,
@@ -159,6 +162,7 @@ impl Shown {
                     group.clip.as_ref(),
                     group.scope.as_ref(),
                     group.translation_alignment,
+                    group.stretch.as_deref(),
                 )
             },
             sink,

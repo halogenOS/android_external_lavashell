@@ -254,10 +254,10 @@ fn stretching_past_the_start_keeps_every_shown_row_painted() -> TestResult {
     let mut scene = Scene::default();
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
     swipe(&mut view, &mut scene, -10.dp(), 10)?;
-    assert!(list.scroll.overscroll() < Dp::ZERO);
+    assert!(list.scroll.stretch_distance() > 0.0);
     assert_covered_while_the_renderer_plays(&mut scene, 110)?;
     settle(&mut scene, &mut view, 110)?;
-    assert_eq!(list.scroll.overscroll(), Dp::ZERO);
+    assert_eq!(list.scroll.stretch_distance(), 0.0);
     Ok(())
 }
 
@@ -270,10 +270,10 @@ fn stretching_past_the_end_keeps_every_shown_row_painted() -> TestResult {
     list.scroll.jump_to(ROW * f64::from(ROWS) - LENGTH);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
     swipe(&mut view, &mut scene, 10.dp(), 10)?;
-    assert!(list.scroll.overscroll() > Dp::ZERO);
+    assert!(list.scroll.stretch_distance() < 0.0);
     assert_covered_while_the_renderer_plays(&mut scene, 110)?;
     settle(&mut scene, &mut view, 110)?;
-    assert_eq!(list.scroll.overscroll(), Dp::ZERO);
+    assert_eq!(list.scroll.stretch_distance(), 0.0);
     Ok(())
 }
 

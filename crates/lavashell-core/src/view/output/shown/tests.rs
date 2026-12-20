@@ -105,7 +105,7 @@ struct Consumer {
 impl Consumer {
     fn show(&mut self, items: &[Painted]) -> Result<Vec<Received>, FrameError<TestSinkError>> {
         self.shown.retarget(Some(self.sink.id()));
-        let followed = BTreeMap::new();
+        let followed = FollowedSlots::default();
         let component_slots = ComponentSlots::default();
         let canvases = RetainedCanvases::default();
         self.shown.update(
@@ -340,7 +340,7 @@ fn a_failed_change_forgets_the_scene_and_the_next_update_inserts_all_of_it() -> 
         node: Node::Group(Group::default()),
     };
     consumer.shown.tree.apply_change(SceneTree::ROOT, planted)?;
-    let followed = BTreeMap::new();
+    let followed = FollowedSlots::default();
     let component_slots = ComponentSlots::default();
     let canvases = RetainedCanvases::default();
     let failed = consumer.shown.update(

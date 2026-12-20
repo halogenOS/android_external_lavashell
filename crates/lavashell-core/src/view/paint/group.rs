@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::animation::{Animatable, Animation, Playing};
-use crate::scene::tree::{Group, Slot, SlotValue, TranslationAlignment};
+use crate::scene::tree::{EdgeStretch, Group, Slot, SlotValue, TranslationAlignment};
 use crate::scene::{Affine, DrawCommand, Transform};
 use crate::view::View;
 use crate::view::moving::GroupMotion;
 use crate::view::output::{Canvas, GroupId, GroupSlots, Painted, Scope};
 use crate::view::paint::PaintOutput;
-use crate::view::scroll_followers::ScrollFollower;
+use crate::view::scroll_followers::{ScrollFollower, StretchFollower, TransformFollower};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
@@ -130,6 +130,7 @@ impl View {
             clip: None,
             scope: None,
             translation_alignment,
+            stretch: None,
         };
         self.painting.canvas.open_group(id, group);
         OpenGroup(opened)
@@ -149,6 +150,7 @@ impl View {
             clip: None,
             scope: None,
             translation_alignment: TranslationAlignment::Exact,
+            stretch: None,
         };
         self.painting.canvas.open_group(id, group);
         OpenGroup(opened)
@@ -156,7 +158,7 @@ impl View {
 
     pub(in crate::view) fn open_follower(
         &mut self,
-        follower: ScrollFollower,
+        follower: TransformFollower,
         outer: Transform,
     ) -> OpenGroup {
         let now = self.motion.now();
@@ -168,9 +170,49 @@ impl View {
             clip: None,
             scope: None,
             translation_alignment: TranslationAlignment::Pixel,
+            stretch: None,
         };
         self.painting.canvas.open_group(follower.group, group);
-        self.followers.push(follower);
+        self.followers.push(ScrollFollower::Transform(follower));
+        OpenGroup(opened)
+    }
+
+    pub(in crate::view) fn open_stretch_follower(
+        &mut self,
+        follower: StretchFollower,
+        outer: Transform,
+    ) -> OpenGroup {
+        let opened =
+            (self.routing.moving).follow_stretch(follower.group, outer, follower.painted.as_ref());
+        let group = Group {
+            transform: Slot::Value(Affine::IDENTITY),
+            opacity: Slot::Value(1.0),
+            clip: None,
+            scope: None,
+            translation_alignment: TranslationAlignment::Exact,
+            stretch: follower.painted.clone().map(Box::new),
+        };
+        self.painting.canvas.open_group(follower.group, group);
+        self.followers.push(ScrollFollower::Stretch(follower));
+        OpenGroup(opened)
+    }
+
+    pub(in crate::view) fn open_stretch_group(
+        &mut self,
+        id: GroupId,
+        stretch: Option<EdgeStretch>,
+        outer: Transform,
+    ) -> OpenGroup {
+        let opened = (self.routing.moving).open_stretch(id, outer, stretch);
+        let group = Group {
+            transform: Slot::Value(Affine::IDENTITY),
+            opacity: Slot::Value(1.0),
+            clip: None,
+            scope: None,
+            translation_alignment: TranslationAlignment::Exact,
+            stretch: stretch.map(|stretch| Box::new(Slot::Value(stretch))),
+        };
+        self.painting.canvas.open_group(id, group);
         OpenGroup(opened)
     }
 

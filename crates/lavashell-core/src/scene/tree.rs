@@ -26,6 +26,7 @@ mod slot;
 #[cfg(test)]
 mod slot_tests;
 mod snapshot;
+mod stretch;
 #[cfg(test)]
 pub(super) mod test_changes;
 #[cfg(test)]
@@ -50,6 +51,10 @@ pub use slot::{
     Clamp, Group, GroupValues, Slot, SlotMotion, SlotValue, TransformMotion, TranslationAlignment,
 };
 pub use snapshot::SceneSnapshot;
+pub use stretch::{
+    EdgeStretch, EdgeStretchMotion, INTERPOLATION_STRENGTH, NON_ZERO_EPSILON, StretchCurve,
+    StretchSpring, damp_stretch,
+};
 pub use visibility::VisibleArea;
 
 use crate::geometry::Rect;

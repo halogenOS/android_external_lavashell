@@ -9,8 +9,8 @@ use crate::scroll::ScrollState;
 use crate::shape::{Corners, Radius};
 use crate::units::Dp;
 use crate::view::output::{GroupId, Scope};
-use crate::view::scroll::base_content_clamp;
-use crate::view::scroll_followers::{ScrollFollower, active_clamp};
+use crate::view::scroll::content_clamp;
+use crate::view::scroll_followers::{ScrollFollower, TransformFollower};
 use crate::view::sweep::Sweep;
 use crate::view::{HitClip, View};
 use std::borrow::Cow;
@@ -23,37 +23,25 @@ pub(super) struct Scrolled {
 
 enum ScrolledSlot {
     Painted(Slot<Affine>),
-    Follows(ScrollFollower),
+    Follows(TransformFollower),
 }
 
 impl Scrolled {
-    fn of(
-        group: GroupId,
-        state: &ScrollState,
-        clamp: Clamp,
-        stretch: Dp,
-        playback: Playback,
-    ) -> Self {
+    fn of(group: GroupId, state: &ScrollState, clamp: Clamp, playback: Playback) -> Self {
         if playback == Playback::InSlot {
-            let (offset, active) = untracked(|| {
-                (
-                    state.unclamped_offset(),
-                    active_clamp(state, clamp, stretch),
-                )
-            });
+            let offset = untracked(|| state.unclamped_offset());
+            let ScrollFollower::Transform(follower) =
+                ScrollFollower::transform(group, state.clone(), clamp)
+            else {
+                return Self::value(clamp, offset);
+            };
             return Self {
-                slot: ScrolledSlot::Follows(ScrollFollower::new(
-                    group,
-                    state.clone(),
-                    clamp,
-                    stretch,
-                )),
+                slot: ScrolledSlot::Follows(follower),
                 axis: clamp.axis,
-                shift: active.translation(offset),
+                shift: clamp.translation(offset),
             };
         }
-        let active = active_clamp(state, clamp, stretch);
-        Self::value(active, state.unclamped_offset())
+        Self::value(clamp, state.unclamped_offset())
     }
 
     pub fn following(group: GroupId, scroll: &ScrollState, travel: Dp, playback: Playback) -> Self {
@@ -64,7 +52,7 @@ impl Scrolled {
             axis: scroll.axis(),
             scale: if max > Dp::ZERO { travel / max } else { 0.0 },
         };
-        Self::of(group, scroll, clamp, Dp::ZERO, playback)
+        Self::of(group, scroll, clamp, playback)
     }
 
     fn value(clamp: Clamp, offset: Dp) -> Self {
@@ -116,13 +104,39 @@ impl View {
 
     pub(super) fn scroll_content(&mut self, index: usize, playback: Playback) -> Option<Scrolled> {
         let node = &self.nodes[index];
-        let (clamp, stretch) = base_content_clamp(node, &self.layout[index])?;
+        let clamp = content_clamp(node, &self.layout[index])?;
         let group = GroupId::Content(node.id);
         let state = self.scroll_state(index).cloned();
         Some(match state {
-            Some(state) => Scrolled::of(group, &state, clamp, stretch, playback),
+            Some(state) => Scrolled::of(group, &state, clamp, playback),
             None => Scrolled::value(clamp, Dp::ZERO),
         })
+    }
+
+    pub(super) fn open_stretch(
+        &mut self,
+        index: usize,
+        viewport: Rect,
+        transform: Transform,
+        playback: Playback,
+    ) -> Option<OpenGroup> {
+        let node = &self.nodes[index];
+        let state = self.scroll_state(index)?.clone();
+        let group = GroupId::Stretch(node.id);
+        match playback {
+            Playback::InSlot => {
+                let ScrollFollower::Stretch(follower) =
+                    ScrollFollower::stretch(group, state, viewport)
+                else {
+                    return None;
+                };
+                Some(self.open_stretch_follower(follower, transform))
+            }
+            Playback::PerFrame => {
+                let stretch = state.stretch_value(viewport);
+                Some(self.open_stretch_group(group, stretch, transform))
+            }
+        }
     }
 
     pub(super) fn clip_scope(

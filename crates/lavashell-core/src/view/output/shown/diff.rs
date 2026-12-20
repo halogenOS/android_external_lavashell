@@ -3,8 +3,8 @@ use super::super::{GroupId, PaintedLeaf};
 use crate::retained::UnbalancedRestore;
 use crate::scene::Affine;
 use crate::scene::tree::{
-    Content, Group, NamespaceId, NodeKey, Packet, SceneNodeId, SceneTree, SharedScope, Slot,
-    SlotChange, TranslationAlignment,
+    Content, EdgeStretch, Group, NamespaceId, NodeKey, Packet, SceneNodeId, SceneTree, SharedScope,
+    Slot, SlotChange, TranslationAlignment,
 };
 use crate::shape::RoundedRect;
 use crate::ui::NodeId;
@@ -125,6 +125,7 @@ pub(super) fn diff_group_slots(
     clip: Option<&Slot<RoundedRect>>,
     scope: Option<&SharedScope>,
     translation_alignment: TranslationAlignment,
+    stretch: Option<&Slot<EdgeStretch>>,
 ) -> Vec<SlotChange> {
     let mut slots = Vec::new();
     if shown.transform != *transform {
@@ -141,6 +142,9 @@ pub(super) fn diff_group_slots(
     }
     if shown.translation_alignment != translation_alignment {
         slots.push(SlotChange::TranslationAlignment(translation_alignment));
+    }
+    if shown.stretch.as_deref() != stretch {
+        slots.push(SlotChange::Stretch(stretch.cloned()));
     }
     slots
 }
