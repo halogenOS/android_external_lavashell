@@ -55,7 +55,7 @@ enum EntryFenceState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameCompletion {
     None,
-    FirstFrameSignaled(SubmissionId),
+    FrameSignaled,
     Verified,
 }
 
@@ -132,18 +132,15 @@ impl DeviceQueue {
         matches!(self.frame_completion, FrameCompletion::Verified)
     }
 
-    fn note_frame_submission_completed(&mut self, id: SubmissionId) {
-        if self.lost {
-            return;
+    fn note_frame_submission_signaled(&mut self) {
+        if !self.lost && self.frame_completion == FrameCompletion::None {
+            self.frame_completion = FrameCompletion::FrameSignaled;
         }
-        match self.frame_completion {
-            FrameCompletion::None => {
-                self.frame_completion = FrameCompletion::FirstFrameSignaled(id);
-            }
-            FrameCompletion::FirstFrameSignaled(first_id) if id != first_id => {
-                self.frame_completion = FrameCompletion::Verified;
-            }
-            FrameCompletion::FirstFrameSignaled(_) | FrameCompletion::Verified => {}
+    }
+
+    fn note_commands_accepted(&mut self) {
+        if !self.lost && self.frame_completion == FrameCompletion::FrameSignaled {
+            self.frame_completion = FrameCompletion::Verified;
         }
     }
 
@@ -163,7 +160,7 @@ impl DeviceQueue {
                 self.watched_outcomes.get(&id),
                 Some(WatchedOutcome::Completed(_))
             ) {
-                self.note_frame_submission_completed(id);
+                self.note_frame_submission_signaled();
             } else {
                 self.frame_submissions.extend([id]);
             }
@@ -199,7 +196,7 @@ impl DeviceQueue {
             match event {
                 WaiterEvent::Completed { id, signaled_at } => {
                     if !self.lost && self.frame_submissions.remove(&id) {
-                        self.note_frame_submission_completed(id);
+                        self.note_frame_submission_signaled();
                     }
                     if self.active_watched.contains(&id) {
                         self.watched_outcomes
@@ -302,7 +299,7 @@ impl DeviceQueue {
             && let Some(id) = fence.submission_id()
             && self.frame_submissions.remove(&id)
         {
-            self.note_frame_submission_completed(id);
+            self.note_frame_submission_signaled();
         }
         if let Err(error) = &status {
             self.observe_error(error);
@@ -328,7 +325,7 @@ impl DeviceQueue {
             && let Some(id) = fence.submission_id()
             && self.frame_submissions.remove(&id)
         {
-            self.note_frame_submission_completed(id);
+            self.note_frame_submission_signaled();
         }
         if let Err(error) = &waited {
             self.observe_error(error);
@@ -356,6 +353,9 @@ impl DeviceQueue {
                 .queue_submit(self.raw, std::slice::from_ref(info), fence.handle())
         };
         self.observe_result(result).map_err(Error::Submit)?;
+        if info.command_buffer_count > 0 {
+            self.note_commands_accepted();
+        }
         self.watch_fence(fence);
         Ok(())
     }
@@ -1104,10 +1104,7 @@ impl DeviceQueue {
         self.active_watched.clear();
         self.frame_submissions.clear();
         self.watched_outcomes.clear();
-        if matches!(
-            self.frame_completion,
-            FrameCompletion::FirstFrameSignaled(_)
-        ) {
+        if self.frame_completion == FrameCompletion::FrameSignaled {
             self.frame_completion = FrameCompletion::None;
         }
         for pending in self.unsubmitted_semaphores.drain(..) {

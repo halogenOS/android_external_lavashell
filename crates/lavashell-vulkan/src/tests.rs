@@ -87,6 +87,8 @@ pub(crate) enum TestError {
     NoSwapchainImage,
     #[error("the number of memory heaps does not fit the size of a list")]
     HeapCount(#[source] TryFromIntError),
+    #[error("a submission of a test has no id")]
+    NoSubmissionId,
 }
 
 struct InstanceMessages {
