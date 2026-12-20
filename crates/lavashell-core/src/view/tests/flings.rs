@@ -379,3 +379,25 @@ fn a_cancelled_touch_that_stretched_the_content_springs_it_back() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn dragging_and_flinging_non_scrollable_content_produces_zero_stretch() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
+    touching.rows.count.set(2);
+    touching.show(0)?;
+    assert_eq!(scroll.maximum(), Dp::ZERO);
+
+    touching.swipe(-10.dp(), 6, 60)?;
+    assert_eq!(
+        (scroll.offset(), scroll.stretch_distance()),
+        (Dp::ZERO, 0.0)
+    );
+    assert_eq!(touching.stretch_y()?, 0.0);
+    touching.settle(70, |touching| {
+        assert_eq!(scroll.stretch_distance(), 0.0);
+        assert_eq!(touching.stretch_y()?, 0.0);
+        Ok(())
+    })?;
+    Ok(())
+}

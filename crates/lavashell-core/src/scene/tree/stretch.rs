@@ -19,7 +19,7 @@ const ON_ABSORB_VELOCITY_ADJUSTMENT: f64 = 13.0;
 const LINEAR_VELOCITY_TAKE_OVER: Px = Px::new(200.0);
 const LINEAR_DISTANCE_TAKE_OVER: Px = Px::new(8.0);
 const VELOCITY_THRESHOLD: Px = Px::new(0.01);
-const VALUE_THRESHOLD: Px = Px::new(0.001);
+pub(crate) const VALUE_THRESHOLD: Px = Px::new(0.001);
 const BISECTION_STEPS: u8 = 64;
 
 #[must_use]
@@ -130,13 +130,19 @@ fn inverse_map_coord(coord: Dp, min: Dp, size: Dp, intensity: f64) -> Dp {
     min + size * mapped
 }
 
-fn forward_map_normalized(x: f64, s: f64) -> f64 {
+fn forward_map_positive(x: f64, intensity: f64) -> f64 {
+    let one_plus = 1.0 + intensity;
+    let remaining = 1.0 - INTERPOLATION_STRENGTH;
+    (x * one_plus * one_plus)
+        / (1.0 + remaining * intensity + INTERPOLATION_STRENGTH * x * intensity * one_plus)
+}
+
+fn forward_map_normalized(x: f64, intensity: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
-    let u = if s > 0.0 {
-        (x * s * s + 2.0 * x * s + x) / (1.0 + 0.3 * s + 0.7 * x * s * s + 0.7 * x * s)
+    let u = if intensity > 0.0 {
+        forward_map_positive(x, intensity)
     } else {
-        (0.3 * s * s - 0.3 * x * s * s + 1.3 * x * s - s - x)
-            / (0.7 * x * s * s - 0.7 * x * s - 0.7 * s * s + s - 1.0)
+        1.0 - forward_map_positive(1.0 - x, -intensity)
     };
     u.clamp(0.0, 1.0)
 }
@@ -164,16 +170,16 @@ fn forward_map_span(start: Dp, end: Dp, min: Dp, size: Dp, intensity: f64) -> (D
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct StretchSpring {
-    pub delay: Duration,
-    pub duration: Duration,
-    pub sign: f64,
-    pub viewport: f64,
-    pub initial_position: f64,
-    pub initial_velocity: f64,
-    pub clamp_at: Option<f64>,
-    pub takeover_at: Option<f64>,
-    pub takeover_position: f64,
-    pub linear_velocity: f64,
+    delay: Duration,
+    duration: Duration,
+    sign: f64,
+    viewport: f64,
+    initial_position: f64,
+    initial_velocity: f64,
+    clamp_at: Option<f64>,
+    takeover_at: Option<f64>,
+    takeover_position: f64,
+    linear_velocity: f64,
 }
 
 impl StretchSpring {
@@ -279,6 +285,16 @@ impl StretchSpring {
             spring_eval(q0, u0, phase_t).0.clamp(0.0, self.viewport)
         };
         self.sign * (q / self.viewport).clamp(0.0, 1.0)
+    }
+
+    #[must_use]
+    pub const fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    #[must_use]
+    pub const fn duration(&self) -> Duration {
+        self.duration
     }
 
     #[must_use]
@@ -531,3 +547,6 @@ impl SlotMotion<EdgeStretch> for EdgeStretchMotion {
         Some(self.timing.start.max(now))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -54,8 +54,22 @@ impl MovingGroup {
 }
 
 struct StretchCache {
+    index_of: BTreeMap<GroupId, usize>,
+    parent_index: Vec<Option<usize>>,
     own_shown: Vec<Affine>,
-    shown_stretch: BTreeMap<GroupId, EdgeStretch>,
+    own_stretch: Vec<Option<EdgeStretch>>,
+}
+
+impl StretchCache {
+    fn chain_of(&self, group: Option<GroupId>) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut current = group.and_then(|id| self.index_of.get(&id).copied());
+        while let Some(index) = current {
+            chain.push(index);
+            current = self.parent_index[index];
+        }
+        chain
+    }
 }
 
 pub(super) struct Moving {
@@ -354,14 +368,16 @@ impl Moving {
         } else {
             Vec::new()
         };
-        let mut shown_stretch = BTreeMap::new();
+        let mut own_stretch = if has_stretch {
+            Vec::with_capacity(self.groups.len())
+        } else {
+            Vec::new()
+        };
+        let mut any_active_stretch = false;
         for group in &self.groups {
             let parent = (group.parent).map_or(Affine::IDENTITY, |parent| self.shown[&parent]);
             let shown = group.shown_at(now);
-            if has_stretch {
-                own_shown.push(shown);
-            }
-            let _none_after_the_clear = self.shown.insert(group.id, compose(parent, shown));
+            self.shown.extend([(group.id, compose(parent, shown))]);
             let parent_follower =
                 (group.parent).map_or(Affine::IDENTITY, |parent| self.follower_shown[&parent]);
             let own_follower = if group.follower {
@@ -369,37 +385,40 @@ impl Moving {
             } else {
                 Affine::IDENTITY
             };
-            let _none_after_the_clear = self
-                .follower_shown
-                .insert(group.id, compose(parent_follower, own_follower));
-            if let Some(stretch) = group.stretch_at(now) {
-                let _none_after_the_clear = shown_stretch.insert(group.id, stretch);
+            self.follower_shown
+                .extend([(group.id, compose(parent_follower, own_follower))]);
+            if has_stretch {
+                own_shown.push(shown);
+                let stretch = group.stretch_at(now);
+                any_active_stretch |= stretch.is_some();
+                own_stretch.push(stretch);
             }
         }
-        self.stretch_cache = (!shown_stretch.is_empty()).then(|| {
-            Box::new(StretchCache {
-                own_shown,
-                shown_stretch,
-            })
-        });
-    }
-
-    fn chain_of(&self, mut group: Option<GroupId>) -> Vec<usize> {
-        let mut chain = Vec::new();
-        while let Some(id) = group {
-            let Some((index, entry)) = self
+        self.stretch_cache = any_active_stretch.then(|| {
+            let index_of: BTreeMap<GroupId, usize> = self
                 .groups
                 .iter()
                 .enumerate()
-                .rev()
-                .find(|(_, entry)| entry.id == id)
-            else {
-                break;
-            };
-            chain.push(index);
-            group = entry.parent;
-        }
-        chain
+                .map(|(index, group)| (group.id, index))
+                .collect();
+            let parent_index = self
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(index, group)| {
+                    group
+                        .parent
+                        .and_then(|parent| index_of.get(&parent).copied())
+                        .filter(|&parent_idx| parent_idx < index)
+                })
+                .collect();
+            Box::new(StretchCache {
+                index_of,
+                parent_index,
+                own_shown,
+                own_stretch,
+            })
+        });
     }
 
     pub fn painted(&self, group: Option<GroupId>, at: Point) -> Point {
@@ -412,16 +431,14 @@ impl Moving {
             }
             return shown.inverse().map_or(at, |inverse| inverse.map_point(at));
         };
-        let chain = self.chain_of(group);
+        let chain = cache.chain_of(group);
         let mut point = at;
         for &index in chain.iter().rev() {
-            let id = self.groups[index].id;
-            if let Some(stretch) = cache.shown_stretch.get(&id) {
+            if let Some(stretch) = cache.own_stretch[index] {
                 point = stretch.map_screen_to_content(point);
             }
-            if let Some(&delta) = cache.own_shown.get(index)
-                && delta != Affine::IDENTITY
-            {
+            let delta = cache.own_shown[index];
+            if delta != Affine::IDENTITY {
                 let Some(inverse) = delta.inverse() else {
                     return at;
                 };
@@ -441,16 +458,14 @@ impl Moving {
             }
             return shown.map_rect(rect);
         };
-        let chain = self.chain_of(group);
+        let chain = cache.chain_of(group);
         let mut rect = rect;
         for &index in &chain {
-            if let Some(&delta) = cache.own_shown.get(index)
-                && delta != Affine::IDENTITY
-            {
+            let delta = cache.own_shown[index];
+            if delta != Affine::IDENTITY {
                 rect = delta.map_rect(rect);
             }
-            let id = self.groups[index].id;
-            if let Some(stretch) = cache.shown_stretch.get(&id) {
+            if let Some(stretch) = cache.own_stretch[index] {
                 rect = stretch.map_content_rect_to_screen(rect);
             }
         }
@@ -468,19 +483,16 @@ impl Moving {
             }
             return shown.map_rect(rect);
         };
-        let chain = self.chain_of(group);
+        let chain = cache.chain_of(group);
         let mut rect = rect;
         for &index in &chain {
-            let entry = &self.groups[index];
-            if !entry.follower {
-                continue;
+            if self.groups[index].follower {
+                let delta = cache.own_shown[index];
+                if delta != Affine::IDENTITY {
+                    rect = delta.map_rect(rect);
+                }
             }
-            if let Some(&delta) = cache.own_shown.get(index)
-                && delta != Affine::IDENTITY
-            {
-                rect = delta.map_rect(rect);
-            }
-            if let Some(stretch) = cache.shown_stretch.get(&entry.id) {
+            if let Some(stretch) = cache.own_stretch[index] {
                 rect = stretch.map_content_rect_to_screen(rect);
             }
         }
@@ -590,5 +602,29 @@ mod tests {
         let mapped = moving.painted(Some(content_id), hit);
         assert!(mapped.y < 40.dp());
         assert_eq!(mapped, stretch.map_screen_to_content(hit));
+    }
+
+    #[test]
+    fn per_frame_stretch_group_is_applied_by_shown_follower() {
+        let bounds = Rect::new(0.dp(), 0.dp(), 100.dp(), 100.dp());
+        let stretch = EdgeStretch::along(bounds, Axis::Vertical, damp_stretch(1.0));
+        let stretch_id = GroupId::Stretch(NodeId(1));
+        let content_id = GroupId::Content(NodeId(1));
+        let mut moving = Moving::default();
+        let stretch_open = moving.open_stretch(stretch_id, Transform::IDENTITY, Some(stretch));
+        let content_open = moving.open(
+            content_id,
+            Transform::IDENTITY,
+            &Slot::Value(Affine::IDENTITY),
+            Duration::ZERO,
+        );
+        moving.close(content_open);
+        moving.close(stretch_open);
+        moving.present(Duration::ZERO);
+
+        let row = Rect::new(0.dp(), 0.dp(), 100.dp(), 40.dp());
+        let expected = stretch.map_content_rect_to_screen(row);
+        assert_eq!(moving.shown(Some(stretch_id), row), expected);
+        assert_eq!(moving.shown_follower(Some(stretch_id), row), expected);
     }
 }

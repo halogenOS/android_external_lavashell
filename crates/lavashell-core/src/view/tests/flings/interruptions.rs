@@ -110,7 +110,7 @@ fn a_smooth_scroll_during_a_fling_moves_on_from_where_the_fling_is() -> TestResu
 }
 
 #[test]
-fn a_smooth_scroll_during_a_stretch_clears_stretch_and_scrolls_smoothly() -> TestResult {
+fn a_smooth_scroll_during_a_stretch_lets_stretch_recede_while_scrolling_smoothly() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = Touching::smooth(&scroll, linear(100))?;
     scroll.jump_to(600.dp());
@@ -122,9 +122,10 @@ fn a_smooth_scroll_during_a_stretch_clears_stretch_and_scrolls_smoothly() -> Tes
         touching.show(ms)?;
         ms += 10;
     }
-    assert!(scroll.stretch_distance() < 0.0);
+    let before_wheel = scroll.stretch_distance();
+    assert!(before_wheel < 0.0);
     wheel(&mut touching.view, -40.dp());
-    assert_eq!(scroll.stretch_distance(), 0.0);
+    assert_f64_within(scroll.stretch_distance(), before_wheel, FLING_ROUNDING);
     let mut positions = vec![end];
     touching.settle(ms, |touching| {
         positions.push(-touching.content_shift()?);

@@ -13,8 +13,6 @@ mod fling;
 mod gesture;
 mod measured_by_app;
 mod path;
-#[cfg(test)]
-mod stretch;
 
 pub(crate) use fling::Kinetics;
 use gesture::{Gesture, StretchGesture};
@@ -48,7 +46,7 @@ enum Measurer {
     App,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ScrollError {
     #[error("a scroll state cannot jump to an offset")]
     Jump(#[source] NumberError),
@@ -60,7 +58,7 @@ pub enum ScrollError {
     Smooth(#[source] AnimationError),
     #[error("a scroll state cannot fling")]
     Fling(#[source] ScrollMotionError),
-    #[error("a scroll state cannot settle back within its edges")]
+    #[error("a scroll state cannot settle its edge stretch")]
     Settle(#[source] ScrollMotionError),
     #[error("a scroll container cannot measure a scroll state whose lengths app code sets")]
     MeasuredByApp,
@@ -218,7 +216,8 @@ impl ScrollState {
 
     fn record(&self, moved: Result<(), ScrollError>) {
         if let Err(error) = moved {
-            self.failure.set(self.failure.get().or(Some(error)));
+            let existing = self.failure.take();
+            self.failure.set(existing.or(Some(error)));
         }
     }
 
@@ -260,29 +259,36 @@ impl ScrollState {
         page_length(self.axis.length(self.viewport()), self.line())
     }
 
+    fn clamped_target(&self, offset: Dp) -> Dp {
+        let offset = offset.max(Dp::ZERO);
+        let (viewport, content) = (self.viewport.peek(), self.content.peek());
+        if viewport != Size::ZERO || content != Size::ZERO {
+            offset.min(self.largest(viewport, content))
+        } else {
+            offset
+        }
+    }
+
+    pub(super) fn rest_offset(&self, offset: Dp) -> Result<(), ScrollError> {
+        if self.gesture.peek_with(Option::is_some) {
+            self.gesture.set(None);
+        }
+        self.offset.set_if_changed(offset);
+        self.smooth.peek().map_or(Ok(()), |animation| {
+            animation
+                .animate_to(offset, MotionSpec::Instant)
+                .map_err(ScrollError::Smooth)
+        })
+    }
+
     pub fn jump_to(&self, offset: Dp) {
         self.record(self.move_to(offset));
     }
 
     fn move_to(&self, offset: Dp) -> Result<(), ScrollError> {
-        let offset = FiniteDp::try_new(offset)
-            .map_err(ScrollError::Jump)?
-            .get()
-            .max(Dp::ZERO);
-        let (viewport, content) = (self.viewport.peek(), self.content.peek());
-        let offset = if viewport != Size::ZERO || content != Size::ZERO {
-            offset.min(self.largest(viewport, content))
-        } else {
-            offset
-        };
-        if self.gesture.peek_with(Option::is_some) {
-            self.gesture.set(None);
-        }
+        let offset = FiniteDp::try_new(offset).map_err(ScrollError::Jump)?.get();
         self.clear_stretch();
-        self.offset.set_if_changed(offset);
-        self.smooth.peek().map_or(Ok(()), |animation| {
-            (animation.animate_to(offset, MotionSpec::Instant)).map_err(ScrollError::Smooth)
-        })
+        self.rest_offset(self.clamped_target(offset))
     }
 
     pub fn scroll_by(&self, delta: Dp) {
@@ -293,30 +299,34 @@ impl ScrollState {
         let delta = FiniteDp::try_new(delta)
             .map_err(ScrollError::ScrollBy)?
             .get();
-        if self.gesture.peek_with(Option::is_some)
-            || self.stretch_gesture.peek_with(Option::is_some)
-            || self.stretch.peek() != 0.0
-        {
+        self.retain_receding_stretch();
+        let maximum = self.largest(self.viewport.peek(), self.content.peek());
+        if self.gesture.peek_with(Option::is_some) {
             let shown = self.peek_offset();
-            self.move_to(shown)?;
+            self.rest_offset(shown)?;
             if let Some(animation) = self.smooth.peek()
                 && !self.spec.get().is_instant()
             {
-                let maximum = self.largest(self.viewport.peek(), self.content.peek());
                 let target = (shown + delta).clamp(Dp::ZERO, maximum);
                 return animation
                     .animate_to(target, self.spec.get())
                     .map_err(ScrollError::Smooth);
             }
-            return self.move_to(shown + delta);
+            let target = FiniteDp::try_new(shown + delta)
+                .map_err(ScrollError::ScrollBy)?
+                .get();
+            return self.rest_offset(self.clamped_target(target));
         }
-        match self.smooth.peek() {
-            Some(animation) => {
-                let maximum = self.largest(self.viewport.peek(), self.content.peek());
-                let target = (animation.target() + delta).clamp(Dp::ZERO, maximum);
-                (animation.animate_to(target, self.spec.get())).map_err(ScrollError::Smooth)
-            }
-            None => self.move_to(self.peek_offset() + delta),
+        if let Some(animation) = self.smooth.peek() {
+            let target = (animation.target() + delta).clamp(Dp::ZERO, maximum);
+            animation
+                .animate_to(target, self.spec.get())
+                .map_err(ScrollError::Smooth)
+        } else {
+            let target = FiniteDp::try_new(self.peek_offset() + delta)
+                .map_err(ScrollError::ScrollBy)?
+                .get();
+            self.rest_offset(self.clamped_target(target))
         }
     }
 
@@ -377,12 +387,14 @@ impl ScrollState {
             if target > maximum {
                 self.jump_to(maximum);
             } else {
-                let pull = self
+                let stretch_running = self
                     .stretch_gesture
                     .peek()
-                    .filter(StretchGesture::is_running_shown)
-                    .map_or_else(|| self.stretch.peek(), |gesture| gesture.pull_shown());
-                if viewport_length <= Dp::ZERO || (pull < 0.0 && maximum > earlier) {
+                    .is_some_and(|gesture| gesture.is_running_shown());
+                if viewport_length <= Dp::ZERO
+                    || (!stretch_running
+                        && (maximum <= Dp::ZERO || self.stretch.peek() < 0.0 && maximum > earlier))
+                {
                     self.clear_stretch();
                 }
             }

@@ -164,7 +164,9 @@ fn an_in_bounds_fling_updates_only_the_transform_slot_without_stretch() -> TestR
             Point::new(50.dp(), y),
             ms,
         )));
-        let _changes = frame(&mut scene, &mut view, WINDOW_SIZE, ms)?;
+        let changes = frame(&mut scene, &mut view, WINDOW_SIZE, ms)?;
+        assert_eq!(changes.len(), 1, "{ms} ms");
+        assert!(stretch_slots(&changes).is_empty(), "{ms} ms");
     }
     view.input(InputEvent::TouchUp(finger_at_millis(
         touch(1),
@@ -355,7 +357,9 @@ fn wheel_scrolling_past_the_end_clamps_without_overscroll_or_jump_on_drag_or_gro
     });
     assert_eq!(scroll.offset(), 100.dp());
     assert_eq!(scroll.stretch_distance(), 0.0);
-    let _slot_changes = frame(&mut scene, &mut view, WINDOW_SIZE, 10)?;
+    let slot_changes = frame(&mut scene, &mut view, WINDOW_SIZE, 10)?;
+    assert!(transform_slots(&slot_changes) == [translated(-100.dp())]);
+    assert!(stretch_slots(&slot_changes).is_empty());
     assert_eq!(scroll.stretch_distance(), 0.0);
 
     view.input(InputEvent::TouchDown(finger_at_millis(

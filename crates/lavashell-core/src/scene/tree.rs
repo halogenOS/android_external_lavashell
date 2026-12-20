@@ -51,6 +51,7 @@ pub use slot::{
     Clamp, Group, GroupValues, Slot, SlotMotion, SlotValue, TransformMotion, TranslationAlignment,
 };
 pub use snapshot::SceneSnapshot;
+pub(crate) use stretch::VALUE_THRESHOLD;
 pub use stretch::{
     EdgeStretch, EdgeStretchMotion, INTERPOLATION_STRENGTH, NON_ZERO_EPSILON, StretchCurve,
     StretchSpring, damp_stretch,

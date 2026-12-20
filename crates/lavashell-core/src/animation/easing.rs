@@ -104,6 +104,7 @@ pub(crate) struct CurveSplit {
     pub before: Easing,
     pub after: CubicBezier,
     pub time: Positive,
+    pub slope: Finite,
 }
 
 impl CubicBezier {
@@ -210,6 +211,7 @@ impl CubicBezier {
             before,
             after,
             time,
+            slope: self.slope(t),
         }))
     }
 

@@ -2,8 +2,8 @@
 use super::path::{ScrollMotion, ScrollMotionError, ScrollPath};
 use crate::animation::{CubicBezier, Easing};
 use crate::platform::ScrollPhysics;
-use crate::scene::tree::{StretchCurve, StretchSpring};
-use crate::units::{BASELINE_DPI, Density, Dp, DpPerSecond, NumberError, Positive};
+use crate::scene::tree::{StretchCurve, StretchSpring, VALUE_THRESHOLD};
+use crate::units::{BASELINE_DPI, Density, Dp, DpPerSecond, Finite, Positive};
 use std::time::Duration;
 
 // https://api.github.com/repos/aosp-mirror/platform_frameworks_base/git/blobs/abb147108cac6eb42840772fedf1e2ccf7c8db59
@@ -57,6 +57,27 @@ impl Kinetics {
         Self { physics, density }
     }
 
+    pub(super) fn pull_threshold(self, viewport: Dp) -> f64 {
+        if viewport <= Dp::ZERO {
+            return 0.0;
+        }
+        self.density.to_dp(VALUE_THRESHOLD).get() / viewport.get()
+    }
+
+    fn absorb_stretch(
+        self,
+        start: Dp,
+        pull: f64,
+        velocity: DpPerSecond,
+        viewport: Dp,
+    ) -> ReleasePlan {
+        ReleasePlan {
+            offset: ScrollMotion::Rest(start),
+            stretch: StretchSpring::new(pull, velocity, viewport, self.density, Duration::ZERO)
+                .map(StretchCurve::Spring),
+        }
+    }
+
     pub fn plan_release(
         self,
         start: Dp,
@@ -66,7 +87,7 @@ impl Kinetics {
         viewport: Dp,
     ) -> Result<ReleasePlan, ScrollMotionError> {
         let velocity = self.physics.fling_velocity(release);
-        if pull == 0.0 {
+        if pull == 0.0 || (viewport > Dp::ZERO && pull.abs() <= self.pull_threshold(viewport)) {
             return match velocity {
                 Some(velocity) => self.plan_fling(start, velocity, maximum, viewport),
                 None => Ok(ReleasePlan {
@@ -82,33 +103,15 @@ impl Kinetics {
             });
         }
         let Some(velocity) = velocity else {
-            return Ok(ReleasePlan {
-                offset: ScrollMotion::Rest(start),
-                stretch: StretchSpring::new(
-                    pull,
-                    DpPerSecond::ZERO,
-                    viewport,
-                    self.density,
-                    Duration::ZERO,
-                )
-                .map(StretchCurve::Spring),
-            });
+            return Ok(self.absorb_stretch(start, pull, DpPerSecond::ZERO, viewport));
         };
         if pull * velocity.get() < 0.0 {
-            return Ok(ReleasePlan {
-                offset: ScrollMotion::Rest(start),
-                stretch: StretchSpring::new(pull, velocity, viewport, self.density, Duration::ZERO)
-                    .map(StretchCurve::Spring),
-            });
+            return Ok(self.absorb_stretch(start, pull, velocity, viewport));
         }
         let Spline { distance, seconds } = self.spline(velocity.abs().get())?;
         let pulled_distance = pull.abs() * viewport.get();
         if distance < pulled_distance {
-            return Ok(ReleasePlan {
-                offset: ScrollMotion::Rest(start),
-                stretch: StretchSpring::new(pull, velocity, viewport, self.density, Duration::ZERO)
-                    .map(StretchCurve::Spring),
-            });
+            return Ok(self.absorb_stretch(start, pull, velocity, viewport));
         }
         self.plan_destretch_fling(&DestretchFling {
             start,
@@ -127,7 +130,7 @@ impl Kinetics {
         maximum: Dp,
         viewport: Dp,
     ) -> Result<ReleasePlan, ScrollMotionError> {
-        if velocity == DpPerSecond::ZERO {
+        if velocity == DpPerSecond::ZERO || maximum <= Dp::ZERO {
             return Ok(ReleasePlan {
                 offset: ScrollMotion::Rest(start),
                 stretch: None,
@@ -158,18 +161,18 @@ impl Kinetics {
             .transpose()
             .map_err(ScrollMotionError::EdgeCurve)?
             .flatten();
-        let (path, delay_secs, edge_speed) = match cut {
+        let (path, delay_seconds, edge_speed) = match cut {
             Some(cut) => {
-                let t_hit = seconds * cut.time.get();
+                let hit_seconds = seconds * cut.time.get();
                 (
-                    path.then(edge, t_hit, cut.easing)?,
-                    t_hit,
+                    path.then(edge, hit_seconds, cut.easing)?,
+                    hit_seconds,
                     distance / seconds * cut.slope.get(),
                 )
             }
             None => (path, 0.0, speed),
         };
-        let delay = duration_from_secs(delay_secs)?;
+        let delay = duration_from_seconds(delay_seconds)?;
         let stretch = StretchSpring::new(
             0.0,
             DpPerSecond::new(edge_speed * direction),
@@ -204,21 +207,21 @@ impl Kinetics {
             .map_err(ScrollMotionError::EdgeCurve)?
             .flatten();
         let Some(split) = split else {
-            return self.plan_fling(start, velocity, maximum, viewport);
+            return Ok(self.absorb_stretch(start, pull, velocity, viewport));
         };
-        let t_destretch = seconds * split.time.get();
-        let t_tail = seconds * (1.0 - split.time.get());
-        let rem_distance = distance - consumed;
-        let destretch_duration = duration_from_secs(t_destretch)?;
+        let destretch_seconds = seconds * split.time.get();
+        let tail_seconds = seconds * (1.0 - split.time.get());
+        let remaining_distance = distance - consumed;
+        let destretch_duration = duration_from_seconds(destretch_seconds)?;
         let direction = velocity.get().signum();
         let opposite_edge = if direction > 0.0 { maximum } else { Dp::ZERO };
         let room = ((opposite_edge - start) * direction).get().max(0.0);
-        let path = ScrollPath::starting_at(start).then(start, t_destretch, Easing::Linear)?;
-        if room >= rem_distance {
+        let path = ScrollPath::starting_at(start).then(start, destretch_seconds, Easing::Linear)?;
+        if room >= remaining_distance {
             let offset = path
                 .then(
-                    start + Dp::new(rem_distance * direction),
-                    t_tail,
+                    start + Dp::new(remaining_distance * direction),
+                    tail_seconds,
                     Easing::CubicBezier(split.after),
                 )?
                 .motion()?;
@@ -230,29 +233,30 @@ impl Kinetics {
             });
             return Ok(ReleasePlan { offset, stretch });
         }
-        let progress2 = Positive::try_new(room / rem_distance).ok();
-        let cut2 = progress2
+        let tail_progress = Positive::try_new(room / remaining_distance).ok();
+        let tail_cut = tail_progress
             .map(|progress| split.after.until_progress(progress))
             .transpose()
             .map_err(ScrollMotionError::EdgeCurve)?
             .flatten();
-        let (path, t_hit, edge_speed) = match cut2 {
+        let post_destretch_speed = distance / seconds * split.slope.get();
+        let (path, hit_seconds, edge_speed) = match tail_cut {
             Some(cut) => {
-                let t_hit = t_tail * cut.time.get();
+                let hit_seconds = tail_seconds * cut.time.get();
                 (
-                    path.then(opposite_edge, t_hit, cut.easing)?,
-                    t_hit,
-                    rem_distance / t_tail * cut.slope.get(),
+                    path.then(opposite_edge, hit_seconds, cut.easing)?,
+                    hit_seconds,
+                    remaining_distance / tail_seconds * cut.slope.get(),
                 )
             }
-            None => (path, 0.0, velocity.abs().get()),
+            None => (path, 0.0, post_destretch_speed),
         };
         let after = StretchSpring::new(
             0.0,
             DpPerSecond::new(edge_speed * direction),
             viewport,
             self.density,
-            duration_from_secs(t_destretch + t_hit)?,
+            duration_from_seconds(destretch_seconds + hit_seconds)?,
         );
         let stretch = Some(StretchCurve::Destretch {
             initial_pull: pull,
@@ -282,9 +286,32 @@ impl Kinetics {
     }
 }
 
-fn duration_from_secs(seconds: f64) -> Result<Duration, ScrollMotionError> {
-    Duration::try_from_secs_f64(seconds)
-        .map_err(|_negative_or_too_long| ScrollMotionError::OutOfRange(NumberError::OutOfRange))
+pub(super) fn destretch_velocity(
+    curve: &StretchCurve,
+    elapsed: Duration,
+    viewport: Dp,
+) -> Option<DpPerSecond> {
+    let StretchCurve::Destretch {
+        initial_pull,
+        duration,
+        easing,
+        ..
+    } = *curve
+    else {
+        return None;
+    };
+    if elapsed >= duration || duration.is_zero() || viewport <= Dp::ZERO {
+        return None;
+    }
+    let ratio = Finite::try_new(elapsed.as_secs_f64() / duration.as_secs_f64()).ok()?;
+    let slope = easing.sample(ratio).1;
+    let consumed = initial_pull.abs() * viewport.get() / FLING_DESTRETCH_FACTOR;
+    let speed = consumed / duration.as_secs_f64() * slope.get();
+    Some(DpPerSecond::new(speed * initial_pull.signum()))
+}
+
+fn duration_from_seconds(seconds: f64) -> Result<Duration, ScrollMotionError> {
+    Duration::try_from_secs_f64(seconds).map_err(ScrollMotionError::Duration)
 }
 
 #[cfg(test)]
@@ -401,11 +428,10 @@ mod tests {
             return Err(TestError::Absent("spring stretch"));
         };
         assert_f64_within(
-            spring.delay.as_secs_f64(),
+            spring.delay().as_secs_f64(),
             0.116_618_523,
             NANOSECOND_ROUNDING,
         );
-        assert_eq!(spring.sign, -1.0);
         assert_eq!(spring.pull_at(Duration::from_millis(50)), 0.0);
         assert!(spring.pull_at(Duration::from_millis(150)) < 0.0);
         assert_eq!(spring.pull_at(spring.total_duration()), 0.0);
@@ -427,8 +453,7 @@ mod tests {
         else {
             return Err(TestError::Absent("spring stretch"));
         };
-        assert_eq!(spring.delay, Duration::ZERO);
-        assert_eq!(spring.sign, 1.0);
+        assert_eq!(spring.delay(), Duration::ZERO);
         assert!(spring.pull_at(Duration::from_millis(30)) > 0.0);
         assert_eq!(spring.pull_at(spring.total_duration()), 0.0);
         Ok(())
@@ -449,9 +474,9 @@ mod tests {
         else {
             return Err(TestError::Absent("spring stretch"));
         };
-        assert_eq!(spring.sign, 1.0);
-        assert!(spring.initial_velocity < 0.0);
-        assert!(spring.pull_at(Duration::ZERO) > 0.0);
+        let initial = spring.pull_at(Duration::ZERO);
+        assert!(initial > 0.0);
+        assert!(spring.pull_at(Duration::from_millis(10)) < initial);
         assert_eq!(spring.pull_at(spring.total_duration()), 0.0);
         Ok(())
     }
@@ -487,6 +512,55 @@ mod tests {
             full_spline.distance - expected_consumed,
             NANOSECOND_ROUNDING,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_strong_fling_away_from_a_stretched_edge_with_no_room_absorbs_at_post_destretch_speed()
+    -> TestResult {
+        let release_speed = 1000.0;
+        let viewport = 200.dp();
+        let pull = 0.8;
+        let plan = kinetics()?.plan_release(
+            Dp::ZERO,
+            pull,
+            DpPerSecond::new(release_speed),
+            Dp::ZERO,
+            viewport,
+        )?;
+        let StretchCurve::Destretch {
+            duration, after, ..
+        } = plan.stretch.ok_or(TestError::Absent("destretch curve"))?
+        else {
+            return Err(TestError::Absent("destretch curve"));
+        };
+        let after = after.ok_or(TestError::Absent("opposite edge absorb"))?;
+        let spline = kinetics()?.spline(release_speed)?;
+        let consumed = pull * viewport.get() / FLING_DESTRETCH_FACTOR;
+        let split = SPLINE
+            .split_at_progress(Positive::try_new(consumed / spline.distance)?)?
+            .ok_or(TestError::Absent("destretch split"))?;
+        let post_destretch_speed = spline.distance / spline.seconds * split.slope.get();
+        assert!(post_destretch_speed < release_speed);
+        let expected = StretchSpring::new(
+            0.0,
+            DpPerSecond::new(post_destretch_speed),
+            viewport,
+            Density::ONE,
+            duration,
+        )
+        .ok_or(TestError::Absent("expected absorb spring"))?;
+        let at_release_speed = StretchSpring::new(
+            0.0,
+            DpPerSecond::new(release_speed),
+            viewport,
+            Density::ONE,
+            duration,
+        )
+        .ok_or(TestError::Absent("release speed spring"))?;
+        assert_eq!(after, expected);
+        let sample = duration + Duration::from_millis(5);
+        assert!(after.pull_at(sample).abs() < at_release_speed.pull_at(sample).abs());
         Ok(())
     }
 }

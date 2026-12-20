@@ -10,7 +10,7 @@ use crate::shape::{Corners, Radius};
 use crate::units::Dp;
 use crate::view::output::{GroupId, Scope};
 use crate::view::scroll::content_clamp;
-use crate::view::scroll_followers::{ScrollFollower, TransformFollower};
+use crate::view::scroll_followers::{StretchFollower, TransformFollower};
 use crate::view::sweep::Sweep;
 use crate::view::{HitClip, View};
 use std::borrow::Cow;
@@ -30,11 +30,7 @@ impl Scrolled {
     fn of(group: GroupId, state: &ScrollState, clamp: Clamp, playback: Playback) -> Self {
         if playback == Playback::InSlot {
             let offset = untracked(|| state.unclamped_offset());
-            let ScrollFollower::Transform(follower) =
-                ScrollFollower::transform(group, state.clone(), clamp)
-            else {
-                return Self::value(clamp, offset);
-            };
+            let follower = TransformFollower::new(group, state.clone(), clamp);
             return Self {
                 slot: ScrolledSlot::Follows(follower),
                 axis: clamp.axis,
@@ -125,11 +121,7 @@ impl View {
         let group = GroupId::Stretch(node.id);
         match playback {
             Playback::InSlot => {
-                let ScrollFollower::Stretch(follower) =
-                    ScrollFollower::stretch(group, state, viewport)
-                else {
-                    return None;
-                };
+                let follower = StretchFollower::new(group, state, viewport);
                 Some(self.open_stretch_follower(follower, transform))
             }
             Playback::PerFrame => {

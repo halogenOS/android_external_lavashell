@@ -44,29 +44,6 @@ pub(super) struct StretchFollower {
 }
 
 impl ScrollFollower {
-    pub fn transform(group: GroupId, scroll: ScrollState, clamp: Clamp) -> Self {
-        let painted = untracked(|| scroll_slot(&scroll, clamp));
-        Self::Transform(TransformFollower {
-            group,
-            scroll,
-            clamp,
-            component: None,
-            painted,
-            covers: None,
-        })
-    }
-
-    pub fn stretch(group: GroupId, scroll: ScrollState, bounds: Rect) -> Self {
-        let painted = untracked(|| scroll.stretch_slot(bounds));
-        Self::Stretch(StretchFollower {
-            group,
-            scroll,
-            bounds,
-            component: None,
-            painted,
-        })
-    }
-
     pub fn in_component(self, id: NodeId) -> Self {
         match self {
             Self::Transform(follower) => Self::Transform(TransformFollower {
@@ -82,6 +59,18 @@ impl ScrollFollower {
 }
 
 impl TransformFollower {
+    pub fn new(group: GroupId, scroll: ScrollState, clamp: Clamp) -> Self {
+        let painted = untracked(|| scroll_slot(&scroll, clamp));
+        Self {
+            group,
+            scroll,
+            clamp,
+            component: None,
+            painted,
+            covers: None,
+        }
+    }
+
     fn slot(&self) -> Slot<Affine> {
         scroll_slot(&self.scroll, self.clamp)
     }
@@ -98,6 +87,17 @@ impl TransformFollower {
 }
 
 impl StretchFollower {
+    pub fn new(group: GroupId, scroll: ScrollState, bounds: Rect) -> Self {
+        let painted = untracked(|| scroll.stretch_slot(bounds));
+        Self {
+            group,
+            scroll,
+            bounds,
+            component: None,
+            painted,
+        }
+    }
+
     fn slot(&self) -> Option<Slot<EdgeStretch>> {
         self.scroll.stretch_slot(self.bounds)
     }
@@ -230,18 +230,20 @@ impl ScrollFollowers {
         let scope = self.scope.clone();
         let groups = &self.groups;
         let slots = scope.track(Phase::Paint, || {
-            let mut transforms = BTreeMap::new();
-            let mut stretches = BTreeMap::new();
-            for follower in groups {
-                match follower {
-                    ScrollFollower::Transform(follower) => {
-                        let _replaced = transforms.insert(follower.group, follower.slot());
-                    }
-                    ScrollFollower::Stretch(follower) => {
-                        let _replaced = stretches.insert(follower.group, follower.slot());
-                    }
-                }
-            }
+            let transforms = groups
+                .iter()
+                .filter_map(|follower| match follower {
+                    ScrollFollower::Transform(follower) => Some((follower.group, follower.slot())),
+                    ScrollFollower::Stretch(_) => None,
+                })
+                .collect();
+            let stretches = groups
+                .iter()
+                .filter_map(|follower| match follower {
+                    ScrollFollower::Stretch(follower) => Some((follower.group, follower.slot())),
+                    ScrollFollower::Transform(_) => None,
+                })
+                .collect();
             FollowedSlots {
                 transforms,
                 stretches,

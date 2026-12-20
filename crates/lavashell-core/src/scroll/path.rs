@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::animation::{AnimationError, Easing, EasingError, Keyframe, Keyframes, KeyframesError};
 use crate::units::{Dp, NumberError};
-use std::time::Duration;
+use std::time::{Duration, TryFromFloatSecsError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ScrollMotionError {
     #[error("the scroll motion covers a distance or lasts a time that is out of range")]
     OutOfRange(#[source] NumberError),
+    #[error("the scroll motion lasts a time that cannot be represented as a duration")]
+    Duration(#[source] TryFromFloatSecsError),
     #[error("the scroll motion has no easing curve up to the edge it reaches")]
     EdgeCurve(#[source] EasingError),
     #[error("the scroll motion has no keyframes")]
@@ -35,9 +37,7 @@ impl ScrollPath {
     }
 
     pub fn then(mut self, to: Dp, seconds: f64, easing: Easing) -> Result<Self, ScrollMotionError> {
-        let length = Duration::try_from_secs_f64(seconds).map_err(|_negative_or_too_long| {
-            ScrollMotionError::OutOfRange(NumberError::OutOfRange)
-        })?;
+        let length = Duration::try_from_secs_f64(seconds).map_err(ScrollMotionError::Duration)?;
         if length.is_zero() {
             self.last.value = to;
             return Ok(self);

@@ -118,3 +118,114 @@ fn a_map_fails_to_encode_and_to_decode() {
         Err(WireDecodeError::Refused(WireRefusal::MapWithoutWireFormat))
     ));
 }
+
+#[derive(Debug, thiserror::Error)]
+enum WireTestError {
+    #[error(transparent)]
+    Encode(#[from] WireEncodeError),
+    #[error(transparent)]
+    Decode(#[from] WireDecodeError),
+    #[error(transparent)]
+    Easing(#[from] lavashell_core::animation::EasingError),
+    #[error("expected {0}")]
+    Absent(&'static str),
+}
+
+#[test]
+fn stretch_slot_changes_round_trip_over_the_wire() -> Result<(), WireTestError> {
+    use lavashell_core::animation::{Easing, Timing};
+    use lavashell_core::geometry::{Axis, Rect};
+    use lavashell_core::scene::tree::{
+        Change, EdgeStretch, EdgeStretchMotion, SceneNodeId, Slot, SlotChange, StretchCurve,
+        StretchSpring, damp_stretch,
+    };
+    use lavashell_core::units::{Density, Dp, DpPerSecond};
+    use std::time::Duration;
+
+    let bounds = Rect::new(Dp::ZERO, Dp::ZERO, Dp::new(100.0), Dp::new(200.0));
+    let spring = StretchSpring::new(
+        0.6,
+        DpPerSecond::new(-900.0),
+        Dp::new(200.0),
+        Density::ONE,
+        Duration::from_millis(20),
+    )
+    .ok_or(WireTestError::Absent("stretch spring"))?;
+    let after = StretchSpring::new(
+        0.0,
+        DpPerSecond::new(1200.0),
+        Dp::new(200.0),
+        Density::ONE,
+        Duration::from_millis(90),
+    )
+    .ok_or(WireTestError::Absent("after spring"))?;
+    let easing = Easing::cubic_bezier(0.2, 0.4, 0.6, 0.9)?;
+    let timing = Timing::from_start(Duration::from_millis(100));
+    let cases = [
+        (SceneNodeId(1), None),
+        (
+            SceneNodeId(2),
+            Some(Slot::Value(EdgeStretch::along(
+                bounds,
+                Axis::Vertical,
+                damp_stretch(0.5),
+            ))),
+        ),
+        (
+            SceneNodeId(3),
+            Some(Slot::Motion(Box::new(EdgeStretchMotion {
+                bounds,
+                axis: Axis::Vertical,
+                timing,
+                curve: StretchCurve::Spring(spring),
+            }))),
+        ),
+        (
+            SceneNodeId(4),
+            Some(Slot::Motion(Box::new(EdgeStretchMotion {
+                bounds,
+                axis: Axis::Horizontal,
+                timing,
+                curve: StretchCurve::Destretch {
+                    initial_pull: 0.5,
+                    duration: Duration::from_millis(35),
+                    easing,
+                    after: None,
+                },
+            }))),
+        ),
+        (
+            SceneNodeId(5),
+            Some(Slot::Motion(Box::new(EdgeStretchMotion {
+                bounds,
+                axis: Axis::Vertical,
+                timing,
+                curve: StretchCurve::Destretch {
+                    initial_pull: -0.4,
+                    duration: Duration::from_millis(30),
+                    easing,
+                    after: Some(after),
+                },
+            }))),
+        ),
+    ];
+    for (id, slot) in cases {
+        let element = SceneElement::Change(Change::SetSlot {
+            id,
+            slot: SlotChange::Stretch(slot.clone()),
+        });
+        let bytes = encode(&element, Vec::new())?;
+        let (decoded, trailing): (SceneElement, &[u8]) = decode(&bytes)?;
+        assert_eq!(trailing, []);
+        let SceneElement::Change(Change::SetSlot {
+            id: decoded_id,
+            slot: SlotChange::Stretch(decoded_slot),
+        }) = decoded
+        else {
+            return Err(WireTestError::Absent("stretch slot change"));
+        };
+        assert_eq!(decoded_id, id);
+        assert!(decoded_slot == slot);
+    }
+    Ok(())
+}

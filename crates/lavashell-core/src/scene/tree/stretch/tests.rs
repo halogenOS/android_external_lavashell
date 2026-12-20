@@ -1,22 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::{EdgeStretch, StretchSpring, damp_stretch};
 use crate::float_asserts::{assert_f64_eq, assert_f64_within};
 use crate::geometry::{Axis, Point, Rect};
-use crate::scene::tree::{EdgeStretch, StretchSpring, damp_stretch};
 use crate::test_error::{TestError, TestResult};
 use crate::units::{Density, Dp, DpExt, DpPerSecond};
 use std::time::Duration;
 
 const MATH_ROUNDING: f64 = 1e-6;
+const REFERENCE_ROUNDING: f64 = 1e-9;
 const COORDINATE_ROUNDING: f64 = 1e-9;
 
 #[test]
 fn damp_stretch_matches_aosp_linear_plus_exponential_curve_and_is_odd() {
     assert_f64_eq(damp_stretch(0.0), 0.0);
-    let expected_at_half = 0.016 * 0.5 + 0.016 * (1.0 - (-0.5 * std::f64::consts::E / 0.33).exp());
-    assert_f64_within(damp_stretch(0.5), expected_at_half, MATH_ROUNDING);
-    assert_f64_within(damp_stretch(-0.5), -expected_at_half, MATH_ROUNDING);
+    assert_f64_within(
+        damp_stretch(0.33),
+        0.020_224_191_426_475,
+        REFERENCE_ROUNDING,
+    );
+    assert_f64_within(
+        damp_stretch(-0.33),
+        -0.020_224_191_426_475,
+        REFERENCE_ROUNDING,
+    );
+    assert_f64_within(damp_stretch(0.5), 0.023_739_725_935_462, REFERENCE_ROUNDING);
+    assert_f64_within(
+        damp_stretch(-0.5),
+        -0.023_739_725_935_462,
+        REFERENCE_ROUNDING,
+    );
     let at_one = damp_stretch(1.0);
-    assert_f64_within(at_one, 0.031_995_764, MATH_ROUNDING);
+    assert_f64_within(at_one, 0.031_995_766_088_208, REFERENCE_ROUNDING);
     assert_f64_eq(damp_stretch(2.5), at_one);
     assert_f64_eq(damp_stretch(-2.5), -at_one);
 }

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::fling::{Kinetics, ReleasePlan};
+use super::fling::{Kinetics, ReleasePlan, destretch_velocity};
 use super::path::{ScrollMotion, ScrollMotionError};
 use super::{ScrollError, ScrollState};
-use crate::animation::{Animation, Easing, Keyframe, Keyframes, Motion, MotionSpec, Playback};
+use crate::animation::{Animation, Easing, Keyframe, Keyframes, Motion, Playback};
 use crate::scene::tree::StretchCurve;
 use crate::units::{Dp, DpPerSecond, FiniteDp};
 use std::time::Duration;
-
-const PULL_SNAP_EPSILON: f64 = 1e-12;
 
 #[derive(Clone)]
 pub(super) struct Gesture {
@@ -35,6 +33,7 @@ impl Gesture {
 pub(super) struct StretchGesture {
     pub(super) clock: Animation<f64>,
     pub(super) curve: StretchCurve,
+    pub(super) viewport: Dp,
 }
 
 impl StretchGesture {
@@ -52,9 +51,12 @@ impl StretchGesture {
         self.curve.pull_at(elapsed)
     }
 
+    fn elapsed_at_clock(&self) -> Duration {
+        duration_from_elapsed(self.clock.peek())
+    }
+
     fn pull_at_clock(&self) -> f64 {
-        let elapsed = duration_from_elapsed(self.clock.peek());
-        self.curve.pull_at(elapsed)
+        self.curve.pull_at(self.elapsed_at_clock())
     }
 }
 
@@ -97,23 +99,24 @@ impl ScrollState {
         let (offset, mut pull) = self.shown_state();
         let viewport = self.axis.length(self.viewport.peek());
         let maximum = self.largest(self.viewport.peek(), self.content.peek());
-        if kinetics.is_none() || viewport <= Dp::ZERO {
+        let Some(kinetics) = kinetics.filter(|_| viewport > Dp::ZERO && maximum > Dp::ZERO) else {
             let target = (offset + delta).clamp(Dp::ZERO, maximum);
             return self.stop_at(target, 0.0);
-        }
+        };
+        let pull_threshold = kinetics.pull_threshold(viewport);
         let mut remaining = delta;
         if pull > 0.0 && remaining > Dp::ZERO {
             let consumed = (remaining / viewport).min(pull);
             pull -= consumed;
             remaining -= viewport * consumed;
-            if pull <= PULL_SNAP_EPSILON {
+            if pull <= pull_threshold {
                 pull = 0.0;
             }
         } else if pull < 0.0 && remaining < Dp::ZERO {
             let consumed = (-remaining / viewport).min(-pull);
             pull += consumed;
             remaining += viewport * consumed;
-            if pull >= -PULL_SNAP_EPSILON {
+            if pull >= -pull_threshold {
                 pull = 0.0;
             }
         }
@@ -127,17 +130,11 @@ impl ScrollState {
     }
 
     fn stop_at(&self, target: Dp, pull: f64) -> Result<(), ScrollError> {
-        if self.gesture.peek_with(Option::is_some) {
-            self.gesture.set(None);
-        }
         if self.stretch_gesture.peek_with(Option::is_some) {
             self.stretch_gesture.set(None);
         }
-        self.offset.set_if_changed(target);
         self.stretch.set_if_changed(pull);
-        self.smooth.peek().map_or(Ok(()), |animation| {
-            (animation.animate_to(target, MotionSpec::Instant)).map_err(ScrollError::Smooth)
-        })
+        self.rest_offset(target)
     }
 
     pub(crate) fn release(
@@ -163,28 +160,21 @@ impl ScrollState {
         let planned = kinetics
             .plan_release(offset, pull, velocity, maximum, viewport)
             .map_err(failed);
-        self.record(planned.and_then(|plan| self.start_plan(motion, kinetics, plan, failed)));
+        self.record(
+            planned.and_then(|plan| self.start_plan(motion, kinetics, viewport, plan, failed)),
+        );
     }
 
     fn start_plan(
         &self,
         motion: &Motion,
         kinetics: Kinetics,
+        viewport: Dp,
         plan: ReleasePlan,
         failed: fn(ScrollMotionError) -> ScrollError,
     ) -> Result<(), ScrollError> {
         match plan.offset {
-            ScrollMotion::Rest(offset) => {
-                if self.gesture.peek_with(Option::is_some) {
-                    self.gesture.set(None);
-                }
-                self.offset.set_if_changed(offset);
-                if let Some(animation) = self.smooth.peek() {
-                    animation
-                        .animate_to(offset, MotionSpec::Instant)
-                        .map_err(ScrollError::Smooth)?;
-                }
-            }
+            ScrollMotion::Rest(offset) => self.rest_offset(offset)?,
             ScrollMotion::Play(frames) => {
                 let animation = (motion.animation(*frames.first()))
                     .map_err(|error| failed(ScrollMotionError::Animation(error)))?;
@@ -196,13 +186,14 @@ impl ScrollState {
                 }));
             }
         }
-        self.start_stretch(motion, plan.stretch, failed)
+        self.start_stretch(motion, plan.stretch, viewport, failed)
     }
 
     fn start_stretch(
         &self,
         motion: &Motion,
         curve: Option<StretchCurve>,
+        viewport: Dp,
         failed: fn(ScrollMotionError) -> ScrollError,
     ) -> Result<(), ScrollError> {
         let Some(curve) = curve.filter(|curve| !curve.total_duration().is_zero()) else {
@@ -220,8 +211,11 @@ impl ScrollState {
             .map_err(|error| failed(ScrollMotionError::Animation(error)))?;
         clock.play(frames, Playback::default());
         self.stretch.set_if_changed(0.0);
-        self.stretch_gesture
-            .set(Some(StretchGesture { clock, curve }));
+        self.stretch_gesture.set(Some(StretchGesture {
+            clock,
+            curve,
+            viewport,
+        }));
         Ok(())
     }
 
@@ -230,6 +224,23 @@ impl ScrollState {
             self.stretch_gesture.set(None);
         }
         self.stretch.set_if_changed(0.0);
+    }
+
+    pub(super) fn retain_receding_stretch(&self) {
+        self.stretch.set_if_changed(0.0);
+        let Some(mut gesture) = self.stretch_gesture.peek() else {
+            return;
+        };
+        if !gesture.is_running_shown() || gesture.pull_shown() == 0.0 {
+            self.stretch_gesture.set(None);
+            return;
+        }
+        if let StretchCurve::Destretch { after, .. } = &mut gesture.curve
+            && after.is_some()
+        {
+            *after = None;
+            self.stretch_gesture.set(Some(gesture));
+        }
     }
 
     pub(super) fn replan(
@@ -241,36 +252,37 @@ impl ScrollState {
     ) -> Result<(), ScrollError> {
         gesture.animation.synchronize_shown();
         let (shown, end) = (gesture.animation.peek(), gesture.animation.target());
-        let has_stretch = self
-            .stretch_gesture
-            .peek()
-            .is_some_and(|gesture| gesture.is_running_shown());
-        if shown.max(end) <= maximum && end < earlier && !has_stretch {
+        if shown.max(end) <= maximum && end < earlier {
             return Ok(());
         }
-        let velocity = gesture.velocity();
+        let active_destretch = self.stretch_gesture.peek().and_then(|stretch| {
+            stretch.clock.synchronize_shown();
+            let elapsed = stretch.elapsed_at_clock();
+            let velocity = destretch_velocity(&stretch.curve, elapsed, stretch.viewport)?;
+            Some((stretch.curve.pull_at(elapsed), velocity))
+        });
+        let velocity =
+            active_destretch.map_or_else(|| gesture.velocity(), |(_, velocity)| velocity);
         let within = shown.clamp(Dp::ZERO, maximum);
         if shown > maximum && velocity >= DpPerSecond::ZERO {
             return self.move_to(within);
         }
-        let plan = (gesture
-            .kinetics
-            .plan_fling(within, velocity, maximum, viewport))
-        .map_err(ScrollError::Fling)?;
+        let plan = match active_destretch {
+            Some((pull, velocity)) => gesture
+                .kinetics
+                .plan_release(within, pull, velocity, maximum, viewport)
+                .map_err(ScrollError::Fling)?,
+            None => gesture
+                .kinetics
+                .plan_fling(within, velocity, maximum, viewport)
+                .map_err(ScrollError::Fling)?,
+        };
         match plan.offset {
-            ScrollMotion::Rest(offset) => {
-                self.gesture.set(None);
-                self.offset.set_if_changed(offset);
-                if let Some(animation) = self.smooth.peek() {
-                    animation
-                        .animate_to(offset, MotionSpec::Instant)
-                        .map_err(ScrollError::Smooth)?;
-                }
-            }
+            ScrollMotion::Rest(offset) => self.rest_offset(offset)?,
             ScrollMotion::Play(frames) => {
                 gesture.animation.play(*frames, Playback::default());
             }
         }
-        self.start_stretch(&gesture.motion, plan.stretch, ScrollError::Fling)
+        self.start_stretch(&gesture.motion, plan.stretch, viewport, ScrollError::Fling)
     }
 }

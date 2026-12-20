@@ -166,6 +166,42 @@ fn a_stretch_motion_reads_back_and_evaluates_identically() -> TestResult {
 }
 
 #[test]
+fn a_destretch_motion_reads_back_and_evaluates_identically() -> TestResult {
+    let after = StretchSpring::new(
+        0.0,
+        crate::units::DpPerSecond::new(1200.0),
+        100.dp(),
+        crate::units::Density::ONE,
+        Duration::from_millis(80),
+    )
+    .ok_or(TestError::Absent("after spring"))?;
+    let easing = crate::animation::Easing::cubic_bezier(0.2, 0.4, 0.6, 0.9)?;
+    for after in [None, Some(after)] {
+        let motion = EdgeStretchMotion {
+            bounds: square(),
+            axis: Axis::Vertical,
+            timing: Timing::from_start(Duration::from_millis(100)),
+            curve: StretchCurve::Destretch {
+                initial_pull: 0.5,
+                duration: Duration::from_millis(40),
+                easing,
+                after,
+            },
+        };
+        let slot = Slot::Motion(Box::new(motion));
+        let decoded: Slot<EdgeStretch> = read(&slot)?;
+        assert!(decoded == slot);
+        for ms in [120, 150, 200] {
+            assert_eq!(
+                decoded.at(Duration::from_millis(ms)),
+                slot.at(Duration::from_millis(ms))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_boxed_motion_is_written_as_its_variant_and_motion() -> TestResult {
     let program = Program::target(
         Vector::try_new([0.0])?,

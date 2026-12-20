@@ -46,7 +46,7 @@ fn a_fling_toward_an_end_that_moves_away_carries_on_into_the_new_content() -> Te
 }
 
 #[test]
-fn content_that_grows_under_an_end_stretch_clears_the_stretch_at_the_old_end() -> TestResult {
+fn content_that_grows_under_an_end_stretch_lets_the_stretch_recede_smoothly() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let mut touching = flinging_from(&scroll, 600.dp(), 10.dp())?;
     let earlier_end = scroll.maximum();
@@ -55,12 +55,91 @@ fn content_that_grows_under_an_end_stretch_clears_the_stretch_at_the_old_end() -
         touching.show(ms)?;
         ms += 10;
     }
-    assert!(scroll.stretch_distance() < 0.0);
+    let before_growth = scroll.stretch_distance();
+    assert!(before_growth < 0.0);
     assert_eq!(scroll.offset(), earlier_end);
     touching.rows.count.set(ROWS * 2);
-    let positions = shown_positions(&mut touching, &scroll, ms)?;
+    touching.show(ms)?;
+    assert!(scroll.stretch_distance() < 0.0);
+    let positions = shown_positions(&mut touching, &scroll, ms + 10)?;
     assert!(positions.iter().all(|position| *position == earlier_end));
     assert_eq!(scroll.offset(), earlier_end);
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    Ok(())
+}
+
+fn start_destretch_fling(
+    scroll: &ScrollState,
+    initial_rows: usize,
+) -> Result<(Touching, u64), TestError> {
+    let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
+    touching.rows.count.set(initial_rows);
+    touching.show(0)?;
+    let from = Point::new(50.dp(), 10.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(1), from, 0)));
+    let pulled = from.offset(Dp::ZERO, SLOP + LIST_HEIGHT);
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(1),
+        pulled,
+        10,
+    )));
+    touching.show(10)?;
+    assert_f64_within(scroll.stretch_distance(), 1.0, FLING_ROUNDING);
+    let mut at = pulled;
+    for step in 1..=3_u64 {
+        at = at.offset(Dp::ZERO, -12.dp());
+        let ms = 120 + step * 10;
+        touching
+            .view
+            .input(InputEvent::TouchMove(finger_at_millis(touch(1), at, ms)));
+        touching.show(ms)?;
+    }
+    let lift_ms = 150;
+    touching
+        .view
+        .input(InputEvent::TouchUp(finger_at_millis(touch(1), at, lift_ms)));
+    let mid_ms = lift_ms + 5;
+    touching.show(mid_ms)?;
+    assert!(scroll.stretch_distance() > 0.0);
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    assert!(scroll.is_moving());
+    Ok((touching, mid_ms))
+}
+
+#[test]
+fn content_that_grows_mid_destretch_finishes_destretching_and_flings_into_new_content() -> TestResult
+{
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, mid_ms) = start_destretch_fling(&scroll, 5)?;
+    let earlier_end = scroll.maximum();
+    assert_eq!(earlier_end, 100.dp());
+    touching.rows.count.set(ROWS * 2);
+    touching.show(mid_ms + 1)?;
+    assert!(scroll.stretch_distance() > 0.0);
+    assert!(scroll.is_moving());
+    let positions = shown_positions(&mut touching, &scroll, mid_ms + 10)?;
+    assert!(positions.windows(2).all(|pair| pair[1] >= pair[0]));
+    assert!(scroll.offset() > earlier_end + LIST_HEIGHT);
+    assert_eq!(scroll.stretch_distance(), 0.0);
+    Ok(())
+}
+
+#[test]
+fn content_that_shrinks_mid_destretch_finishes_destretching_and_reaches_new_end() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, mid_ms) = start_destretch_fling(&scroll, ROWS * 2)?;
+    let fewer = 4;
+    let new_end = content_end(fewer)?;
+    assert_eq!(new_end, 60.dp());
+    touching.rows.count.set(fewer);
+    touching.show(mid_ms + 1)?;
+    assert!(scroll.stretch_distance() > 0.0);
+    assert!(scroll.is_moving());
+    let positions = shown_positions(&mut touching, &scroll, mid_ms + 10)?;
+    assert!(positions.windows(2).all(|pair| pair[1] >= pair[0]));
+    assert_eq!(scroll.offset(), new_end);
     assert_eq!(scroll.stretch_distance(), 0.0);
     Ok(())
 }
