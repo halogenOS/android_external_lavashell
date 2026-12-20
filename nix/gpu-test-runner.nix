@@ -47,6 +47,11 @@ in
       ${hardwareVulkanDrivers.selectionScript}
       scratch=$(mktemp -d)
       trap 'rm -rf "$scratch"' EXIT
+      if [ -z "''${MESA_SHADER_CACHE_DIR-}" ]; then
+        MESA_SHADER_CACHE_DIR="$scratch/mesa-shader-cache"
+        mkdir "$MESA_SHADER_CACHE_DIR"
+        export MESA_SHADER_CACHE_DIR
+      fi
       failed=()
       for crate in "''${selected[@]}"; do
         for suite in ${lib.escapeShellArg suites}/"$crate"/*; do

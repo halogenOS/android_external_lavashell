@@ -26,6 +26,7 @@ let
         ]
         ++ (with pkgs; [
           cargo-fuzz
+          cargo-nextest
           pkg-config
           fontconfig
           wayland
