@@ -211,7 +211,8 @@ fn evaluate_gradient(record: u32, at: vec2<f32>) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     let t = extended.t;
-    if (stops.y == 2u) {
+    let stop_count = min(stops.y, remaining_frame_words(stops.x) / STOP_SIZE);
+    if (stop_count == 2u) {
         let end = stops.x + STOP_SIZE;
         let later = frame_floats_at(end + 2u).x;
         if (later <= t) {
@@ -222,13 +223,13 @@ fn evaluate_gradient(record: u32, at: vec2<f32>) -> vec4<f32> {
         return interpolate_colors(stops.x, end, fraction, header.z, header.w, stops.z);
     }
     var before = 0u;
-    for (var index = 1u; index < stops.y; index++) {
+    for (var index = 1u; index < stop_count; index++) {
         if (frame_floats_at(stops.x + STOP_SIZE * index + 2u).x <= t) {
             before = index;
         }
     }
     let start = stops.x + STOP_SIZE * before;
-    if (before + 1u >= stops.y) {
+    if (before + 1u >= stop_count) {
         return frame_floats_at(start + 1u);
     }
     let end = start + STOP_SIZE;

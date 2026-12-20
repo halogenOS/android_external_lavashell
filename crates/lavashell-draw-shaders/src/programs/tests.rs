@@ -137,6 +137,7 @@ fn registered_programs_are_not_cached_or_aliased_across_bodies() -> Result<(), D
 }
 
 mod constant_layouts;
+mod field_resolution;
 mod image_bindings;
 mod instance_layout;
 mod lean_varyings;

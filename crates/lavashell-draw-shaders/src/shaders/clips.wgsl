@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 fn convex_clip_count(clips: vec4<u32>) -> u32 {
-    return select(0u, clips.y, clips.z != 0u);
+    return select(0u, min(clips.y, remaining_frame_words(clips.x)), clips.z != 0u);
 }
 
 fn outline_clip_count(clips: vec4<u32>) -> u32 {
-    return select(0u, frame_word(clips.w).x, clips.z != 0u);
+    if (clips.z == 0u) {
+        return 0u;
+    }
+    let available = remaining_frame_words(clips.w);
+    let entry_words = available - min(1u, available);
+    return min(frame_word(clips.w).x, entry_words);
 }
 
 fn outline_clip_entry(clips: vec4<u32>, index: u32) -> vec4<u32> {

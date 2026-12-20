@@ -68,12 +68,16 @@ fn field_pixel(field: u32, origin: vec2<f32>) -> FieldPixel {
     return FieldPixel(select(FIELD_PIXEL_MEMBER, FIELD_PIXEL_BLENDED, blended), member, leaf);
 }
 
-fn field_region(field: u32, outside: bool, origin: vec2<f32>) -> Region {
+fn field_shape(field: u32, origin: vec2<f32>) -> vec4<u32> {
     let pixel = field_pixel(field, origin);
     if (pixel.kind == FIELD_PIXEL_MEMBER) {
-        return member_region(frame_word(field_member_at(field, pixel.member) + 2u), outside, origin);
+        return member_shape(frame_word(field_member_at(field, pixel.member) + 2u));
     }
-    return convex_region(frame_word(field).w, outside || pixel.kind == FIELD_PIXEL_BLENDED, origin);
+    let empty = frame_word(field).w;
+    if (pixel.kind == FIELD_PIXEL_BLENDED) {
+        return vec4<u32>(SHAPE_CUTOUT, 0u, empty, 0u);
+    }
+    return vec4<u32>(SHAPE_ROUNDED_RECT, empty, 0u, 0u);
 }
 
 fn member_box(at: u32) -> FieldBox {
@@ -85,7 +89,8 @@ fn contour_exact(segments: vec4<u32>, point: vec2<f32>) -> ExactField {
     var offset = vec2<f32>(0.0);
     var nearest = 0.0;
     var inside = false;
-    for (var index = 0u; index < segments.z; index++) {
+    let count = min(segments.z, remaining_frame_words(segments.y));
+    for (var index = 0u; index < count; index++) {
         let segment = frame_floats_at(segments.y + index);
         let edge = segment.zw - segment.xy;
         let squared = dot(edge, edge);
@@ -158,7 +163,8 @@ fn field_share(field: u32, leaf: vec4<u32>, origin: vec2<f32>) -> f32 {
     let blend = frame_floats_at(field + 1u).z;
     var blended = ExactField(vec2<f32>(0.0), 0.0);
     var started = false;
-    for (var index = 0u; index < leaf.z; index++) {
+    let count = min(leaf.z, saturating_product(remaining_frame_words(leaf.y), 4u));
+    for (var index = 0u; index < count; index++) {
         let member = listed_member(leaf, index);
         if (member_reaches_pixel(field, member, origin)) {
             let exact = member_exact(field, member, point);

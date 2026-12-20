@@ -5,6 +5,7 @@ const HOLDS_NOWHERE: u32 = 0u;
 const HOLDS_EVERYWHERE: u32 = 1u;
 const HOLDS_IN_PART: u32 = 2u;
 const WINDING_INSIDE_A_CONVEX_OUTLINE: i32 = 1;
+const MAX_INSCRIBED_BANDS: u32 = 2u;
 
 struct DomainScan {
     outcome: u32,
@@ -98,11 +99,20 @@ fn edge_integral(edge: Edge, low: f32, high: f32) -> f32 {
 }
 
 fn edge_count(region: Region) -> u32 {
-    return frame_word(region.at + 1u).x;
+    let words_per_edge = select(1u, 2u, region.kind == REGION_CONVEX);
+    let available = remaining_frame_words(region.at);
+    let edge_words = available - min(2u, available);
+    return min(frame_word(region.at + 1u).x, edge_words / words_per_edge);
 }
 
 fn inscribed_band_count(region: Region) -> u32 {
-    return select(0u, frame_word(region.at + 1u).y, region.kind == REGION_CONVEX);
+    if (region.kind != REGION_CONVEX) {
+        return 0u;
+    }
+    let available = remaining_frame_words(region.at);
+    let offset = 2u + 2u * edge_count(region);
+    let band_words = available - min(offset, available);
+    return min(frame_word(region.at + 1u).y, min(MAX_INSCRIBED_BANDS, band_words));
 }
 
 fn inscribed_band(region: Region, index: u32) -> vec4<f32> {
@@ -240,7 +250,8 @@ fn area_left_of_within(edge: Edge, top: f32, bottom: f32, span: vec2<f32>) -> f3
 
 fn lies_in_inscribed_band(region: Region, domain: vec4<f32>) -> bool {
     var inside = false;
-    for (var index = 0u; index < inscribed_band_count(region); index++) {
+    let count = inscribed_band_count(region);
+    for (var index = 0u; index < count; index++) {
         let band = inscribed_band(region, index);
         if (all(band.xy <= domain.xy) && all(domain.zw <= band.zw)) {
             inside = true;
@@ -415,6 +426,10 @@ fn strip_area(regions: Regions, swept: u32, count: u32, span: vec2<f32>, strip: 
     return area;
 }
 
+fn saturating_add(first: u32, second: u32) -> u32 {
+    return select(first + second, 0xffffffffu, second > 0xffffffffu - first);
+}
+
 fn saturating_product(first: u32, second: u32) -> u32 {
     let product = first * second;
     return select(product, 0xffffffffu, first != 0u && product / first != second);
@@ -466,7 +481,7 @@ fn sweep_covered_area(regions: Regions, pixel: vec4<f32>) -> f32 {
             swept_count += 1u;
             single_index = index;
             single_scan = scan;
-            edges += select(edge_count(region), scan.partial_edges, scan.masked);
+            edges = saturating_add(edges, select(edge_count(region), scan.partial_edges, scan.masked));
         }
     }
     if (empty) {
@@ -481,8 +496,8 @@ fn sweep_covered_area(regions: Regions, pixel: vec4<f32>) -> f32 {
     }
     let subset = EdgeSubset(use_edge_mask, single_scan.edge_mask, single_scan.first_edge, single_scan.last_edge + 1u, single_scan.winding_left);
     let span = domain.xz;
-    let events_of_each_edge = 2u * edges;
-    let strips = saturating_product(events_of_each_edge, edges + 1u);
+    let events_of_each_edge = saturating_product(2u, edges);
+    let strips = saturating_product(events_of_each_edge, saturating_add(edges, 1u));
     var area = 0.0;
     var top = domain.y;
     for (var strip = 0u; top < domain.w && strip < strips; strip++) {

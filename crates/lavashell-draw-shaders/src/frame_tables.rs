@@ -18,6 +18,12 @@ pub(crate) enum FrameTable {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameWordBounds {
+    Omitted,
+    Included,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameTableSlot {
     pub(crate) table: FrameTable,
     pub(crate) resource: ShaderResource,
@@ -69,7 +75,14 @@ impl FrameStorage {
         }
     }
 
-    pub(crate) fn declarations(self, slots: &[FrameTableSlot]) -> String {
+    const fn word_count_source(self) -> &'static str {
+        match self {
+            Self::StorageBuffer => include_str!("shaders/frame_tables/buffer_word_count.wgsl"),
+            Self::TexelTable => include_str!("shaders/frame_tables/texel_word_count.wgsl"),
+        }
+    }
+
+    pub(crate) fn declarations(self, slots: &[FrameTableSlot], bounds: FrameWordBounds) -> String {
         let shared = self.shared_source().filter(|_| !slots.is_empty());
         let tables = (slots.iter()).flat_map(|&slot| {
             [
@@ -81,8 +94,15 @@ impl FrameStorage {
                 self.accessor_source(slot.table).to_owned(),
             ]
         });
+        let word_bounds = (bounds == FrameWordBounds::Included).then(|| {
+            [
+                self.word_count_source().to_owned(),
+                include_str!("shaders/frame_tables/word_bounds.wgsl").to_owned(),
+            ]
+        });
         (shared.map(str::to_owned).into_iter())
             .chain(tables)
+            .chain(word_bounds.into_iter().flatten())
             .collect()
     }
 }

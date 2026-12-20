@@ -206,6 +206,17 @@ const DISPATCHES: &[Dispatch] = &[
     },
     Dispatch {
         included: |features| features.contains(Fields),
+        signature: "fn member_shape(area: vec4<u32>) -> vec4<u32>",
+        prologue: &[],
+        arms: &[Arm {
+            needs: &[Paths],
+            guard: "area.x == MEMBER_AREA_POLYGON",
+            body: "return vec4<u32>(SHAPE_PATH, area.y, area.z, 0u);",
+        }],
+        fallback: "return vec4<u32>(SHAPE_ROUNDED_RECT, area.y, 0u, 0u);",
+    },
+    Dispatch {
+        included: |features| features.contains(Fields) && features.contains(Clips),
         signature: "fn member_region(area: vec4<u32>, outside: bool, origin: vec2<f32>) -> Region",
         prologue: &[],
         arms: &[Arm {
@@ -214,6 +225,17 @@ const DISPATCHES: &[Dispatch] = &[
             body: "return path_region(area.y, outside, area.z, origin);",
         }],
         fallback: "return convex_region(area.y, outside, origin);",
+    },
+    Dispatch {
+        included: |features| features.contains(Fields) && features.contains(Clips),
+        signature: "fn field_region(field: u32, outside: bool, origin: vec2<f32>) -> Region",
+        prologue: &["let pixel = field_pixel(field, origin);"],
+        arms: &[Arm {
+            needs: &[],
+            guard: "pixel.kind == FIELD_PIXEL_MEMBER",
+            body: "return member_region(frame_word(field_member_at(field, pixel.member) + 2u), outside, origin);",
+        }],
+        fallback: "return convex_region(frame_word(field).w, outside || pixel.kind == FIELD_PIXEL_BLENDED, origin);",
     },
     Dispatch {
         included: with_partial_coverage,
@@ -234,6 +256,17 @@ const DISPATCHES: &[Dispatch] = &[
         fallback: "return vec4<f32>(0.0, 0.0, 1.0, 1.0);",
     },
     Dispatch {
+        included: with_edges,
+        signature: "fn resolved_regions(regions: Regions) -> Regions",
+        prologue: &[],
+        arms: &[Arm {
+            needs: &[Fields],
+            guard: "regions.shape.x == SHAPE_FIELD",
+            body: "return Regions(field_shape(regions.shape.y, regions.origin), regions.clips, regions.placement_clips, regions.origin, regions.device_origin, regions.mask_capacity);",
+        }],
+        fallback: "return regions;",
+    },
+    Dispatch {
         included: with_partial_coverage,
         signature: "fn covered_area(regions: Regions, domain: vec4<f32>) -> f32",
         prologue: &[],
@@ -246,7 +279,7 @@ const DISPATCHES: &[Dispatch] = &[
             Arm {
                 needs: &[Edges],
                 guard: "",
-                body: "return sweep_covered_area(regions, domain);",
+                body: "return sweep_covered_area(resolved_regions(regions), domain);",
             },
         ],
         fallback: "return domain_area(domain);",
@@ -281,11 +314,6 @@ const DISPATCHES: &[Dispatch] = &[
                 guard: "shape.x == SHAPE_SHADOW",
                 body: "return select(0u, 1u, shape.w == SHADOW_CUT);",
             },
-            Arm {
-                needs: &[Fields],
-                guard: "shape.x == SHAPE_FIELD",
-                body: "return 1u;",
-            },
         ],
         fallback: "return 0u;",
     },
@@ -313,11 +341,6 @@ const DISPATCHES: &[Dispatch] = &[
                 needs: &[Shadow],
                 guard: "shape.x == SHAPE_SHADOW",
                 body: "return convex_region(shape.y, true, origin);",
-            },
-            Arm {
-                needs: &[Fields],
-                guard: "shape.x == SHAPE_FIELD",
-                body: "return field_region(shape.y, false, origin);",
             },
         ],
         fallback: "return convex_region(shape.y, false, origin);",

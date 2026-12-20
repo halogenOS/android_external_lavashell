@@ -15,14 +15,15 @@ pub(crate) use entries::{
 use crate::bindings::{ShaderResource, TextureSlot};
 use crate::entry_point_module::EntryPointModule;
 use crate::error::DrawShaderError;
-use crate::frame_tables::{FrameTable, FrameTableSlot};
+use crate::frame_tables::{FrameTable, FrameTableSlot, FrameWordBounds};
 use crate::image_declarations::{ImageDeclaration, image_declarations};
 use crate::prelude::wgsl_prelude;
 use crate::shader_composer::draw_source;
-use crate::shader_groups::ShaderGroup;
+use crate::shader_groups::{ShaderFeature, ShaderGroup};
 use crate::target::ShaderTarget;
 use cache::cached_module;
 use lavashell_draw::{ProgramId, ProgramInput};
+use lavashell_enum_values::FlagSet;
 use naga::Module;
 use naga::front::wgsl;
 use std::sync::Arc;
@@ -119,6 +120,28 @@ impl ShaderProgram {
             Self::Draw(_) | Self::External | Self::Registered(_) => &DRAWN_FRAME_TABLES,
             Self::Blur(_) => &BLUR_FRAME_TABLES,
             Self::Encode | Self::Decode | Self::Copy | Self::Levels | Self::ShadowMask => &[],
+        }
+    }
+
+    fn frame_word_bounds(self) -> FrameWordBounds {
+        match self {
+            Self::Draw(group) => {
+                let features = group.features();
+                if features.contains(ShaderFeature::Edges)
+                    || features.contains(ShaderFeature::Gradient)
+                {
+                    FrameWordBounds::Included
+                } else {
+                    FrameWordBounds::Omitted
+                }
+            }
+            Self::External | Self::Registered(_) => FrameWordBounds::Included,
+            Self::Blur(_)
+            | Self::Encode
+            | Self::Decode
+            | Self::Copy
+            | Self::Levels
+            | Self::ShadowMask => FrameWordBounds::Omitted,
         }
     }
 
@@ -327,7 +350,9 @@ fn parse_module(
     let source = format!(
         "{}\n{}\n{}\n{}",
         sources.join("\n"),
-        target.frame_storage.declarations(program.frame_tables()),
+        target
+            .frame_storage
+            .declarations(program.frame_tables(), program.frame_word_bounds()),
         image_declarations(program.images()),
         wgsl_prelude(target)?
     );
