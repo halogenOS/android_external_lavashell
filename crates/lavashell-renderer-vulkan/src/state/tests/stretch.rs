@@ -6,12 +6,17 @@ use lavashell_core::prelude::{
     SceneBuilder, Size, TouchId, View, Viewport,
 };
 use lavashell_core::scene::tree::{
-    Content, EdgeStretch, GroupValues, Node, Packet, SceneTree, damp_stretch,
+    Content, EdgeStretch, GroupScope, GroupValues, Node, Packet, SceneTree, damp_stretch,
 };
 use lavashell_core::scroll::ScrollState;
+use lavashell_core::shape::{Corners, RoundedRect as SceneRoundedRect};
 use lavashell_core::view::{InputEvent, frame_into_at};
-use lavashell_draw::WorkingColor;
+use lavashell_draw::{ProgramId, ProgramLayer, WorkingColor};
+use lavashell_draw_shaders::{DualSource, Program as ShaderProgram, ShaderTarget};
+use lavashell_renderer::StretchProgram;
 use lavashell_test_fixtures::{NoText, WithoutFailures, finger_at_millis, insert, show_all};
+use lavashell_test_vulkan::validate_with_spirv_val;
+use lavashell_vulkan::{ShaderStage, ValidatedShaderWords};
 use std::time::Duration;
 
 const SURFACE_WIDTH: u32 = 160;
@@ -146,13 +151,13 @@ fn attach_headless(store: &Store) -> Result<RendererState<NoControl>, TestError>
     Ok(state)
 }
 
-fn draw_and_compare(
+fn draw_and_compare_with_stats(
     state: &mut RendererState<NoControl>,
     captured: &super::captured_frames::CapturedFrames,
     snapshot: &SceneSnapshot,
     sequence: u64,
     now: Duration,
-) -> Result<WorkingImage, TestError> {
+) -> Result<(WorkingImage, u64), TestError> {
     let window = surface_viewport();
     let surface_state = SurfaceState::default();
     let present = PresentFrame {
@@ -180,7 +185,17 @@ fn draw_and_compare(
     .render()?;
     let beyond = pixels_beyond_the_reference(&working, &reference);
     assert!(beyond.is_empty(), "{} pixels: {beyond:?}", beyond.len());
-    Ok(working)
+    Ok((working, drawn.stats.damaged_pixels))
+}
+
+fn draw_and_compare(
+    state: &mut RendererState<NoControl>,
+    captured: &super::captured_frames::CapturedFrames,
+    snapshot: &SceneSnapshot,
+    sequence: u64,
+    now: Duration,
+) -> Result<WorkingImage, TestError> {
+    Ok(draw_and_compare_with_stats(state, captured, snapshot, sequence, now)?.0)
 }
 
 fn solid_pixel(color: Color) -> WorkingPixel {
@@ -195,6 +210,51 @@ fn assert_pixel_near(actual: WorkingPixel, expected: WorkingPixel) {
         .zip(expected.channels())
         .all(|(drawn, want)| (drawn - want).abs() <= WORKING_STEP_PER_WRITE * 4.0);
     assert!(near, "{actual:?} is not near {expected:?}");
+}
+
+#[test]
+fn stretch_shader_compiles_for_vulkan_spirv_and_webgpu_wgsl() -> Result<(), TestError> {
+    let store = registered();
+    let programs = ProgramLayer::registered_in(&store)?;
+    let id = ProgramId::of::<StretchProgram>();
+    let registered = programs
+        .programs()
+        .find_map(|(registered_id, program)| (registered_id == id).then_some(*program))
+        .ok_or(TestError::Missing("registered stretch program"))?;
+
+    for (dual_source, entries) in [
+        (
+            DualSource::Supported,
+            &["fs_program_single", "fs_program_dual", "fs_program_read"][..],
+        ),
+        (
+            DualSource::Unsupported,
+            &["fs_program_single", "fs_program_read"][..],
+        ),
+    ] {
+        let webgpu = ShaderProgram::parse_registered(
+            id,
+            registered.wgsl(),
+            registered.input(),
+            ShaderTarget::webgpu(dual_source),
+        )?;
+        for entry in entries {
+            let wgsl = webgpu.entry_point(entry)?.write_wgsl()?;
+            assert!(!wgsl.is_empty(), "empty WGSL for {entry}");
+        }
+    }
+
+    let vulkan = ShaderProgram::parse_registered(
+        id,
+        registered.wgsl(),
+        registered.input(),
+        ShaderTarget::VULKAN,
+    )?;
+    for entry in ["fs_program_single", "fs_program_dual", "fs_program_read"] {
+        let words = ValidatedShaderWords::compile(vulkan.module(), ShaderStage::Fragment, entry)?;
+        validate_with_spirv_val(&words)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -260,6 +320,212 @@ fn vulkan_stretch_warps_vertical_and_horizontal_pulls_and_matches_reference()
     Ok(())
 }
 
+fn full_surface_rect() -> Rect {
+    Rect::new(
+        Dp::ZERO,
+        Dp::ZERO,
+        Dp::new(f64::from(SURFACE_WIDTH)),
+        Dp::new(f64::from(SURFACE_HEIGHT)),
+    )
+}
+
+#[test]
+fn vulkan_clipped_stretch_avoids_stale_offscreen_texels() -> Result<(), TestError> {
+    let store = registered();
+    let mut state = attach_headless(&store)?;
+    let captured = capturing(&mut state, &store)?;
+    let intensity = damp_stretch(1.0);
+    let full = full_surface_rect();
+
+    let mut prior = SceneTree::default();
+    let prior_fill = Packet::new(Arc::from([fill(full, ACCENT)]))?;
+    show_all(
+        &mut prior,
+        [
+            insert(
+                1,
+                None,
+                0,
+                Node::Group(
+                    GroupValues {
+                        stretch: Some(EdgeStretch::along(full, Axis::Vertical, intensity)),
+                        ..GroupValues::default()
+                    }
+                    .into(),
+                ),
+            ),
+            insert(2, Some(1), 0, Node::Leaf(Content::Packet(prior_fill))),
+        ],
+    )?;
+    let prior_frame =
+        draw_and_compare(&mut state, &captured, &prior.snapshot(), 1, Duration::ZERO)?;
+    assert_pixel_near(prior_frame.pixel(70, 50), solid_pixel(ACCENT));
+
+    let background = Packet::new(Arc::from([fill(full, OUTER_BG)]))?;
+    let vertical_content = Packet::new(Arc::from([
+        fill(Rect::new(0.dp(), 0.dp(), 100.dp(), 50.dp()), FIRST_STRIPE),
+        fill(Rect::new(0.dp(), 50.dp(), 100.dp(), 50.dp()), SECOND_STRIPE),
+    ]))?;
+    let mut clipped = SceneTree::default();
+    show_all(
+        &mut clipped,
+        [
+            insert(1, None, 0, Node::Leaf(Content::Packet(background))),
+            insert(
+                2,
+                None,
+                1,
+                Node::Group(
+                    GroupValues {
+                        clip: Some(SceneRoundedRect::new(
+                            Rect::new(0.dp(), 50.dp(), 160.dp(), 110.dp()),
+                            Corners::default(),
+                        )),
+                        ..GroupValues::default()
+                    }
+                    .into(),
+                ),
+            ),
+            insert(
+                3,
+                Some(2),
+                0,
+                Node::Group(
+                    GroupValues {
+                        transform: Affine::translate(Point::new(
+                            Dp::new(VIEWPORT_X),
+                            Dp::new(VIEWPORT_Y),
+                        )),
+                        clip: Some(SceneRoundedRect::new(
+                            Rect::new(0.dp(), 20.dp(), 100.dp(), 80.dp()),
+                            Corners::default(),
+                        )),
+                        stretch: Some(EdgeStretch::along(
+                            local_viewport(),
+                            Axis::Vertical,
+                            intensity,
+                        )),
+                        scope: Some(
+                            GroupScope::Clip {
+                                rect: Rect::new(10.dp(), 0.dp(), 80.dp(), 100.dp()),
+                                corners: Corners::default(),
+                            }
+                            .into(),
+                        ),
+                        ..GroupValues::default()
+                    }
+                    .into(),
+                ),
+            ),
+            insert(4, Some(3), 0, Node::Leaf(Content::Packet(vertical_content))),
+        ],
+    )?;
+    let clipped_frame = draw_and_compare(
+        &mut state,
+        &captured,
+        &clipped.snapshot(),
+        2,
+        Duration::ZERO,
+    )?;
+    assert_pixel_near(clipped_frame.pixel(70, 49), solid_pixel(OUTER_BG));
+    assert_pixel_near(clipped_frame.pixel(70, 50), solid_pixel(FIRST_STRIPE));
+    assert_pixel_near(clipped_frame.pixel(25, 70), solid_pixel(OUTER_BG));
+    assert_pixel_near(clipped_frame.pixel(70, 81), solid_pixel(FIRST_STRIPE));
+    Ok(())
+}
+
+fn transformed_striped_tree(
+    transform: Affine,
+    stretch: EdgeStretch,
+    stripes: [Rect; 2],
+) -> Result<SceneTree, TestError> {
+    let background = Packet::new(Arc::from([fill(full_surface_rect(), OUTER_BG)]))?;
+    let content = Packet::new(Arc::from([
+        fill(stripes[0], FIRST_STRIPE),
+        fill(stripes[1], SECOND_STRIPE),
+    ]))?;
+    let mut tree = SceneTree::default();
+    show_all(
+        &mut tree,
+        [
+            insert(1, None, 0, Node::Leaf(Content::Packet(background))),
+            insert(
+                2,
+                None,
+                1,
+                Node::Group(
+                    GroupValues {
+                        transform,
+                        stretch: Some(stretch),
+                        ..GroupValues::default()
+                    }
+                    .into(),
+                ),
+            ),
+            insert(3, Some(2), 0, Node::Leaf(Content::Packet(content))),
+        ],
+    )?;
+    Ok(tree)
+}
+
+#[test]
+fn vulkan_rotated_and_mirrored_stretch_matches_reference() -> Result<(), TestError> {
+    let store = registered();
+    let mut state = attach_headless(&store)?;
+    let captured = capturing(&mut state, &store)?;
+    let intensity = damp_stretch(1.0);
+    let rotated = transformed_striped_tree(
+        Affine {
+            xx: 0.0,
+            xy: -1.0,
+            yx: 1.0,
+            yy: 0.0,
+            translation: Point::new(130.dp(), 30.dp()),
+        },
+        EdgeStretch::along(local_viewport(), Axis::Vertical, intensity),
+        [
+            Rect::new(0.dp(), 0.dp(), 100.dp(), 50.dp()),
+            Rect::new(0.dp(), 50.dp(), 100.dp(), 50.dp()),
+        ],
+    )?;
+    let rotated_frame = draw_and_compare(
+        &mut state,
+        &captured,
+        &rotated.snapshot(),
+        1,
+        Duration::ZERO,
+    )?;
+    assert_pixel_near(rotated_frame.pixel(129, 80), solid_pixel(FIRST_STRIPE));
+    assert_pixel_near(rotated_frame.pixel(78, 80), solid_pixel(FIRST_STRIPE));
+    assert_pixel_near(rotated_frame.pixel(76, 80), solid_pixel(SECOND_STRIPE));
+
+    let mirrored = transformed_striped_tree(
+        Affine {
+            xx: -1.0,
+            xy: 0.0,
+            yx: 0.0,
+            yy: 1.0,
+            translation: Point::new(120.dp(), 30.dp()),
+        },
+        EdgeStretch::along(local_viewport(), Axis::Horizontal, intensity),
+        [
+            Rect::new(0.dp(), 0.dp(), 50.dp(), 100.dp()),
+            Rect::new(50.dp(), 0.dp(), 50.dp(), 100.dp()),
+        ],
+    )?;
+    let mirrored_frame = draw_and_compare(
+        &mut state,
+        &captured,
+        &mirrored.snapshot(),
+        2,
+        Duration::ZERO,
+    )?;
+    assert_pixel_near(mirrored_frame.pixel(119, 80), solid_pixel(FIRST_STRIPE));
+    assert_pixel_near(mirrored_frame.pixel(68, 80), solid_pixel(FIRST_STRIPE));
+    assert_pixel_near(mirrored_frame.pixel(66, 80), solid_pixel(SECOND_STRIPE));
+    Ok(())
+}
+
 #[test]
 fn vulkan_partial_damage_while_stretched_matches_full_repaint() -> Result<(), TestError> {
     let store = registered();
@@ -267,8 +533,11 @@ fn vulkan_partial_damage_while_stretched_matches_full_repaint() -> Result<(), Te
     let captured = capturing(&mut state, &store)?;
     let stretch = EdgeStretch::along(local_viewport(), Axis::Vertical, damp_stretch(1.0));
     let mut scene = striped_tree_with_badge(Axis::Vertical, Some(stretch), Some(FIRST_STRIPE))?;
-    let initial = draw_and_compare(&mut state, &captured, &scene.snapshot(), 1, Duration::ZERO)?;
+    let (initial, first_damaged) =
+        draw_and_compare_with_stats(&mut state, &captured, &scene.snapshot(), 1, Duration::ZERO)?;
     assert_pixel_near(initial.pixel(60, 80), solid_pixel(FIRST_STRIPE));
+    let full_surface_pixels = u64::from(SURFACE_WIDTH) * u64::from(SURFACE_HEIGHT);
+    assert_eq!(first_damaged, full_surface_pixels);
 
     let updated_badge = Packet::new(Arc::from([fill(
         Rect::new(30.dp(), 44.dp(), 20.dp(), 12.dp()),
@@ -281,7 +550,11 @@ fn vulkan_partial_damage_while_stretched_matches_full_repaint() -> Result<(), Te
             content: Content::Packet(updated_badge),
         },
     )?;
-    let updated = draw_and_compare(&mut state, &captured, &scene.snapshot(), 2, Duration::ZERO)?;
+    let (updated, second_damaged_total) =
+        draw_and_compare_with_stats(&mut state, &captured, &scene.snapshot(), 2, Duration::ZERO)?;
+    let second_damaged = second_damaged_total - first_damaged;
+    assert!(second_damaged > 0);
+    assert!(second_damaged < full_surface_pixels);
     assert_pixel_near(updated.pixel(60, 80), solid_pixel(ACCENT));
     Ok(())
 }

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::geometry::Viewport;
 use crate::retained::Extent;
+use crate::scene::Affine;
 use crate::units::Dp;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -104,13 +105,20 @@ struct Enclosing {
     stretch_depth: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ActiveStretch {
+    stretch: EdgeStretch,
+    world: Affine,
+    world_inverse: Affine,
+}
+
 struct Pass<'a> {
     records: &'a mut HashMap<NodeKey, Record>,
     presentation: u64,
     visited_existing: usize,
     pixel: Dp,
     scope: Enclosing,
-    stretches: Vec<EdgeStretch>,
+    stretches: Vec<ActiveStretch>,
     damage: Option<Rect>,
 }
 
@@ -219,8 +227,14 @@ impl Pass<'_> {
     }
 
     fn map_through_stretches(&self, rect: Rect) -> Rect {
-        self.stretches.iter().rev().fold(rect, |current, stretch| {
-            stretch.map_content_rect_to_screen(current)
+        self.stretches.iter().rev().fold(rect, |current, active| {
+            let local = active.world_inverse.map_rect(current);
+            let warped = active.stretch.map_content_rect_to_screen(local);
+            if warped == local {
+                current
+            } else {
+                active.world.map_rect(warped)
+            }
         })
     }
 
@@ -256,9 +270,13 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
         }
         .map(|rect| self.map_through_stretches(rect));
         if let Some(stretch) = active_stretch
-            && let Extent::Within(bounds) = Extent::from(stretch.bounds).mapped(group.world)
+            && let Some(world_inverse) = group.world.inverse()
         {
-            self.stretches.push(EdgeStretch { bounds, ..stretch });
+            self.stretches.push(ActiveStretch {
+                stretch,
+                world: group.world,
+                world_inverse,
+            });
         }
         let enclosed = Enclosing {
             changed: self.scope.changed,

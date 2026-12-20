@@ -10,6 +10,7 @@ mod platform;
 mod private_text;
 mod scene;
 mod scene_tree;
+mod stretch;
 mod surface;
 pub mod test_bus;
 pub mod test_portal;
@@ -24,5 +25,6 @@ pub use platform::{
 pub use private_text::{PrivateTextEncodingError, private_text};
 pub use scene::RecordedScene;
 pub use scene_tree::{insert, show_all, tree_of_leaves, tree_with_leaf};
+pub use stretch::{StretchReference, stretch_sample_point};
 pub use surface::issued_surface_id;
 pub use text::NoText;

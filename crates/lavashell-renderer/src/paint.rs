@@ -9,7 +9,7 @@ use crate::bridge::GradientPaints;
 use crate::cached_paths::CachedPaths;
 use crate::decoded_images::DecodedImages;
 use crate::failure::Failures;
-use crate::plan::LeafRecorder;
+use crate::plan::{LeafRecorder, PlanViewport};
 use crate::shader_fills::ShaderFills;
 use crate::source_filters::SourceFilters;
 use crate::text::{TextConfiguration, TextPainting};
@@ -20,7 +20,7 @@ use lavashell_core::scene::tree::Presented;
 use lavashell_core::surface::{PerSurface, SurfaceId};
 use lavashell_draw::{
     Clip, ClipShape, ClipSide, ExecutionPlan, FillRule, FrameSession, LeafDraft, PathData,
-    PixelExtent, ProgramLayer,
+    PixelExtent, PixelRect, ProgramLayer,
 };
 use lavashell_store::Store;
 use std::sync::Arc;
@@ -118,12 +118,23 @@ impl Painter {
             paths: &self.paths,
             gradients: &self.gradients,
         };
+        let full_extent = PixelRect::from_extent(frame.extent);
+        let root_clip = match frame.outline {
+            Some(outline) => outline
+                .bounds_under(dp_to_output)
+                .ok()
+                .map_or(Some(full_extent), |bounds| bounds.intersect(full_extent)),
+            None => Some(full_extent),
+        };
         let steps = crate::plan::plan(
             recorder,
             frame.tree,
-            frame.dp_to_output,
-            dp_to_output,
-            frame.extent,
+            PlanViewport {
+                dp_to_output: frame.dp_to_output,
+                output_transform: dp_to_output,
+                extent: frame.extent,
+                root_clip,
+            },
             &mut self.packet_cache,
             self.last_planned_steps,
         );

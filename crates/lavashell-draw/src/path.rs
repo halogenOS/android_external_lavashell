@@ -96,7 +96,7 @@ impl PathData {
         self.points().next().is_none()
     }
 
-    pub(crate) fn bounds_under(&self, transform: AffineTransform) -> Result<PixelRect, DrawError> {
+    pub fn bounds_under(&self, transform: AffineTransform) -> Result<PixelRect, DrawError> {
         PixelRect::bounding(
             self.points()
                 .map(|point| transform.apply(point.x(), point.y())),

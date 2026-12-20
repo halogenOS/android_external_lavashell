@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Screen, assert_near, fill, group, leaf, premultiplied, rect, tree};
-use crate::StretchParameters;
+use super::{Screen, assert_near, fill, leaf, premultiplied, rect, tree};
 use crate::test_error::TestError;
 use lavashell_core::prelude::*;
 use lavashell_core::scene::tree::{
-    Content, EdgeStretch, GroupValues, NON_ZERO_EPSILON, Node, Packet, SceneTree, damp_stretch,
+    Change, Content, DamageTracker, EdgeStretch, Group, GroupScope, GroupValues, NON_ZERO_EPSILON,
+    Node, Packet, SceneNodeId, SceneTree, Slot, TranslationAlignment, damp_stretch,
 };
 use lavashell_core::scroll::ScrollState;
+use lavashell_core::shape::{Corners, RoundedRect as SceneRoundedRect};
 use lavashell_core::view::{InputEvent, frame_into_at};
 use lavashell_test_fixtures::{NoText, WithoutFailures, finger_at_millis, insert};
 use std::sync::Arc;
@@ -30,10 +31,6 @@ fn full_damage() -> Rect {
         f64::from(SURFACE_WIDTH),
         f64::from(SURFACE_HEIGHT),
     )
-}
-
-fn viewport_rect() -> Rect {
-    rect(VIEWPORT_X, VIEWPORT_Y, VIEWPORT_SIZE, VIEWPORT_SIZE)
 }
 
 fn striped_tree(
@@ -92,14 +89,28 @@ fn local_viewport() -> Rect {
     rect(0.0, 0.0, VIEWPORT_SIZE, VIEWPORT_SIZE)
 }
 
+fn closed_form_stretch_source(coord: f64, origin: f64, size: f64, stretch: f64) -> f64 {
+    let u = ((coord - origin) / size).clamp(0.0, 1.0);
+    let mapped = if stretch > 0.0 {
+        1.0 / (1.0 + stretch) - (1.0 - u) / (1.0 + stretch * (1.0 - 0.7 * u))
+    } else if stretch < 0.0 {
+        let a = -stretch;
+        1.0 - 1.0 / (1.0 + a) + u / (1.0 + a * (0.3 + 0.7 * u))
+    } else {
+        u
+    };
+    let min_center = origin.floor() + 0.5;
+    let max_center = (origin + size).ceil() - 0.5;
+    (origin + size * mapped).clamp(min_center, max_center)
+}
+
 fn expected_two_stripe_color(
     coord: f64,
     origin: f64,
     size: f64,
     stretch: f64,
 ) -> Result<lavashell_draw::WorkingPixel, TestError> {
-    let parameters = StretchParameters::new([origin, origin], [size, size], [stretch, 0.0])?;
-    let src = parameters.source_point([coord, origin + 0.5])[0];
+    let src = closed_form_stretch_source(coord, origin, size, stretch);
     let boundary = origin + size * 0.5;
     let first = premultiplied(FIRST_STRIPE, 1.0)?;
     let second = premultiplied(SECOND_STRIPE, 1.0)?;
@@ -240,18 +251,50 @@ fn resting_stretch_matches_unstretched_and_emits_no_offscreen_pass() -> Result<(
 }
 
 #[test]
-fn partial_damage_inside_a_stretched_viewport_matches_a_full_repaint() -> Result<(), TestError> {
+fn damage_tracker_partial_damage_inside_a_stretched_viewport_matches_a_full_repaint()
+-> Result<(), TestError> {
     let stretch = EdgeStretch::along(local_viewport(), Axis::Vertical, damp_stretch(1.0));
-    let before = striped_tree(Axis::Vertical, Some(stretch), None)?;
-    let badge = fill(rect(30.0, 44.0, 20.0, 12.0), ACCENT);
-    let after = striped_tree(Axis::Vertical, Some(stretch), Some(badge))?;
+    let mut scene = striped_tree(Axis::Vertical, Some(stretch), None)?;
+    let initial_badge = Packet::new(Arc::from([fill(
+        rect(30.0, 44.0, 20.0, 12.0),
+        FIRST_STRIPE,
+    )]))?;
+    scene.apply_change(
+        SceneTree::ROOT,
+        insert(4, Some(2), 1, Node::Leaf(Content::Packet(initial_badge))),
+    )?;
+
+    let viewport = Viewport::new(
+        Size::new(
+            Dp::new(f64::from(SURFACE_WIDTH)),
+            Dp::new(f64::from(SURFACE_HEIGHT)),
+        ),
+        Density::ONE,
+    );
+    let mut tracker = DamageTracker::default();
+    let first_damage = tracker.damage(scene.snapshot().at(Duration::ZERO), viewport);
+    assert_eq!(first_damage, Some(full_damage()));
 
     let mut partial = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
-    partial.paint(&before, Some(full_damage()))?;
-    partial.paint(&after, Some(rect(45.0, 72.0, 30.0, 24.0)))?;
+    partial.paint(&scene, first_damage)?;
+
+    let updated_badge = Packet::new(Arc::from([fill(rect(30.0, 44.0, 20.0, 12.0), ACCENT)]))?;
+    scene.apply_change(
+        SceneTree::ROOT,
+        Change::SetContent {
+            id: SceneNodeId(4),
+            content: Content::Packet(updated_badge),
+        },
+    )?;
+    let second_damage = tracker.damage(scene.snapshot().at(Duration::ZERO), viewport);
+    let damage_rect = second_damage.ok_or(TestError::Missing("tracked partial damage"))?;
+    assert!(damage_rect.width < Dp::new(f64::from(SURFACE_WIDTH)));
+    assert!(damage_rect.height < Dp::new(f64::from(SURFACE_HEIGHT)));
+
+    partial.paint(&scene, second_damage)?;
 
     let mut full = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
-    full.paint(&after, Some(full_damage()))?;
+    full.paint(&scene, Some(full_damage()))?;
     assert_eq!(partial.pixels(), full.pixels());
     Ok(())
 }
@@ -397,30 +440,351 @@ fn view_drag_past_top_and_bottom_edges_renders_anchored_stretched_pixels() -> Re
     Ok(())
 }
 
+fn full_surface_accent_stretch(intensity: f64) -> Result<SceneTree, TestError> {
+    let full = rect(
+        0.0,
+        0.0,
+        f64::from(SURFACE_WIDTH),
+        f64::from(SURFACE_HEIGHT),
+    );
+    tree([
+        insert(
+            1,
+            None,
+            0,
+            Node::Group(
+                GroupValues {
+                    stretch: Some(EdgeStretch::along(full, Axis::Vertical, intensity)),
+                    ..GroupValues::default()
+                }
+                .into(),
+            ),
+        ),
+        leaf(2, Some(1), vec![fill(full, ACCENT)])?,
+    ])
+}
+
 #[test]
 fn stretch_composes_cleanly_with_group_clip_and_scope_clip() -> Result<(), TestError> {
-    let stretch = EdgeStretch::along(viewport_rect(), Axis::Vertical, damp_stretch(1.0));
-    let scene = tree([
-        group(
+    let intensity = damp_stretch(1.0);
+    let prior_frame = full_surface_accent_stretch(intensity)?;
+    let full = rect(
+        0.0,
+        0.0,
+        f64::from(SURFACE_WIDTH),
+        f64::from(SURFACE_HEIGHT),
+    );
+    let clipped_scene = tree([
+        leaf(1, None, vec![fill(full, OUTER_BG)])?,
+        insert(
+            2,
+            None,
             1,
-            GroupValues {
-                stretch: Some(stretch),
-                ..GroupValues::default()
-            },
+            Node::Group(
+                GroupValues {
+                    clip: Some(SceneRoundedRect::new(
+                        rect(0.0, 50.0, f64::from(SURFACE_WIDTH), 110.0),
+                        Corners::default(),
+                    )),
+                    ..GroupValues::default()
+                }
+                .into(),
+            ),
+        ),
+        insert(
+            3,
+            Some(2),
+            0,
+            Node::Group(
+                GroupValues {
+                    transform: Affine::translate(Point::new(
+                        Dp::new(VIEWPORT_X),
+                        Dp::new(VIEWPORT_Y),
+                    )),
+                    clip: Some(SceneRoundedRect::new(
+                        rect(0.0, 20.0, VIEWPORT_SIZE, VIEWPORT_SIZE - 20.0),
+                        Corners::default(),
+                    )),
+                    stretch: Some(EdgeStretch::along(
+                        local_viewport(),
+                        Axis::Vertical,
+                        intensity,
+                    )),
+                    scope: Some(
+                        GroupScope::Clip {
+                            rect: rect(10.0, 0.0, VIEWPORT_SIZE - 20.0, VIEWPORT_SIZE),
+                            corners: Corners::default(),
+                        }
+                        .into(),
+                    ),
+                    ..GroupValues::default()
+                }
+                .into(),
+            ),
         ),
         leaf(
-            2,
-            Some(1),
+            4,
+            Some(3),
             vec![
-                fill(rect(20.0, 30.0, 100.0, 50.0), FIRST_STRIPE),
-                fill(rect(20.0, 80.0, 100.0, 50.0), SECOND_STRIPE),
+                fill(rect(0.0, 0.0, VIEWPORT_SIZE, 50.0), FIRST_STRIPE),
+                fill(rect(0.0, 50.0, VIEWPORT_SIZE, 50.0), SECOND_STRIPE),
             ],
         )?,
     ])?;
+
+    let mut screen = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
+    screen.paint(&prior_frame, Some(full_damage()))?;
+    screen.paint(&clipped_scene, Some(full_damage()))?;
+    assert_eq!(screen.painter.take_draw_failures().total(), 0);
+
+    assert_near(screen.pixel(70, 49), premultiplied(OUTER_BG, 1.0)?);
+    assert_near(screen.pixel(70, 50), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(70, 51), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(25, 70), premultiplied(OUTER_BG, 1.0)?);
+    assert_near(screen.pixel(115, 70), premultiplied(OUTER_BG, 1.0)?);
+    assert_near(screen.pixel(70, 81), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(70, 83), premultiplied(SECOND_STRIPE, 1.0)?);
+    Ok(())
+}
+
+#[test]
+fn fractional_density_keeps_anchored_edge_alpha_without_seam() -> Result<(), TestError> {
+    let density = 1.5;
+    let width = 240_u32;
+    let height = 240_u32;
+    let damage = Some(rect(
+        0.0,
+        0.0,
+        f64::from(width) / density,
+        f64::from(height) / density,
+    ));
+    let intensity = damp_stretch(1.0);
+    for (origin_dp, edge_y) in [(15.0, 22_u32), (14.8, 22_u32)] {
+        let make_scene = |stretch: Option<EdgeStretch>| -> Result<SceneTree, TestError> {
+            tree([
+                insert(
+                    1,
+                    None,
+                    0,
+                    Node::Group(
+                        GroupValues {
+                            transform: Affine::translate(Point::new(
+                                Dp::new(origin_dp),
+                                Dp::new(origin_dp),
+                            )),
+                            clip: Some(SceneRoundedRect::new(local_viewport(), Corners::default())),
+                            stretch,
+                            ..GroupValues::default()
+                        }
+                        .into(),
+                    ),
+                ),
+                leaf(
+                    2,
+                    Some(1),
+                    vec![
+                        fill(rect(-2.0, -2.0, VIEWPORT_SIZE + 4.0, 52.0), FIRST_STRIPE),
+                        fill(rect(-2.0, 50.0, VIEWPORT_SIZE + 4.0, 52.0), SECOND_STRIPE),
+                    ],
+                )?,
+            ])
+        };
+
+        let mut unstretched = Screen::new(width, height, Affine::scale(density, density))?;
+        unstretched.paint(&make_scene(None)?, damage)?;
+
+        let mut stretched = Screen::new(width, height, Affine::scale(density, density))?;
+        stretched.paint(
+            &make_scene(Some(EdgeStretch::along(
+                local_viewport(),
+                Axis::Vertical,
+                intensity,
+            )))?,
+            damage,
+        )?;
+        assert_eq!(stretched.painter.take_draw_failures().total(), 0);
+
+        assert_near(stretched.pixel(80, edge_y), unstretched.pixel(80, edge_y));
+        assert_near(
+            stretched.pixel(80, edge_y + 1),
+            premultiplied(FIRST_STRIPE, 1.0)?,
+        );
+    }
+    Ok(())
+}
+
+fn transformed_striped_scene(
+    transform: Affine,
+    stretch: EdgeStretch,
+    stripes: [Rect; 2],
+) -> Result<SceneTree, TestError> {
+    let background = Packet::new(Arc::from([fill(
+        rect(
+            0.0,
+            0.0,
+            f64::from(SURFACE_WIDTH),
+            f64::from(SURFACE_HEIGHT),
+        ),
+        OUTER_BG,
+    )]))?;
+    let content = Packet::new(Arc::from([
+        fill(stripes[0], FIRST_STRIPE),
+        fill(stripes[1], SECOND_STRIPE),
+    ]))?;
+    tree([
+        insert(1, None, 0, Node::Leaf(Content::Packet(background))),
+        insert(
+            2,
+            None,
+            1,
+            Node::Group(
+                GroupValues {
+                    transform,
+                    stretch: Some(stretch),
+                    ..GroupValues::default()
+                }
+                .into(),
+            ),
+        ),
+        insert(3, Some(2), 0, Node::Leaf(Content::Packet(content))),
+    ])
+}
+
+#[test]
+fn rotated_ancestor_warps_along_local_vertical_axis() -> Result<(), TestError> {
+    let intensity = damp_stretch(1.0);
+    let rotated = Affine {
+        xx: 0.0,
+        xy: -1.0,
+        yx: 1.0,
+        yy: 0.0,
+        translation: Point::new(Dp::new(130.0), Dp::new(30.0)),
+    };
+    let stretch = EdgeStretch::along(local_viewport(), Axis::Vertical, intensity);
+    let scene = transformed_striped_scene(
+        rotated,
+        stretch,
+        [
+            rect(0.0, 0.0, VIEWPORT_SIZE, 50.0),
+            rect(0.0, 50.0, VIEWPORT_SIZE, 50.0),
+        ],
+    )?;
     let mut screen = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
     screen.paint(&scene, Some(full_damage()))?;
-    assert_near(screen.pixel(70, 30), premultiplied(FIRST_STRIPE, 1.0)?);
-    assert_near(screen.pixel(70, 81), premultiplied(FIRST_STRIPE, 1.0)?);
-    assert_eq!(screen.pixel(70, 29).alpha(), 0.0);
+    assert_eq!(screen.painter.take_draw_failures().total(), 0);
+    assert_near(screen.pixel(129, 80), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(130, 80), premultiplied(OUTER_BG, 1.0)?);
+    assert_near(screen.pixel(78, 80), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(76, 80), premultiplied(SECOND_STRIPE, 1.0)?);
+
+    let rotated_inv = rotated
+        .inverse()
+        .ok_or(TestError::Missing("rotated inverse"))?;
+    let first = premultiplied(FIRST_STRIPE, 1.0)?;
+    let second = premultiplied(SECOND_STRIPE, 1.0)?;
+    for x in 30_u32..130 {
+        let local = rotated_inv.map_point(Point::new(Dp::new(f64::from(x) + 0.5), Dp::new(80.5)));
+        let src_device = rotated.map_point(stretch.map_screen_to_content(local));
+        let centred = src_device.x.get().clamp(30.5, 129.5) - 0.5;
+        let low = centred.floor();
+        let frac = centred - low;
+        let sample = |pixel: f64| if pixel >= 80.0 { first } else { second };
+        assert_near(
+            screen.pixel(x, 80),
+            sample(low) * (1.0 - frac) + sample(low + 1.0) * frac,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mirrored_ancestor_warps_toward_mirrored_edge() -> Result<(), TestError> {
+    let intensity = damp_stretch(1.0);
+    let mirrored = Affine {
+        xx: -1.0,
+        xy: 0.0,
+        yx: 0.0,
+        yy: 1.0,
+        translation: Point::new(Dp::new(120.0), Dp::new(30.0)),
+    };
+    let stretch = EdgeStretch::along(local_viewport(), Axis::Horizontal, intensity);
+    let scene = transformed_striped_scene(
+        mirrored,
+        stretch,
+        [
+            rect(0.0, 0.0, 50.0, VIEWPORT_SIZE),
+            rect(50.0, 0.0, 50.0, VIEWPORT_SIZE),
+        ],
+    )?;
+    let mut screen = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
+    screen.paint(&scene, Some(full_damage()))?;
+    assert_eq!(screen.painter.take_draw_failures().total(), 0);
+    assert_near(screen.pixel(119, 80), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(120, 80), premultiplied(OUTER_BG, 1.0)?);
+    assert_near(screen.pixel(68, 80), premultiplied(FIRST_STRIPE, 1.0)?);
+    assert_near(screen.pixel(66, 80), premultiplied(SECOND_STRIPE, 1.0)?);
+
+    let mirrored_inv = mirrored
+        .inverse()
+        .ok_or(TestError::Missing("mirrored inverse"))?;
+    let first = premultiplied(FIRST_STRIPE, 1.0)?;
+    let second = premultiplied(SECOND_STRIPE, 1.0)?;
+    for x in 20_u32..120 {
+        let local = mirrored_inv.map_point(Point::new(Dp::new(f64::from(x) + 0.5), Dp::new(80.5)));
+        let src_device = mirrored.map_point(stretch.map_screen_to_content(local));
+        let centred = src_device.x.get().clamp(20.5, 119.5) - 0.5;
+        let low = centred.floor();
+        let frac = centred - low;
+        let sample = |pixel: f64| if pixel >= 70.0 { first } else { second };
+        assert_near(
+            screen.pixel(x, 80),
+            sample(low) * (1.0 - frac) + sample(low + 1.0) * frac,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn snapped_scrolling_ancestor_matches_direct_placement_without_drift() -> Result<(), TestError> {
+    let intensity = damp_stretch(1.0);
+    let stretch = EdgeStretch::along(local_viewport(), Axis::Vertical, intensity);
+    let direct = striped_tree(Axis::Vertical, Some(stretch), None)?;
+
+    let background = Packet::new(Arc::from([fill(
+        rect(
+            0.0,
+            0.0,
+            f64::from(SURFACE_WIDTH),
+            f64::from(SURFACE_HEIGHT),
+        ),
+        OUTER_BG,
+    )]))?;
+    let content = Packet::new(Arc::from([
+        fill(rect(0.0, 0.0, VIEWPORT_SIZE, 50.0), FIRST_STRIPE),
+        fill(rect(0.0, 50.0, VIEWPORT_SIZE, 50.0), SECOND_STRIPE),
+    ]))?;
+    let snapped_parent = Group {
+        transform: Slot::Value(Affine::translate(Point::new(Dp::ZERO, Dp::new(-10.4)))),
+        translation_alignment: TranslationAlignment::Pixel,
+        ..Group::default()
+    };
+    let child_stretch = GroupValues {
+        transform: Affine::translate(Point::new(Dp::new(VIEWPORT_X), Dp::new(VIEWPORT_Y + 10.0))),
+        stretch: Some(stretch),
+        ..GroupValues::default()
+    };
+    let nested = tree([
+        insert(1, None, 0, Node::Leaf(Content::Packet(background))),
+        insert(2, None, 1, Node::Group(snapped_parent)),
+        insert(3, Some(2), 0, Node::Group(child_stretch.into())),
+        insert(4, Some(3), 0, Node::Leaf(Content::Packet(content))),
+    ])?;
+
+    let mut direct_screen = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
+    direct_screen.paint(&direct, Some(full_damage()))?;
+
+    let mut nested_screen = Screen::new(SURFACE_WIDTH, SURFACE_HEIGHT, Affine::IDENTITY)?;
+    nested_screen.paint(&nested, Some(full_damage()))?;
+    assert_eq!(nested_screen.pixels(), direct_screen.pixels());
     Ok(())
 }

@@ -41,6 +41,12 @@ pub(crate) enum TestError {
     #[error(transparent)]
     Draw(#[from] lavashell_draw::DrawError),
     #[error(transparent)]
+    Shader(#[from] lavashell_draw_shaders::DrawShaderError),
+    #[error(transparent)]
+    Spirv(#[from] lavashell_vulkan::ShaderError),
+    #[error(transparent)]
+    SpirvVal(#[from] lavashell_test_vulkan::SpirvValError),
+    #[error(transparent)]
     Programs(#[from] lavashell_draw::ProgramRegisteredTwice),
     #[error(transparent)]
     Scalar(#[from] lavashell_draw::ScalarError),

@@ -28,7 +28,9 @@ fn group_with_a_program_composites_offscreen_with_the_program_and_its_parameters
         RoundedRect::sharp(PixelRect::from_edges(8.0, 8.0, 12.0, 12.0)?),
     ];
     let group = Group {
-        program: Some(ProgramCall::<Darken>::new([0.25, 4.0], [[1.0, 2.0]], ReadsLayer).into()),
+        program: Some(
+            ProgramCall::<Darken>::new([0.25, 4.0], [[1.0, 2.0]], ReadsLayer::POINTWISE).into(),
+        ),
         ..Group::with_opacity(UnitInterval::ONE)
     };
     let mut session = FrameSession::default();

@@ -4,10 +4,11 @@ use crate::stretch::StretchProgram;
 use lavashell_core::prelude::*;
 use lavashell_core::units::NonNegativeDp;
 use lavashell_draw::{
-    Program, ProgramError, ProgramId, ReadsLayer, VectorPoint, WorkingPixel, register_program,
+    Program, ProgramError, ProgramId, ReadsLayer, WorkingPixel, register_program,
 };
 use lavashell_store::Store;
 use lavashell_test_draw_reference::register_reference_program;
+use lavashell_test_fixtures::{StretchReference, stretch_sample_point};
 
 pub const DIMMED: SourceFilterId = SourceFilterId(5);
 
@@ -47,9 +48,19 @@ pub fn register_dim(registered: &mut Store) {
 
 pub fn register_stretch_reference(registered: &mut Store) {
     register_reference_program::<StretchProgram>(registered, |parameters, _no_elements, site| {
-        let local = site.local()?;
-        let [x, y] = parameters.source_point([local.x(), local.y()]);
-        Ok(site.input_at(VectorPoint::new(x, y)?)?)
+        let sampled = stretch_sample_point(
+            StretchReference {
+                local_from_device: parameters.local_from_device,
+                device_from_local: parameters.device_from_local,
+                origin: parameters.origin,
+                size: parameters.size,
+                stretch: parameters.stretch,
+                sample_min: parameters.sample_min,
+                sample_max: parameters.sample_max,
+            },
+            site.local()?,
+        )?;
+        Ok(site.input_at(sampled)?)
     });
 }
 

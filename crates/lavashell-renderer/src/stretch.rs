@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_core::scene::tree::{INTERPOLATION_STRENGTH, NON_ZERO_EPSILON};
 use lavashell_draw::{
-    DrawError, Pod, Program, ProgramCall, ReadsLayer, Zeroable, narrow_f64_to_f32, register_program,
+    AffineTransform, DrawError, PixelRect, Pod, Program, ProgramCall, ReadsLayer, Zeroable,
+    narrow_f64_to_f32, register_program,
 };
 use lavashell_store::Store;
 
@@ -11,9 +11,13 @@ pub struct StretchProgram;
 #[bytemuck(crate = "lavashell_draw")]
 #[repr(C)]
 pub struct StretchParameters {
+    pub local_from_device: [f32; 6],
+    pub device_from_local: [f32; 6],
     pub origin: [f32; 2],
     pub size: [f32; 2],
     pub stretch: [f32; 2],
+    pub sample_min: [f32; 2],
+    pub sample_max: [f32; 2],
 }
 
 impl Program for StretchProgram {
@@ -25,38 +29,39 @@ impl Program for StretchProgram {
 impl StretchProgram {
     #[must_use]
     pub fn call(parameters: StretchParameters) -> ProgramCall<Self> {
-        ProgramCall::new(parameters, [], ReadsLayer)
+        ProgramCall::new(parameters, [], ReadsLayer::WHOLE_LAYER)
     }
 }
 
 impl StretchParameters {
-    pub fn new(origin: [f64; 2], size: [f64; 2], stretch: [f64; 2]) -> Result<Self, DrawError> {
+    pub fn new(
+        local_from_device: AffineTransform,
+        device_from_local: AffineTransform,
+        local_bounds: PixelRect,
+        stretch: [f64; 2],
+        valid_device_bounds: PixelRect,
+    ) -> Result<Self, DrawError> {
+        let covered = valid_device_bounds.covered_pixels();
+        let (min_x, max_x) = sample_span(covered.min_x(), covered.max_x());
+        let (min_y, max_y) = sample_span(covered.min_y(), covered.max_y());
         Ok(Self {
-            origin: [narrow_f64_to_f32(origin[0])?, narrow_f64_to_f32(origin[1])?],
-            size: [narrow_f64_to_f32(size[0])?, narrow_f64_to_f32(size[1])?],
+            local_from_device: narrow_matrix(local_from_device.matrix())?,
+            device_from_local: narrow_matrix(device_from_local.matrix())?,
+            origin: [
+                narrow_f64_to_f32(local_bounds.min_x())?,
+                narrow_f64_to_f32(local_bounds.min_y())?,
+            ],
+            size: [
+                narrow_f64_to_f32(local_bounds.width())?,
+                narrow_f64_to_f32(local_bounds.height())?,
+            ],
             stretch: [
                 narrow_f64_to_f32(stretch[0])?,
                 narrow_f64_to_f32(stretch[1])?,
             ],
+            sample_min: [narrow_f64_to_f32(min_x)?, narrow_f64_to_f32(min_y)?],
+            sample_max: [narrow_f64_to_f32(max_x)?, narrow_f64_to_f32(max_y)?],
         })
-    }
-
-    #[must_use]
-    pub fn source_point(self, at: [f64; 2]) -> [f64; 2] {
-        [
-            stretch_axis(
-                at[0],
-                f64::from(self.origin[0]),
-                f64::from(self.size[0]),
-                f64::from(self.stretch[0]),
-            ),
-            stretch_axis(
-                at[1],
-                f64::from(self.origin[1]),
-                f64::from(self.size[1]),
-                f64::from(self.stretch[1]),
-            ),
-        ]
     }
 }
 
@@ -64,25 +69,24 @@ pub(crate) fn register(registered: &mut Store) {
     register_program::<StretchProgram>(registered, include_str!("stretch.wgsl"));
 }
 
-fn stretch_axis(coord: f64, origin: f64, size: f64, stretch: f64) -> f64 {
-    if size <= 0.0 || stretch.abs() <= NON_ZERO_EPSILON {
-        return coord;
-    }
-    let in_pos = (coord - origin).clamp(0.0, size);
-    let out_pos = if stretch > NON_ZERO_EPSILON {
-        let distance_stretched = size / (1.0 + stretch);
-        let offset_pos = size - in_pos;
-        let pos_based_variation = 1.0 + (offset_pos / size - 1.0) * INTERPOLATION_STRENGTH;
-        let stretch_intensity = stretch * pos_based_variation;
-        distance_stretched - (offset_pos / (1.0 + stretch_intensity))
+fn narrow_matrix(matrix: [f64; 6]) -> Result<[f32; 6], DrawError> {
+    Ok([
+        narrow_f64_to_f32(matrix[0])?,
+        narrow_f64_to_f32(matrix[1])?,
+        narrow_f64_to_f32(matrix[2])?,
+        narrow_f64_to_f32(matrix[3])?,
+        narrow_f64_to_f32(matrix[4])?,
+        narrow_f64_to_f32(matrix[5])?,
+    ])
+}
+
+fn sample_span(min: f64, max: f64) -> (f64, f64) {
+    let low = min + 0.5;
+    let high = max - 0.5;
+    if low <= high {
+        (low, high)
     } else {
-        let amount = -stretch;
-        let distance_stretched = size / (1.0 + amount);
-        let offset_pos = in_pos;
-        let pos_based_variation = 1.0 + (offset_pos / size - 1.0) * INTERPOLATION_STRENGTH;
-        let stretch_intensity = amount * pos_based_variation;
-        size - (distance_stretched - (offset_pos / (1.0 + stretch_intensity)))
-    };
-    let edge_inset = 0.5_f64.min(size * 0.5);
-    (origin + out_pos).clamp(origin + edge_inset, origin + size - edge_inset)
+        let mid = f64::midpoint(min, max);
+        (mid, mid)
+    }
 }

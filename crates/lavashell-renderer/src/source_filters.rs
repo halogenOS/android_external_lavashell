@@ -45,7 +45,7 @@ pub(crate) fn register_source_filter<P: Program<Reads = ReadsLayer>>(
             Ok(ProgramCall::<P>::new(
                 decode(parameters).map_err(draw_error_from_program)?,
                 [],
-                ReadsLayer,
+                ReadsLayer::POINTWISE,
             )
             .into())
         }),

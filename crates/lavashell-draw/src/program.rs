@@ -89,8 +89,26 @@ pub enum ProgramInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadsCoverage;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadsLayer;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerSampling {
+    #[default]
+    Pointwise,
+    WholeLayer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadsLayer {
+    pub sampling: LayerSampling,
+}
+
+impl ReadsLayer {
+    pub const POINTWISE: Self = Self {
+        sampling: LayerSampling::Pointwise,
+    };
+    pub const WHOLE_LAYER: Self = Self {
+        sampling: LayerSampling::WholeLayer,
+    };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProgramRead {
@@ -297,18 +315,29 @@ impl PlacedProgramCall {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct LayerProgramCall(ErasedProgramCall);
+pub struct LayerProgramCall {
+    call: ErasedProgramCall,
+    sampling: LayerSampling,
+}
 
 impl<P: Program<Reads = ReadsLayer>> From<ProgramCall<P>> for LayerProgramCall {
     fn from(call: ProgramCall<P>) -> Self {
-        Self(ErasedProgramCall::from(&call))
+        Self {
+            call: ErasedProgramCall::from(&call),
+            sampling: call.reads.sampling,
+        }
     }
 }
 
 impl LayerProgramCall {
     #[must_use]
     pub const fn call(&self) -> &ErasedProgramCall {
-        &self.0
+        &self.call
+    }
+
+    #[must_use]
+    pub const fn sampling(&self) -> LayerSampling {
+        self.sampling
     }
 }
 

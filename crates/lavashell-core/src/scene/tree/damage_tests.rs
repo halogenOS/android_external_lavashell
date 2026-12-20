@@ -143,6 +143,86 @@ fn changing_a_child_inside_a_steady_stretched_group_damages_its_stretched_screen
 }
 
 #[test]
+fn changing_a_child_inside_a_rotated_stretched_group_damages_along_its_local_axis() -> TestResult {
+    let bounds = Rect::new(0.dp(), 0.dp(), 80.dp(), 80.dp());
+    let stretch = EdgeStretch::along(bounds, crate::geometry::Axis::Vertical, damp_stretch(1.0));
+    let badge = Rect::new(20.dp(), 34.dp(), 20.dp(), 12.dp());
+    let rotated = Affine {
+        xx: 0.0,
+        xy: -1.0,
+        yx: 1.0,
+        yy: 0.0,
+        translation: Point::new(100.dp(), 10.dp()),
+    };
+    let mut tree = presented([
+        insert(
+            1,
+            None,
+            0,
+            Node::Group(Group {
+                transform: Slot::Value(rotated),
+                stretch: Some(Box::new(Slot::Value(stretch))),
+                ..Group::default()
+            }),
+        ),
+        insert(2, Some(1), 0, fill(badge)?),
+    ])?;
+    tree.apply([Change::SetContent {
+        id: SceneNodeId(2),
+        content: fill_content(badge)?,
+    }])?;
+    let damage = tree.damage(Duration::ZERO).required("damage")?;
+    let expected = rotated.map_rect(stretch.map_content_rect_to_screen(badge));
+    assert!(damage.x <= expected.x);
+    assert!(damage.x + damage.width >= expected.x + expected.width);
+    assert!(damage.y <= expected.y);
+    assert!(damage.y + damage.height >= expected.y + expected.height);
+    assert!(damage.x < 53.dp());
+    assert_eq!(damage.y, 29.dp());
+    assert_eq!(damage.height, 22.dp());
+    Ok(())
+}
+
+#[test]
+fn changing_a_child_inside_a_mirrored_stretched_group_damages_toward_its_mirrored_edge()
+-> TestResult {
+    let bounds = Rect::new(0.dp(), 0.dp(), 80.dp(), 80.dp());
+    let stretch = EdgeStretch::along(bounds, crate::geometry::Axis::Horizontal, damp_stretch(1.0));
+    let badge = Rect::new(34.dp(), 20.dp(), 12.dp(), 20.dp());
+    let mirrored = Affine {
+        xx: -1.0,
+        xy: 0.0,
+        yx: 0.0,
+        yy: 1.0,
+        translation: Point::new(120.dp(), 10.dp()),
+    };
+    let mut tree = presented([
+        insert(
+            1,
+            None,
+            0,
+            Node::Group(Group {
+                transform: Slot::Value(mirrored),
+                stretch: Some(Box::new(Slot::Value(stretch))),
+                ..Group::default()
+            }),
+        ),
+        insert(2, Some(1), 0, fill(badge)?),
+    ])?;
+    tree.apply([Change::SetContent {
+        id: SceneNodeId(2),
+        content: fill_content(badge)?,
+    }])?;
+    let damage = tree.damage(Duration::ZERO).required("damage")?;
+    let expected = mirrored.map_rect(stretch.map_content_rect_to_screen(badge));
+    assert!(damage.x <= expected.x);
+    assert!(damage.x + damage.width >= expected.x + expected.width);
+    assert!(damage.x < 73.dp());
+    assert!(damage.width < 30.dp());
+    Ok(())
+}
+
+#[test]
 fn a_rotated_packet_damages_its_mapped_footprint_only() -> TestResult {
     let turned = Affine {
         xx: 0.0,

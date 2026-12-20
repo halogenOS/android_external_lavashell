@@ -7,7 +7,7 @@ use crate::geometry::{AffineTransform, PixelExtent, PixelRect};
 use crate::paint::Brush;
 use crate::placement::Placement;
 use crate::primitive::{LoweringScope, PathCache, PrimitiveOp};
-use crate::program::ErasedProgramCall;
+use crate::program::{ErasedProgramCall, LayerSampling};
 use crate::scalar::UnitInterval;
 use crate::scene::{
     BackdropBlur, CommandKind, DrawnArea, FrameSceneRef, Group, GroupLayer, LeafId,
@@ -817,8 +817,11 @@ impl Planning<'_, '_> {
                 .then_some(&mut *self.skipped_errors),
         )?;
         let placed = drawn.placed_by(scope.placement());
-        let warps_within_clip = group.program.is_some() && scope.clip.is_some();
-        let Some(written) = clipped_group_area(placed, visible, warps_within_clip) else {
+        let samples_whole_layer = group
+            .program
+            .as_ref()
+            .is_some_and(|program| program.sampling() == LayerSampling::WholeLayer);
+        let Some(written) = clipped_group_area(placed, visible) else {
             self.report_skipped();
             self.plan.culled_count += 1;
             return Ok(());
@@ -839,9 +842,9 @@ impl Planning<'_, '_> {
             .map_err(DrawError::lowering(CommandKind::Group))?;
         let read_reach = blur.map_or(0.0, BlurPyramidPlan::reach);
         let enclosing = EnclosingGroup::of(group, children);
-        let source_area = if group.program.is_some() {
+        let source_area = if samples_whole_layer {
             let full_visible = scope.visible_within(PixelRect::from_extent(self.plan.extent));
-            clipped_group_area(placed, full_visible, warps_within_clip).unwrap_or(written)
+            clipped_group_area(placed, full_visible).unwrap_or(written)
         } else {
             written
         };
@@ -1066,14 +1069,9 @@ impl Planning<'_, '_> {
     }
 }
 
-fn clipped_group_area(
-    placed: DrawnArea,
-    visible: Option<PixelRect>,
-    warps_within_clip: bool,
-) -> Option<PixelRect> {
+fn clipped_group_area(placed: DrawnArea, visible: Option<PixelRect>) -> Option<PixelRect> {
     let area = match placed {
         DrawnArea::Nothing => None,
-        DrawnArea::Within(_) if warps_within_clip => visible,
         DrawnArea::Within(area) => visible.and_then(|visible| area.intersect(visible)),
         DrawnArea::Everywhere => visible,
     };

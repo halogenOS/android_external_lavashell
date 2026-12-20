@@ -2047,6 +2047,7 @@
           "lavashell-core",
           "lavashell-draw",
           "lavashell-draw-image",
+          "lavashell-draw-shaders",
           "lavashell-draw-vulkan",
           "lavashell-effect-quality",
           "lavashell-enum-values",

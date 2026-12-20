@@ -188,7 +188,7 @@ fn a_destination_program_reads_the_pixels_below_its_region() -> Result<(), Progr
 fn a_group_program_filters_the_layer_before_it_composites() -> Result<(), ProgramTestFailure> {
     let card = RoundedRect::sharp(PixelRect::from_edges(2.0, 2.0, 8.0, 8.0)?);
     let group = Group {
-        program: Some(ProgramCall::<LayerGain>::new([0.5; 4], [], ReadsLayer).into()),
+        program: Some(ProgramCall::<LayerGain>::new([0.5; 4], [], ReadsLayer::POINTWISE).into()),
         ..Group::with_opacity(UnitInterval::ONE)
     };
     let image = executed(registered_programs()?, |draft| {

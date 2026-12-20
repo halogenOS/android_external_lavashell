@@ -167,7 +167,7 @@ impl ProgramsByInput {
 }
 
 pub(super) fn dimmed_layer() -> LayerProgramCall {
-    ProgramCall::<Dim>::new([0.5, 0.75, 1.0, 0.8], [], ReadsLayer).into()
+    ProgramCall::<Dim>::new([0.5, 0.75, 1.0, 0.8], [], ReadsLayer::POINTWISE).into()
 }
 
 fn below() -> ReadsDestination {

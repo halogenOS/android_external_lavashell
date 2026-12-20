@@ -159,13 +159,15 @@ impl Program for WarpLayer {
 }
 
 #[test]
-fn a_clipped_layer_program_renders_its_full_clipped_source_under_partial_damage()
+fn a_whole_layer_program_renders_its_full_clipped_source_under_partial_damage()
 -> Result<(), DrawError> {
     let viewport = PixelRect::from_edges(10.0, 12.0, 50.0, 42.0)?;
-    let damage = PixelRect::from_edges(20.0, 22.0, 30.0, 32.0)?;
+    let damage = PixelRect::from_edges(20.0, 22.0, 30.0, 38.0)?;
     let child = RoundedRect::sharp(PixelRect::from_edges(10.0, 12.0, 50.0, 30.0)?);
     let group = Group {
-        program: Some(ProgramCall::<WarpLayer>::new([0.0, 0.032], [], ReadsLayer).into()),
+        program: Some(
+            ProgramCall::<WarpLayer>::new([0.0, 0.032], [], ReadsLayer::WHOLE_LAYER).into(),
+        ),
         ..Group::with_opacity(UnitInterval::ONE)
     };
     let mut session = FrameSession::default();
@@ -204,5 +206,57 @@ fn a_clipped_layer_program_renders_its_full_clipped_source_under_partial_damage(
         .collect();
     assert_eq!(offscreen_scissors, [viewport]);
     assert_eq!(composite_bounds, [damage]);
+    Ok(())
+}
+
+#[test]
+fn a_pointwise_layer_program_keeps_its_drawn_area_and_partial_damage_scoping()
+-> Result<(), DrawError> {
+    let viewport = PixelRect::from_edges(10.0, 12.0, 50.0, 42.0)?;
+    let damage = PixelRect::from_edges(20.0, 22.0, 30.0, 38.0)?;
+    let child = RoundedRect::sharp(PixelRect::from_edges(10.0, 12.0, 50.0, 30.0)?);
+    let expected = PixelRect::from_edges(20.0, 22.0, 30.0, 30.0)?;
+    let group = Group {
+        program: Some(
+            ProgramCall::<WarpLayer>::new([0.0, 0.032], [], ReadsLayer::POINTWISE).into(),
+        ),
+        ..Group::with_opacity(UnitInterval::ONE)
+    };
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(PixelExtent::new(64, 48)?);
+    draft.set_damage(damage);
+    draft.draw(|leaf| {
+        leaf.clipped(viewport, |clipped| {
+            clipped.grouped(group, |inside| {
+                inside.fill_rounded_rect(
+                    child,
+                    Paint::solid(WorkingColor::from_srgb_u8(220, 40, 40, 255)),
+                );
+            });
+        });
+    });
+    let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+    let offscreen_scissors: Vec<PixelRect> = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            PassKind::Geometry(geometry) if geometry.target().slot() > 0 => {
+                Some(geometry.scissor())
+            }
+            PassKind::Geometry(_) | PassKind::BackdropBlur(_) | PassKind::CompositeTarget(_) => {
+                None
+            }
+        })
+        .collect();
+    let composite_bounds: Vec<PixelRect> = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            PassKind::CompositeTarget(composite) => Some(composite.bounds()),
+            PassKind::Geometry(_) | PassKind::BackdropBlur(_) => None,
+        })
+        .collect();
+    assert_eq!(offscreen_scissors, [expected]);
+    assert_eq!(composite_bounds, [expected]);
     Ok(())
 }

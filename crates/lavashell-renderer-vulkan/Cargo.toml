@@ -31,6 +31,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 lavashell-draw-image.workspace = true
+lavashell-draw-shaders.workspace = true
 lavashell-draw-vulkan.workspace = true
 lavashell-test-draw-reference.workspace = true
 lavashell-test-fixtures.workspace = true

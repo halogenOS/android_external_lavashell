@@ -1967,6 +1967,7 @@
           "lavashell-core",
           "lavashell-draw",
           "lavashell-draw-image",
+          "lavashell-draw-shaders",
           "lavashell-draw-vulkan",
           "lavashell-effect-quality",
           "lavashell-enum-values",
@@ -3866,7 +3867,7 @@
   },
   "seedHashes": {
     "x86_64-unknown-linux-gnu": {
-      "registry": "10d2c61476fd20a38c1af52939bb19366d302e277976f48db3c93d5fe15bf539"
+      "registry": "ed02c858daa4b885ec414f7bb4082853ce7fa2c6f5dd047bc7ee329249ededd1"
     }
   }
 }

@@ -103,6 +103,8 @@ impl LeafRecorder<'_> {
 #[derive(Clone, Copy)]
 struct GroupState {
     step: Option<usize>,
+    output: Affine,
+    scope_clip: Option<PixelRect>,
     visible: Option<VisibleArea>,
     in_filter: bool,
     skip_children: bool,
@@ -110,7 +112,9 @@ struct GroupState {
 
 struct Walk<'p, 'a> {
     recorder: LeafRecorder<'p>,
-    dp_to_output: Affine,
+    surface_extent: PixelRect,
+    output: Affine,
+    scope_clip: Option<PixelRect>,
     visible: Option<VisibleArea>,
     pixel: Dp,
     in_filter: bool,
@@ -119,20 +123,32 @@ struct Walk<'p, 'a> {
     steps: Vec<Planned<'a>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlanViewport {
+    pub dp_to_output: Affine,
+    pub output_transform: AffineTransform,
+    pub extent: PixelExtent,
+    pub root_clip: Option<PixelRect>,
+}
+
 pub(crate) fn plan<'a>(
     recorder: LeafRecorder<'_>,
     tree: Presented<'a>,
-    dp_to_output: Affine,
-    output_transform: AffineTransform,
-    extent: PixelExtent,
+    viewport: PlanViewport,
     cache: &mut PacketCache,
     capacity: usize,
 ) -> PlannedSteps<'a> {
-    let (visible, pixel) = visible_viewport(extent, output_transform, dp_to_output)
-        .map_or((None, Dp::ZERO), |(visible, pixel)| (Some(visible), pixel));
+    let (visible, pixel) = visible_viewport(
+        viewport.extent,
+        viewport.output_transform,
+        viewport.dp_to_output,
+    )
+    .map_or((None, Dp::ZERO), |(visible, pixel)| (Some(visible), pixel));
     let mut walk = Walk {
         recorder,
-        dp_to_output,
+        surface_extent: PixelRect::from_extent(viewport.extent),
+        output: viewport.dp_to_output,
+        scope_clip: viewport.root_clip,
         visible,
         pixel,
         in_filter: false,
@@ -217,6 +233,8 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
     fn group(&mut self, mut group: PlacedGroup) -> GroupState {
         let saved = GroupState {
             step: None,
+            output: self.output,
+            scope_clip: self.scope_clip,
             visible: self.visible,
             in_filter: self.in_filter,
             skip_children: self.skip_children,
@@ -225,24 +243,28 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
             return saved;
         }
         let original_transform = group.values.transform;
-        let mut output = self.dp_to_output.then(group.world);
+        let mut output = self.output.then(original_transform);
         if group.snaps_translation {
             let snapped = snap_translation_to_pixels(original_transform, output);
             if snapped != original_transform {
-                let delta = Affine::translate(Point::new(
-                    snapped.translation.x - original_transform.translation.x,
-                    snapped.translation.y - original_transform.translation.y,
-                ));
-                output = output.then(delta);
                 group.values.transform = snapped;
+                output = self.output.then(snapped);
             }
         }
-        match bridge::prepare_group(&group.values, output, self.recorder.source_filters) {
+        match bridge::prepare_group(
+            &group.values,
+            output,
+            self.scope_clip,
+            self.surface_extent,
+            self.recorder.source_filters,
+        ) {
             Ok(PreparedGroup::Collapsed) => {
                 self.skip_children = true;
                 saved
             }
             Ok(PreparedGroup::Shown(shown)) => {
+                self.output = output;
+                self.scope_clip = shown.child_clip();
                 if shown.has_filter() {
                     self.in_filter = true;
                 } else {
@@ -275,6 +297,8 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
     fn graft(&mut self, _: NodeKey, _: NamespaceId) -> GroupState {
         GroupState {
             step: None,
+            output: self.output,
+            scope_clip: self.scope_clip,
             visible: self.visible,
             in_filter: self.in_filter,
             skip_children: self.skip_children,
@@ -285,7 +309,7 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         if self.skip_children {
             return;
         }
-        let world = self.dp_to_output.then(leaf.world);
+        let world = self.output;
         match bridge::transform_mapping(world) {
             Ok(TransformMapping::Collapsed) => {
                 return;
@@ -361,6 +385,8 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
     }
 
     fn exit(&mut self, saved: GroupState) {
+        self.output = saved.output;
+        self.scope_clip = saved.scope_clip;
         self.visible = saved.visible;
         self.in_filter = saved.in_filter;
         self.skip_children = saved.skip_children;

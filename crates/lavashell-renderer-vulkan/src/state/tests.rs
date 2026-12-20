@@ -10,9 +10,7 @@ use lavashell_core::prelude::{
     ScaledViewport, SceneTree, Size, Viewport,
 };
 use lavashell_core::surface::SurfaceChange;
-use lavashell_draw::{
-    CanvasBackend, OutputColorSpace, PathData, VectorPoint, WorkingImage, WorkingPixel,
-};
+use lavashell_draw::{CanvasBackend, OutputColorSpace, PathData, WorkingImage, WorkingPixel};
 use lavashell_ids::IdsExhausted;
 use lavashell_platform::{CommitOutcome, FrameOutcome, SurfaceAlpha};
 use lavashell_renderer::text::TextConfiguration;
@@ -24,7 +22,9 @@ use lavashell_test_draw_reference::{
     ExternalPixels, HostTarget, ReferenceBackend, ReferencePrecision, ReferencePrograms,
     WriteCounts, register_reference_program,
 };
-use lavashell_test_fixtures::{issued_surface_id, tree_with_leaf};
+use lavashell_test_fixtures::{
+    StretchReference, issued_surface_id, stretch_sample_point, tree_with_leaf,
+};
 use lavashell_test_platform_stand_ins::NoControl;
 use lavashell_test_vulkan::HeadlessWindow;
 use std::convert::Infallible;
@@ -205,9 +205,19 @@ pub(super) fn registered() -> Store {
     register_reference_program::<lavashell_renderer::StretchProgram>(
         &mut registered,
         |parameters, _no_elements, site| {
-            let local = site.local()?;
-            let [x, y] = parameters.source_point([local.x(), local.y()]);
-            Ok(site.input_at(VectorPoint::new(x, y)?)?)
+            let sampled = stretch_sample_point(
+                StretchReference {
+                    local_from_device: parameters.local_from_device,
+                    device_from_local: parameters.device_from_local,
+                    origin: parameters.origin,
+                    size: parameters.size,
+                    stretch: parameters.stretch,
+                    sample_min: parameters.sample_min,
+                    sample_max: parameters.sample_max,
+                },
+                site.local()?,
+            )?;
+            Ok(site.input_at(sampled)?)
         },
     );
     registered
@@ -321,9 +331,10 @@ impl ReferenceRequest<'_> {
         })?;
         let mut target = HostTarget::new(plan.extent(), OutputColorSpace::WorkingRgba16F);
         *target.external_mut() = self.external;
-        let _reference_frame =
+        let completed =
             ReferenceBackend::with_programs(ReferencePrecision::WorkingRgba16F, programs)
                 .execute_plan(&mut target, plan)?;
+        assert_eq!(completed.metrics.pass_count, plan.passes().len());
         Ok(ReferenceFrame {
             working: target.working().clone(),
             writes: WriteCounts::of(plan)?,

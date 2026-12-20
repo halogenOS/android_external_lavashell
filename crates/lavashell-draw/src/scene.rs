@@ -11,7 +11,7 @@ use crate::image_brush::ImageBrush;
 use crate::paint::Paint;
 use crate::path::{FillRule, PathData};
 use crate::placement::Placement;
-use crate::program::{LayerProgramCall, ProgramRead, RegionProgramCall};
+use crate::program::{LayerProgramCall, LayerSampling, ProgramRead, RegionProgramCall};
 use crate::scalar::{NonNegativeScalar, PositiveScalar, UnitInterval};
 use crate::shadow::{RoundedShadow, SHADOW_REACH_SIGMAS};
 use crate::stroke::Stroke;
@@ -187,6 +187,14 @@ impl Group {
             return Ok(DrawnArea::Everywhere);
         }
         let children = children.drawn_area_collecting(transform, skipped)?;
+        if self
+            .program
+            .as_ref()
+            .is_some_and(|program| program.sampling() == LayerSampling::WholeLayer)
+            && children != DrawnArea::Nothing
+        {
+            return Ok(DrawnArea::Everywhere);
+        }
         match self.blur {
             Some(sigma) => children.grown(NonNegativeScalar::new(
                 BlurPyramidPlan::largest_reach(sigma)

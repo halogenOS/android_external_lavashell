@@ -25,11 +25,18 @@ pub(crate) struct ShownGroup {
     opacity: Option<Group>,
     stretch: Option<PreparedStretch>,
     scope: Option<PreparedScope>,
+    child_clip: Option<PixelRect>,
 }
 
 struct PreparedStretch {
     group: Group,
     bounds: PixelRect,
+}
+
+enum PreparedStretchState {
+    Inactive,
+    ClippedOut,
+    Active(PreparedStretch),
 }
 
 enum PreparedScope {
@@ -44,6 +51,10 @@ impl ShownGroup {
                 &self.scope,
                 Some(PreparedScope::Effect(effect)) if effect.group.program.is_some()
             )
+    }
+
+    pub(crate) const fn child_clip(&self) -> Option<PixelRect> {
+        self.child_clip
     }
 
     pub(crate) fn record(&self, leaf: &mut LeafDraft, inside: impl FnOnce(&mut LeafDraft)) {
@@ -82,37 +93,66 @@ impl ShownGroup {
 pub(crate) fn prepare_group(
     values: &GroupValues,
     output: Affine,
+    incoming_clip: Option<PixelRect>,
+    surface_extent: PixelRect,
     source_filters: &SourceFilters,
 ) -> Result<PreparedGroup, BridgeError> {
     let transform = match transform_mapping(values.transform)? {
         TransformMapping::Shown(transform) => transform,
         TransformMapping::Collapsed => return Ok(PreparedGroup::Collapsed),
     };
+    let TransformMapping::Shown(output_transform) = transform_mapping(output)? else {
+        return Ok(PreparedGroup::Collapsed);
+    };
     let clip = values.clip.map(rounded_rect).transpose()?;
+    let mut current_clip = match clip {
+        Some(clip) => {
+            let bounds = output_transform.transform_rect_bounds(clip.rect)?;
+            incoming_clip.and_then(|active| active.intersect(bounds))
+        }
+        None => incoming_clip,
+    };
     let opacity = opacity::prepare(values.opacity)?;
-    let stretch = values
-        .stretch
-        .map(|stretch| prepare_stretch(stretch, output))
-        .transpose()?
-        .flatten();
+    if opacity.is_some() {
+        current_clip = current_clip.map(|_| surface_extent);
+    }
+    let stretch = match values.stretch {
+        Some(stretch) => match prepare_stretch(stretch, output_transform, current_clip)? {
+            PreparedStretchState::Inactive => None,
+            PreparedStretchState::ClippedOut => return Ok(PreparedGroup::Collapsed),
+            PreparedStretchState::Active(prepared) => {
+                current_clip = Some(surface_extent);
+                Some(prepared)
+            }
+        },
+        None => None,
+    };
     let pixels_per_dp = output.stretch();
     let scope = match values.scope.as_deref() {
         None => None,
         Some(GroupScope::Clip { rect, corners }) => {
-            Some(PreparedScope::Clip(clip_rect(*rect, *corners)?))
+            let clip = clip_rect(*rect, *corners)?;
+            let bounds = output_transform.transform_rect_bounds(clip.rect)?;
+            current_clip = current_clip.and_then(|active| active.intersect(bounds));
+            Some(PreparedScope::Clip(clip))
         }
         Some(GroupScope::Effect {
             bounds,
             blur,
             filter,
-        }) => Some(PreparedScope::Effect(effect_layer::prepare(
-            source_filters,
-            *bounds,
-            BlendMode::SourceOver,
-            *blur,
-            filter.as_ref(),
-            |sigma| sigma * pixels_per_dp,
-        )?)),
+        }) => {
+            let effect = effect_layer::prepare(
+                source_filters,
+                *bounds,
+                BlendMode::SourceOver,
+                *blur,
+                filter.as_ref(),
+                |sigma| sigma * pixels_per_dp,
+            )?;
+            let bounds = output_transform.transform_rect_bounds(effect.bounds)?;
+            current_clip = current_clip.and_then(|_| surface_extent.intersect(bounds));
+            Some(PreparedScope::Effect(effect))
+        }
     };
     Ok(PreparedGroup::Shown(Box::new(ShownGroup {
         transform,
@@ -120,31 +160,34 @@ pub(crate) fn prepare_group(
         opacity,
         stretch,
         scope,
+        child_clip: current_clip,
     })))
 }
 
 fn prepare_stretch(
     stretch: EdgeStretch,
-    output: Affine,
-) -> Result<Option<PreparedStretch>, BridgeError> {
+    device_from_local: AffineTransform,
+    active_clip: Option<PixelRect>,
+) -> Result<PreparedStretchState, BridgeError> {
     if !(stretch.is_active()
         && stretch.bounds.width.get() > 0.0
         && stretch.bounds.height.get() > 0.0)
     {
-        return Ok(None);
+        return Ok(PreparedStretchState::Inactive);
     }
-    let TransformMapping::Shown(output_transform) = transform_mapping(output)? else {
-        return Ok(None);
-    };
     let local_bounds = pixel_rect(stretch.bounds)?;
-    let device_bounds = output_transform.transform_rect_bounds(local_bounds)?;
-    if !(device_bounds.width() > 0.0 && device_bounds.height() > 0.0) {
-        return Ok(None);
-    }
+    let device_bounds = device_from_local.transform_rect_bounds(local_bounds)?;
+    let Some(valid_device_bounds) = active_clip.and_then(|clip| clip.intersect(device_bounds))
+    else {
+        return Ok(PreparedStretchState::ClippedOut);
+    };
+    let local_from_device = device_from_local.inverse()?;
     let parameters = StretchParameters::new(
-        [device_bounds.min_x(), device_bounds.min_y()],
-        [device_bounds.width(), device_bounds.height()],
+        local_from_device,
+        device_from_local,
+        local_bounds,
         [stretch.x, stretch.y],
+        valid_device_bounds,
     )?;
     let group = Group {
         opacity: UnitInterval::ONE,
@@ -152,7 +195,7 @@ fn prepare_stretch(
         blur: None,
         program: Some(StretchProgram::call(parameters).into()),
     };
-    Ok(Some(PreparedStretch {
+    Ok(PreparedStretchState::Active(PreparedStretch {
         group,
         bounds: local_bounds,
     }))
